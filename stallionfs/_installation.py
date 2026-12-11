@@ -7,6 +7,7 @@ import platform
 import plistlib
 import re
 import stat
+import struct
 import subprocess
 import sys
 import sysconfig
@@ -80,6 +81,82 @@ def _same_directory(left, right):
         return False
 
 
+def _arm64_executable(fd, size):
+    """Check the packaged Mach-O layout without executing or mapping the file."""
+    arm64 = 0x0100000c
+    start = 0
+    header = os.pread(fd, 32, 0)
+    magic, count = struct.unpack_from('>II', header)
+    if magic in (0xcafebabe, 0xcafebabf):  # fat_header, fat_arch or fat_arch_64
+        # The packager admits arm64, arm64e and x86_64 once each.
+        if not 1 <= count <= 3:
+            return False
+        arch = struct.Struct('>IIIII' if magic == 0xcafebabe else '>IIQQII')
+        table = os.pread(fd, count * arch.size, 8)
+        if len(table) != count * arch.size:
+            return False
+        selected = None
+        for cpu, subtype, offset, length, *_ in arch.iter_unpack(table):
+            if offset < 8 + len(table) or offset + length > size:
+                return False
+            if cpu == arm64 and subtype & 0xffffff == 0:
+                if selected is not None:
+                    return False
+                selected = offset, length
+        if selected is None or selected[1] < 32:
+            return False
+        start, size = selected
+        header = os.pread(fd, 32, start)
+
+    magic, cpu, subtype, kind, count, length, _, _ = struct.unpack('<8I', header)
+    if (magic != 0xfeedfacf or cpu != arm64 or subtype & 0xffffff or kind != 2  # MH_EXECUTE
+            or not 0 < count <= 1024 or not 8 * count <= length <= min(size - 32, 1024 * 1024)):
+        return False
+    commands = os.pread(fd, length, start + 32)
+    if len(commands) != length:
+        return False
+    pos = text_end = entry = 0
+    macos = False
+    for _ in range(count):
+        cmd, n = struct.unpack_from('<II', commands, pos)
+        if n < 8 or n % 8 or pos + n > length:
+            return False
+        if cmd == 0x19:  # LC_SEGMENT_64
+            if n < 72:
+                return False
+            offset, span, _, protection = struct.unpack_from('<QQII', commands, pos + 40)
+            if offset + span > size:
+                return False
+            if offset == 0 and protection & 4:  # VM_PROT_EXECUTE
+                text_end = span
+        elif cmd == 0x80000028:  # LC_MAIN
+            if n != 24 or entry:
+                return False
+            entry, = struct.unpack_from('<Q', commands, pos + 8)
+        elif cmd == 0x32:  # LC_BUILD_VERSION
+            if n < 24 or struct.unpack_from('<I', commands, pos + 8)[0] != 1:
+                return False
+            macos = True
+        pos += n
+    return macos and pos == length and 32 + length <= entry and entry + 4 <= text_end
+
+
+def _usable_executable(path):
+    try:
+        before = path.lstat()
+        if not stat.S_ISREG(before.st_mode) or before.st_size < 32 or not os.access(path, os.X_OK):
+            return False
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+        try:
+            current = os.fstat(fd)
+            return (stat.S_ISREG(current.st_mode) and os.path.samestat(before, current) and current.st_size >= 32
+                    and _arm64_executable(fd, current.st_size))
+        finally:
+            os.close(fd)
+    except (OSError, struct.error):
+        return False
+
+
 def _command_status():
     home = _command._home()
     target = APP / 'Contents/Resources/Runtime/CLI/bin/sfs'
@@ -89,7 +166,7 @@ def _command_status():
             _command._check_directories(held)
         result = _command._result(home, entry, target)
         result['dangling'] = _command._ours(entry, target) and not target.exists()
-        result['executable'] = target.is_file() and os.access(target, os.X_OK)
+        result['executable'] = _usable_executable(target)
         resolved, result['path_ambiguous'] = _path_command('sfs')
         result['path_command'] = None if resolved is None else str(resolved)
         result['on_path'] = (resolved is not None and not result['path_ambiguous']
@@ -119,7 +196,7 @@ def _check_extension(extension, version, build):
     if not build or info.get('CFBundleVersion') != build:
         raise ValueError('Extension build does not match the app')
     binary = extension / 'Contents/MacOS/StallionFS'
-    if not os.access(binary, os.X_OK) or not stat.S_ISREG(binary.lstat().st_mode):
+    if not _usable_executable(binary):
         raise ValueError('Extension executable is missing or unusable')
 
 
@@ -193,7 +270,7 @@ def inspect(root):
                 if info.get('CFBundleExecutable') != 'StallionFS':
                     raise ValueError('Unexpected app executable name')
                 binary = APP / 'Contents/MacOS/StallionFS'
-                if not os.access(binary, os.X_OK) or not stat.S_ISREG(binary.lstat().st_mode):
+                if not _usable_executable(binary):
                     raise ValueError('App executable is missing or unusable')
             except (OSError, ValueError) as error:
                 app['host_error'] = str(error)

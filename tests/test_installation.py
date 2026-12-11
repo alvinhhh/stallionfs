@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import struct
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -16,6 +17,17 @@ import unittest
 from unittest.mock import patch
 
 from stallionfs import __main__ as cli, _installation as installation
+
+
+def app_executable():
+    """Inert arm64 Mach-O layout with one file-backed instruction slot."""
+    start = 32 + 72 + 24 + 24
+    header = struct.pack('<8I', 0xfeedfacf, 0x0100000c, 0, 2, 3, start - 32, 0, 0)
+    text = struct.pack('<II16s4Q4I', 0x19, 72, b'__TEXT', 0, 16384, 0, start + 4, 5, 5, 0, 0)
+    main = struct.pack('<IIQQ', 0x80000028, 24, start, 0)
+    build = struct.pack('<6I', 0x32, 24, 1, 27 << 16, 27 << 16, 0)
+    return header + text + main + build + bytes(4)
+
 
 class Installation(unittest.TestCase):
     def setUp(self):
@@ -26,7 +38,7 @@ class Installation(unittest.TestCase):
         self.extension = self.app / 'Contents/Extensions/StallionFS.appex'
         self.extension_binary = self.extension / 'Contents/MacOS/StallionFS'
         self.extension_binary.parent.mkdir(parents=True)
-        self.extension_binary.write_bytes(b'inert extension')
+        self.extension_binary.write_bytes(app_executable())
         self.extension_binary.chmod(0o755)
         self.extension_info = self.extension / 'Contents/Info.plist'
         self.extension_metadata = {'CFBundleIdentifier': 'com.alvinhhh.stallionfs.module',
@@ -41,13 +53,13 @@ class Installation(unittest.TestCase):
         self.info.write_bytes(plistlib.dumps(self.host_metadata))
         self.host_binary = self.app / 'Contents/MacOS/StallionFS'
         self.host_binary.parent.mkdir()
-        self.host_binary.write_bytes(b'inert host')
+        self.host_binary.write_bytes(app_executable())
         self.host_binary.chmod(0o755)
         self.home = self.root / 'home'
         self.home.mkdir()
         self.target = self.app / 'Contents/Resources/Runtime/CLI/bin/sfs'
         self.target.parent.mkdir(parents=True)
-        self.target.write_bytes(b'inert executable')
+        self.target.write_bytes(app_executable())
         self.target.chmod(0o755)
         for item in (patch.object(installation, 'APP', self.app),
                      patch.object(installation.platform, 'mac_ver', return_value=('27.0', ('', '', ''), '')),
@@ -113,6 +125,57 @@ class Installation(unittest.TestCase):
         result = installation.inspect(self.root)
         self.assertFalse(result['ready'])
         self.assertEqual(result['app']['host_error'], 'App executable is missing or unusable')
+
+    def test_partial_app_executables_are_not_ready_even_with_execute_permission(self):
+        whole = app_executable()
+        store = self.root / 'absent'
+        for binary, check in ((self.extension_binary, 'extension_matches_app'),
+                              (self.host_binary, 'host_executable_usable'),
+                              (self.target, 'command_installed')):
+            for contents in (b'', b'x' * len(whole), whole[:32], whole[:-1]):
+                with self.subTest(binary=binary.name, check=check, size=len(contents)):
+                    binary.write_bytes(contents)
+                    self.assertTrue(os.access(binary, os.X_OK))
+                    with redirect_stdout(io.StringIO()) as output:
+                        self.assertEqual(cli.main(['--root', str(store), '--json', 'doctor', '--installation']), 1)
+                    report = json.loads(output.getvalue())
+                    self.assertFalse(report['ready'])
+                    self.assertFalse(report['checks'][check])
+                    self.assertIn('Not ready:', installation.describe(report))
+                    self.assertFalse(store.exists())
+                    self.assertEqual(binary.read_bytes(), contents)
+            binary.write_bytes(whole)
+        self.assertTrue(installation.inspect(store)['ready'])
+
+    def test_app_executable_requires_a_macos_arm64_entry_in_a_complete_segment(self):
+        for offset, value in ((4, 0x01000007), (12, 6), (16, 0), (20, 0xffffffff),
+                              (36, 0), (92, 1), (112, 0), (136, 2)):
+            with self.subTest(offset=offset):
+                binary = bytearray(app_executable())
+                struct.pack_into('<I', binary, offset, value)
+                self.extension_binary.write_bytes(binary)
+                self.assertFalse(installation.inspect(self.root)['ready'])
+
+    def test_universal_app_checks_the_arm64_slice_within_its_declared_bounds(self):
+        binary = app_executable()
+        for magic, layout in ((0xcafebabe, '>5I'), (0xcafebabf, '>IIQQII')):
+            for length in (len(binary), len(binary) - 1, len(binary) + 1, 31):
+                with self.subTest(magic=magic, length=length):
+                    header = struct.pack('>II', magic, 1)
+                    fields = (0x0100000c, 0, 16384, length, 14)
+                    table = struct.pack(layout, *fields, *((0,) if magic == 0xcafebabf else ()))
+                    self.host_binary.write_bytes((header + table).ljust(16384, b'\0') + binary)
+                    with patch.object(installation.os, 'pread', wraps=os.pread) as read:
+                        self.assertEqual(installation.inspect(self.root)['ready'], length == len(binary))
+                    if length < 32:
+                        self.assertFalse(any(call.args[2] >= 16384 for call in read.call_args_list))
+
+    def test_app_executable_read_error_or_symlink_is_not_ready(self):
+        with patch.object(installation.os, 'pread', side_effect=OSError(errno.EIO, 'read failed')):
+            self.assertFalse(installation.inspect(self.root)['ready'])
+        self.extension_binary.unlink()
+        self.extension_binary.symlink_to(self.host_binary)
+        self.assertFalse(installation.inspect(self.root)['checks']['extension_matches_app'])
 
     def test_installation_needs_attention_on_older_macos(self):
         with (patch('platform.mac_ver', return_value=('26.6.2', ('', '', ''), '')),

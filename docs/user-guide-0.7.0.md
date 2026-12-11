@@ -51,10 +51,14 @@ Run `sfs doctor --installation` for a read-only installation report and an
 ordered removal plan. Use `sfs --root STORE_PATH --json doctor --installation`
 for JSON.
 
-Exit 0 requires Apple silicon and macOS 27 or later for the packaged app. The
-app and expected FSKit extension must both have usable executables, and
-their product versions and build numbers must match. The app's product
-version must match the CLI, and `PATH` must select the usable owned `sfs` link.
+Exit 0 requires Apple silicon and macOS 27 or later for the packaged app.
+Doctor checks execute permission and the macOS arm64 Mach-O layout of the
+host, FSKit extension and bundled `sfs` launcher. It checks that the declared
+segments fit in the file and the entry point lies in a file-backed segment
+marked executable.
+It does not launch the app or test extension enablement. The app and extension
+must match in product version and build number. The app's product version
+must match the CLI, and `PATH` must select the owned `sfs` link.
 Exit 1 means a check needs attention, such as an unsupported or unverified
 platform, a partial copy, or a mixed app and extension build. Developer ID
 signature, Gatekeeper status, and store existence are informational.

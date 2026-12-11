@@ -907,6 +907,15 @@ class InstalledCLI(unittest.TestCase):
         self.assertFalse((directory / 'stallionfs-python').exists())
         return launcher
 
+    def test_packaged_app_check_recognizes_the_installed_launcher_architecture(self):
+        from stallionfs import _installation
+
+        wheel = distribution('stallionfs').read_text('WHEEL')
+        tags = [line for line in wheel.splitlines() if line.startswith('Tag: ')]
+        self.assertTrue(tags)
+        carries_arm64 = any(tag.endswith(('_arm64', '_universal2')) for tag in tags)
+        self.assertEqual(_installation._usable_executable(self.shortcut), carries_arm64)
+
     def test_sfs_installation_native_operations_and_error_status_parity(self):
         installed = distribution('stallionfs')
         recorded = {Path(installed.locate_file(file)).resolve() for file in installed.files}
