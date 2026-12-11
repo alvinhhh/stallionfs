@@ -217,8 +217,10 @@ class NativeSuite(unittest.TestCase):
     def run_suite(self, *, operations=('clone',), cache=('warm',), copy_tools=('cp-clone',), collector=None, command=None, fixture='tiny_4kib', extra=(), fixture_names=None, sharing=None, enrich=None, coverage=None, digest=None, system='Darwin', free_space=None, mounts=None):
         fixture_names = (fixture,) if fixture_names is None else fixture_names
         argv = ['native_suite.py', *([] if system == 'Linux' else ['--binary', str(self.binary)]), '--scratch', str(self.root),
-                '--output', str(self.output), '--fixtures', *fixture_names, '--copy-tools', *copy_tools,
-                '--operations', *operations, '--cache', *cache, '--runs', '1' if system == 'Linux' else '3', '--samples', '10', *extra]
+                '--output', str(self.output), *(['--fixtures', *fixture_names] if fixture_names else []),
+                *(['--copy-tools', *copy_tools] if copy_tools else []),
+                *(['--operations', *operations] if operations else []),
+                '--cache', *cache, '--runs', '1' if system == 'Linux' else '3', '--samples', '10', *extra]
         def warm_manifest(path):
             self.cache_calls.append(str(path))
             return {'hash': Path(path).read_bytes().hex()}
@@ -316,6 +318,16 @@ class NativeSuite(unittest.TestCase):
                 self.assertEqual(report['environment']['host_storage'], 'unobserved by guest')
                 self.assertFalse(any(str(self.binary) in argv for argv in self.commands))
 
+    def test_linux_implicit_copy_keeps_existing_fixture_defaults(self):
+        for selected, expected in (((), 'docs_5k_100mb'), (('dependencies_100k',), 'dependencies_100k')):
+            with self.subTest(selected=selected):
+                self.output = self.root/f'default-{expected}.json'
+                report = self.run_suite(system='Linux', operations=(), copy_tools=(), fixture_names=selected)
+                self.assertEqual(report['selection']['fixtures'], [expected])
+                self.assertEqual(report['selection']['copy_tools'], ['cp'])
+                self.assertEqual(report['selection']['operations'], ['copy'])
+                self.assertTrue(report['passed'])
+
     def test_bulk_source_fingerprint_includes_payload_paths_and_hardlinks_only(self):
         byte_a = hashlib.sha256(b'a').hexdigest()
         byte_b = hashlib.sha256(b'b').hexdigest()
@@ -342,22 +354,29 @@ class NativeSuite(unittest.TestCase):
                 self.assertNotEqual(fingerprint, suite.source_payload_sha256(
                     snapshot | {'entries': different_payload}))
 
-    def test_linux_dependencies_reserve_boundary_precedes_generation(self):
-        with self.assertRaisesRegex(RuntimeError, 'Insufficient space for dependencies_100k'):
-            self.run_suite(system='Linux', operations=('copy',), copy_tools=('cp',),
-                           fixture='dependencies_100k', free_space=3171483647)
-        self.assertEqual(self.large_fixture_calls, [])
-        self.assertEqual(self.metadata_calls, [])
-        self.assertEqual(self.measured, [])
-        self.output = self.root/'reserve-admitted.json'
-        report = self.run_suite(system='Linux', operations=('copy',), copy_tools=('cp',),
-                                fixture='dependencies_100k', free_space=3171483648)
-        self.assertTrue(report['passed'])
-        self.assertEqual(self.exit_code, 0)
-        self.assertEqual(self.large_fixture_calls, [('dependencies_100k', {'files': 100000, 'bytes': 102400000})])
-        self.assertEqual(len(self.metadata_calls), 1)
-        self.assertEqual(len(self.coverage_calls), 1)
-        self.assertEqual(len(self.measured), 20)
+    def test_linux_copy_reserve_boundary_precedes_generation(self):
+        for fixture, reserve in (('dependencies_100k', 3171483648), ('dataset_2k_50gb', 102163867648)):
+            with self.subTest(fixture=fixture):
+                self.large_fixture_calls.clear()
+                self.metadata_calls.clear()
+                self.coverage_calls.clear()
+                self.measured.clear()
+                self.output = self.root/f'{fixture}-reserve-refused.json'
+                with self.assertRaisesRegex(RuntimeError, f'Insufficient space for {fixture}'):
+                    self.run_suite(system='Linux', operations=('copy',), copy_tools=('cp',),
+                                   fixture=fixture, free_space=reserve - 1)
+                self.assertEqual(self.large_fixture_calls, [])
+                self.assertEqual(self.metadata_calls, [])
+                self.assertEqual(self.measured, [])
+                self.output = self.root/f'{fixture}-reserve-admitted.json'
+                report = self.run_suite(system='Linux', operations=('copy',), copy_tools=('cp',),
+                                        fixture=fixture, free_space=reserve)
+                self.assertTrue(report['passed'])
+                self.assertEqual(self.exit_code, 0)
+                self.assertEqual(self.large_fixture_calls, [(fixture, suite.PROFILES[fixture])])
+                self.assertEqual(len(self.metadata_calls), 1)
+                self.assertEqual(len(self.coverage_calls), 1)
+                self.assertEqual(len(self.measured), 20)
 
     def test_linux_required_reflink_has_separate_api_and_pool_evidence(self):
         def no_darwin_sharing(*_args):
@@ -393,7 +412,7 @@ class NativeSuite(unittest.TestCase):
             'dataset_2k_50gb': (2000, 50000000000),
         }
         for fixture, (files, size) in spec.items():
-            for operation, tool in (('clone', 'cp-clone'), ('delete', 'cp')):
+            for operation, tool in (('clone', 'cp-clone'), ('delete', 'cp'), ('copy', 'cp')):
                 with self.subTest(fixture=fixture, operation=operation):
                     self.output = self.root/f'{fixture}-{operation}.json'
                     self.measured.clear(); self.commands.clear()
@@ -415,13 +434,19 @@ class NativeSuite(unittest.TestCase):
                         self.assertTrue(all(row['validated'] and row['correctness']['independent_clone']
                                             for row in report['preparation']))
                     else:
-                        measured = ['/bin/cp', '-a', '--reflink=always', '--',
+                        reflink, method = ('always', 'gnu-cp-reflink') if operation == 'clone' else ('never', 'gnu-cp')
+                        measured = ['/bin/cp', '-a', f'--reflink={reflink}', '--',
                                     str(base/fixture), str(base/'destination')]
-                        method = 'gnu-cp-reflink'
+                        self.assertFalse(report['preparation'])
+                        self.assertNotIn(measured, self.commands)
                     self.assertEqual(self.measured, [measured] * 20)
+                    self.assertNotIn('case_performance_screens', report)
                     self.assertEqual({row['method'] for row in report['rows']}, {method})
                     self.assertTrue(all(row['validated'] and row['source_unchanged'] and 'pair_id' not in row
                                         for row in report['rows']))
+                    for phase in ('timing', 'resources'):
+                        samples = [row['sample'] for row in report['rows'] if row['phase'] == phase]
+                        self.assertEqual(samples, list(range(10)))
                     self.assertEqual({row['phase'] for row in report['comparisons']}, {'timing', 'resources'})
                     self.assertTrue(all(row['complete'] and row['kind'] == 'descriptive' for row in report['comparisons']))
 
@@ -598,7 +623,10 @@ class NativeSuite(unittest.TestCase):
 
     def test_linux_unsupported_selections_fail_before_artifacts_or_commands(self):
         for options in ({'fixture': 'tiny_4kib'}, {'operations': ('scan',)}, {'operations': ('clone',)},
-                        {'fixture': 'git_50k_2gb'}, {'fixture': 'cache_200k_10gb'}, {'fixture': 'dataset_2k_50gb'},
+                        {'fixture': 'git_50k_2gb', 'operations': ()},
+                        {'fixture': 'cache_200k_10gb', 'operations': ()},
+                        {'fixture': 'dataset_2k_50gb', 'operations': ()},
+                        {'fixture': 'dataset_2k_50gb', 'cache': ('cold',)},
                         {'fixture': 'dependencies_100k', 'operations': ('clone',), 'copy_tools': ('ditto',)},
                         {'fixture_names': ('docs_5k_100mb', 'dependencies_100k')},
                         {'operations': ('clone', 'copy'), 'copy_tools': ('cp-clone', 'cp')},
@@ -636,6 +664,30 @@ class NativeSuite(unittest.TestCase):
         self.assertEqual(len(self.measured), 1)
         self.assertFalse(report['comparisons'][0]['complete'])
         self.assertIsNone(report['comparisons'][0]['metrics']['wall_s'])
+
+    def test_linux_bulk_ordinary_copy_excludes_metadata_or_sparse_mismatch(self):
+        verify = self.verify_clone
+        mismatches = {'metadata': {'strict_equal': False}, 'holes-changed': {'sparse_preserved': False},
+                      'holes-unknown': {'sparse_preserved': None}}
+        for name, failure in mismatches.items():
+            with self.subTest(mismatch=name), mock.patch.object(self, 'verify_clone',
+                    side_effect=lambda before, after: verify(before, after) | failure):
+                self.output = self.root/f'mismatch-{name}.json'
+                self.measured.clear()
+                report = self.run_suite(system='Linux', operations=('copy',), copy_tools=('cp',),
+                                        fixture='cache_200k_10gb')
+                self.assertEqual(self.exit_code, 1)
+                self.assertFalse(report['passed'])
+                self.assertEqual(len(self.measured), 1)
+                row, = report['rows']
+                self.assertTrue(row['ok'] and row['source_unchanged'])
+                self.assertFalse(row['validated'])
+                for field, value in failure.items():
+                    self.assertIs(row['correctness'][field], value)
+                summary, = report['comparisons']
+                self.assertFalse(summary['complete'])
+                self.assertEqual(summary['excluded_samples'], [0])
+                self.assertIsNone(summary['metrics']['wall_s'])
 
     def test_linux_qualification_failure_retains_fixture_before_measurement(self):
         def unavailable(*_args, **_kwargs): raise RuntimeError('POSIX ACL or sparse hole unavailable')
