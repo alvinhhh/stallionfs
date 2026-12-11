@@ -34,6 +34,7 @@ COPY_TOOLS = {
 }
 SCAN_FIELDS = ('files', 'directories', 'symlinks', 'other', 'logical_bytes', 'skipped_mounts')
 ZPOOL = '/usr/sbin/zpool'
+SENTINEL_DATA = b'keep outside linked trees\n'
 
 
 def clone_pool_observation(pool, timeout):
@@ -205,6 +206,77 @@ def restore_setup_symlink_times(target, expected):
     return repairs
 
 
+def require_fixture_base(base, identity):
+    current = base.lstat()
+    fileops.require(stat.S_ISDIR(current.st_mode) and current.st_uid == os.getuid()
+                    and stat.S_IMODE(current.st_mode) == 0o700 and entry_id(current) == entry_id(identity),
+                    f'Fixture base identity changed: {base}')
+
+
+def entry_id(info):
+    return info.st_dev, info.st_ino, stat.S_IFMT(info.st_mode), info.st_uid, info.st_gid
+
+
+def snapshot_ids(snapshot):
+    kinds = {'directory': stat.S_IFDIR, 'file': stat.S_IFREG, 'symlink': stat.S_IFLNK}
+    return {name: (*entry['device_inode'], kinds.get(entry['kind'], entry.get('special_type')), entry['uid'], entry['gid'])
+            for name, entry in snapshot['entries'].items()}
+
+
+def walk_entries(parent, name, relative, expected=None, remove=False):
+    """Visit by directory descriptor. Never descend through a link or an unrecognized entry."""
+    def current():
+        return entry_id(os.stat(name, dir_fd=parent, follow_symlinks=False))
+    identity = current()
+    if expected is not None:
+        fileops.require(expected.get(relative) == identity, f'Fixture entry identity changed: {name}')
+    if identity[2] == stat.S_IFDIR:
+        fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            fileops.require(entry_id(os.fstat(fd)) == identity, f'Fixture directory changed: {name}')
+            for child in os.listdir(fd):
+                key = f'{relative}/{child}' if relative else child
+                yield from walk_entries(fd, child, key, expected, remove)
+        finally:
+            os.close(fd)
+    if remove:
+        fileops.require(current() == identity, f'Fixture entry changed during cleanup: {name}')
+        (os.rmdir if identity[2] == stat.S_IFDIR else os.unlink)(name, dir_fd=parent)
+    yield relative, identity
+
+
+def remove_owned(binary, base, identity, roots, *, keep, sentinel_stream):
+    """Preflight every operand before deleting any. An empty manifest requires absence."""
+    require_fixture_base(base, identity)
+    fd = os.open(base, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        fileops.require(entry_id(identity) == entry_id(os.fstat(fd)), 'Fixture base identity changed')
+        expected = set(keep) | {name for name, entries in roots.items() if entries}
+        for remove in (False, True):
+            if remove and not any(roots.values()):
+                break
+            fileops.no_mounts_below(binary, base)
+            require_fixture_base(base, identity)
+            fileops.require(set(os.listdir(fd)) == expected, 'Unexpected operation path in fixture root')
+            for name, original in keep.items():
+                fileops.require(entry_id(os.stat(name, dir_fd=fd, follow_symlinks=False)) == original,
+                                f'Fixture entry identity changed: {name}')
+            fileops.require(os.pread(sentinel_stream.fileno(), len(SENTINEL_DATA) + 1, 0) == SENTINEL_DATA,
+                            'Fixture sentinel contents changed')
+            for name, entries in roots.items():
+                if entries:
+                    count = sum(1 for _ in walk_entries(fd, name, '', entries, remove))
+                    fileops.require(count == len(entries), f'Fixture entries missing: {name}')
+                else:
+                    try:
+                        os.stat(name, dir_fd=fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    raise RuntimeError(f'Unexpected operation path: {name}')
+    finally:
+        os.close(fd)
+
+
 def preserved(result):
     if 'passed' in result:
         return result['passed'] is True
@@ -350,6 +422,8 @@ def main():
                 'Required-reflink API acceptance and strict copy correctness are separate from aggregate pool-counter corroboration.',
                 'Stale or unavailable pool counters do not negate API acceptance; physical optimization remains inconclusive without corroboration.',
                 'Pool counters do not establish per-file full physical sharing, exclusive storage savings or causal performance benefits.'])
+    report['limits'].append('Cleanup checks entry identities, types, names and current mounts before removal. '
+                            'Paths and mounts can still change between those checks and deletion.')
     if scan_mode:
         report['limits'].extend([
             'Scan fixtures reuse scan.py\'s flat, nested and deep40 layouts with 20,000 generated files and unchanged special entries.',
@@ -389,7 +463,8 @@ def main():
     def release(kind):
         # Call only after the current mutation has been checkpointed.
         pending.pop(kind, None)
-    base = identity = None
+    base = identity = sentinel_stream = sentinel_id = None
+    source_pending = False
     uncertain = False
     rng = random.Random(20261010)
     blocked_methods = set()
@@ -397,48 +472,74 @@ def main():
     try:
         checkpoint()
         base = Path(tempfile.mkdtemp(prefix='native-suite-', dir=scratch))
-        identity = base.stat()
+        identity = base.lstat()
         report['fixture_root'] = str(base)
         checkpoint()
-        (base / 'outside-sentinel').write_bytes(b'keep outside linked trees\n')
+        sentinel = base / 'outside-sentinel'
+        sentinel_stream = sentinel.open('x+b', buffering=0)
+        sentinel_id = entry_id(os.fstat(sentinel_stream.fileno()))
+        fileops.require(sentinel_stream.write(SENTINEL_DATA) == len(SENTINEL_DATA), 'Incomplete fixture sentinel')
         for run in range(a.runs):
             for name in a.fixtures:
+                source_pending = True
                 fileops.no_mounts_below(binary, base)
+                bound = {}
+                def bind(path, *, tree=False, stream=None):
+                    value = entry_id(path.lstat() if stream is None else os.fstat(stream.fileno()))
+                    fileops.require(bound.setdefault(path, value) == value, f'Fixture setup identity changed: {path}')
+                    if tree:  # Completed Git or npm output inside its dedicated directory.
+                        fileops.require(value[2] == stat.S_IFDIR, f'Invalid fixture output: {path}')
+                        fileops.no_mounts_below(binary, base)
+                        for key, observed in walk_entries(None, path, ''):
+                            fileops.require(bound.setdefault(path / key, observed) == observed,
+                                            f'Fixture output identity changed: {path / key}')
                 if name in native_fixtures.SCAN_PROFILES:
                     fileops.require(shutil.disk_usage(scratch).free >= fileops.HEADROOM, 'Insufficient scan fixture space')
                     source = base / name
-                    expected_scan = native_fixtures.scan_fixture(source, 20000, native_fixtures.SCAN_PROFILES[name])
+                    expected_scan = native_fixtures.scan_fixture(source, 20000, native_fixtures.SCAN_PROFILES[name], bind=bind)
                 elif name == 'installed_dependencies':
                     fileops.require(shutil.disk_usage(scratch).free >= fileops.HEADROOM, 'Insufficient dependency preparation headroom')
                     preparation = {'run': run, 'fixture': name, 'status': 'preparing'}
                     record('preparation', preparation, active=True); checkpoint()
                     source = native_fixtures.installed_dependencies(base/name, node=a.node, npm=a.npm, cache=a.npm_cache,
-                        receipt=preparation, checkpoint=checkpoint, timeout=a.timeout)
+                        receipt=preparation, checkpoint=checkpoint, timeout=a.timeout, bind=bind)
                 elif name in native_fixtures.PROFILES:
                     spec = native_fixtures.PROFILES[name]
                     reserve = (2 * spec['files'] * spec['width'] * spec['height'] * 3 + fileops.HEADROOM
                                if name == 'photo_library' else fileops.HEADROOM)
                     fileops.require(shutil.disk_usage(scratch).free >= reserve, f'Insufficient space for {name}')
-                    source = (native_fixtures.photo_library(base / name, **spec) if name == 'photo_library'
-                              else native_fixtures.deep_tree(base / name, **spec))
+                    source = (native_fixtures.photo_library(base / name, bind=bind, **spec) if name == 'photo_library'
+                              else native_fixtures.deep_tree(base / name, bind=bind, **spec))
                 elif name in fileops.SAMPLES:
                     fileops.require(shutil.disk_usage(scratch).free >= fileops.HEADROOM, 'Insufficient free space')
-                    source = fileops.fixtures(base, [name])[name]
+                    source = fileops.fixtures(base, [name], bind=bind)[name]
                 else:
                     spec = PROFILES[name]
                     reserve = (4 if name.startswith('git_') else 2) * spec['bytes'] + spec['files'] * 8192 + fileops.HEADROOM
                     fileops.require(shutil.disk_usage(scratch).free >= reserve, f'Insufficient space for {name}')
-                    source = fileops.large_fixture(base, name, spec)
+                    source = fileops.large_fixture(base, name, spec, bind=bind)
+                cleanup_root = source if source.parent == base else source.parent
+                fileops.require(cleanup_root.parent == base and cleanup_root in bound and source in bound,
+                                'Unbound fixture source or container')
                 metadata = {'run': run, 'fixture': name, 'kind': 'metadata-enrichment', 'status': 'preparing', 'seed': {}}
                 record('metadata_preparation', metadata, active=True)
                 uncertain = True
                 checkpoint()
                 native_fixtures.enrich_metadata(
-                    source, receipt=metadata['seed'], scan_layout=native_fixtures.SCAN_PROFILES.get(name),
+                    source, receipt=metadata['seed'], bind=bind, scan_layout=native_fixtures.SCAN_PROFILES.get(name),
                     precision_links=native_fixtures.precision_link_paths(name))
                 checkpoint()
                 snapshot_options = {'allow_special': True} if scan_mode else {}
                 expected = native_correctness.snapshot(source, **snapshot_options)
+                source_layout = snapshot_ids(expected)
+                def relative_entries(root):
+                    return {str(path.relative_to(root)) if path != root else '': value
+                            for path, value in bound.items() if path == root or root in path.parents}
+                fileops.require(source_layout == relative_entries(source), 'Fixture source entries changed during setup')
+                source_entries = relative_entries(cleanup_root) if cleanup_root != source else source_layout
+                protected = set(source_entries.values()) | {sentinel_id, entry_id(identity)}
+                sample_keep = {cleanup_root.name: source_entries[''], sentinel.name: sentinel_id}
+                bound.clear()
                 metadata['coverage'] = native_fixtures.verify_metadata_coverage(
                     expected, metadata['seed'], precision_links=native_fixtures.precision_link_paths(name),
                     precision_scope='scan-only' if scan_mode else 'copy-clone')
@@ -495,6 +596,10 @@ def main():
                                         if prepared.returncode:
                                             uncertain = True
                                             raise RuntimeError('Operand preparation failed; receipt and fixture retained')
+                                        setup_root_id = entry_id(target.lstat())
+                                        fileops.no_mounts_below(binary, base)
+                                        setup_entries = dict(walk_entries(None, target, ''))
+                                        fileops.require(setup_entries[''] == setup_root_id, 'Fixture setup identity changed')
                                         setup['symlink_timestamp_repairs'] = restore_setup_symlink_times(target, expected)
                                         operand = target
                                     argv = arguments(method, operation, binary, operand, dest, jobs=a.jobs)
@@ -514,6 +619,9 @@ def main():
                                         setup['validated'] &= setup['source_verification']['unchanged']
                                         if not setup['validated']:
                                             raise RuntimeError('Setup changed the source fixture; evidence retained')
+                                        fileops.require(snapshot_ids(before) == setup_entries
+                                                        and protected.isdisjoint(setup_entries.values()),
+                                                        'Fixture setup identity changed')
                                         uncertain = False
                                     if scan_mode and not setup_correctness['unchanged']:
                                         report['source_precheck_failure'] = setup_correctness
@@ -524,7 +632,9 @@ def main():
                                         cold_unavailable = 'cache purge unavailable; no further purge retries'
                                         report['cold_cache_unavailable'] = cold_unavailable
                                         record('unavailable', key | {'reason': cold_unavailable, 'cache_receipt': conditioning})
-                                        if target.exists(): fileops.remove_fixture(target)
+                                        remove_owned(binary, base, identity, {
+                                            'target': setup_entries if setup else {}, 'destination': {}},
+                                            keep=sample_keep, sentinel_stream=sentinel_stream)
                                         report.pop('active_operation', None)
                                         checkpoint()
                                         release('preparation')
@@ -570,6 +680,8 @@ def main():
                                         row['correctness'] = {'passed': False, 'reason': 'command or raw measurement failed'}
                                         checkpoint()
                                         raise RuntimeError('Required-reflink command or raw measurement failed; fixture retained')
+                                    target_remaining = setup is not None and os.path.lexists(target)
+                                    destination_entries = {}
                                     if row['exit_code'] == 0:
                                         if operation == 'scan':
                                             try:
@@ -583,13 +695,13 @@ def main():
                                             except (ValueError, KeyError, TypeError) as error:
                                                 row['correctness'] = {'passed': False, 'reason': str(error)}
                                         elif operation == 'delete':
-                                            row['correctness'] = {'passed': not os.path.lexists(operand), 'differences': []}
+                                            row['correctness'] = {'passed': not target_remaining, 'differences': []}
                                         else:
                                             after = native_correctness.snapshot(dest, observe_sharing=True) if operation == 'clone' and not linux else native_correctness.snapshot(dest)
                                             row['correctness'] = (native_correctness.verify_clone(before, after) if operation in ('clone', 'copy') else native_correctness.verify_move(before, after))
                                             if operation == 'move':
                                                 row['move_identity'] = row['correctness']['move_identity']
-                                            if operation == 'move' and os.path.lexists(operand):
+                                            if operation == 'move' and target_remaining:
                                                 row['correctness']['move_source_absent'] = False
                                     else:
                                         row['correctness'] = {'passed': False, 'reason': 'command failed'}
@@ -622,13 +734,19 @@ def main():
                                     if not row['validated'] or not row.get('ok'):
                                         blocked_methods.add(case)
                                         record('unavailable', key | {'reason': 'method failed; remaining identical attempts skipped'})
-                                    fileops.require((base / 'outside-sentinel').read_bytes() == b'keep outside linked trees\n', 'Operation followed a fixture symlink')
                                     if not row['source_unchanged']:
                                         uncertain = True
                                         raise RuntimeError('Operation changed the retained source fixture; preserved for inspection')
-                                    if not linux_clone: uncertain = False
-                                    fileops.no_mounts_below(binary, base)
-                                    for path in (target, dest): fileops.remove_fixture(path)
+                                    if operation in ('clone', 'copy', 'move') and row['exit_code'] == 0:
+                                        destination_entries = snapshot_ids(after)
+                                        layout = setup_entries if setup else source_layout
+                                        for relative, value in destination_entries.items():
+                                            fileops.require(relative in layout and value[2:] == layout[relative][2:]
+                                                            and (value == layout[relative] if setup else value not in protected),
+                                                            f'Unaccounted destination entry: {relative or "."}')
+                                    remove_owned(binary, base, identity, {
+                                        'target': setup_entries if target_remaining else {},
+                                        'destination': destination_entries}, keep=sample_keep, sentinel_stream=sentinel_stream)
                                     uncertain = False
                                     checkpoint()
                                     all_rows_valid &= row['validated'] and bool(row.get('ok'))
@@ -646,7 +764,9 @@ def main():
                             print(json.dumps({'run': run, 'fixture': name, 'operation': operation,
                                               'reference': reference, 'cache': cache, 'phase': phase}), flush=True)
                 if not linux_clone:
-                    fileops.remove_fixture(base / 'fixtures' if name in fileops.SAMPLES else base/name if name == 'installed_dependencies' else source)
+                    remove_owned(binary, base, identity, {cleanup_root.name: source_entries},
+                                 keep={sentinel.name: sentinel_id}, sentinel_stream=sentinel_stream)
+                    source_pending = False
         if linux_clone: uncertain = True
         fileops.require(all(fileops.digest(Path(path)) == value for path, value in executables.items()), 'Executable changed')
         current_sources = fileops.fingerprint_sources()
@@ -670,15 +790,16 @@ def main():
                 checkpoint()
             if base is None:
                 pass
-            elif uncertain or identity is None:
+            elif uncertain or sentinel_id is None or identity is None or (source_pending and report['status'] != 'complete'):
                 report['retained_fixture'] = str(base)
             else:
-                current = base.lstat()
-                fileops.require(stat.S_ISDIR(current.st_mode) and current.st_uid == os.getuid() and
-                                stat.S_IMODE(current.st_mode) == 0o700 and
-                                (current.st_dev, current.st_ino) == (identity.st_dev, identity.st_ino), 'Fixture identity changed')
-                fileops.no_mounts_below(binary, base)
-                shutil.rmtree(base)
+                # Deferred Linux source cleanup also waits for the final report checkpoint.
+                roots = {cleanup_root.name: source_entries} if source_pending else {}
+                roots[sentinel.name] = {'': sentinel_id}
+                require_fixture_base(base, identity)
+                remove_owned(binary, base, identity, roots, keep={}, sentinel_stream=sentinel_stream)
+                require_fixture_base(base, identity)
+                base.rmdir()
                 report['cleanup_passed'] = not base.exists()
         except BaseException as cleanup_error:
             report.update(passed=False, status='failed', retained_fixture=str(base),
@@ -711,7 +832,11 @@ def main():
             finally:
                 primary_error = sys.exc_info()[1]
                 try:
-                    journal.close()
+                    try:
+                        journal.close()
+                    finally:
+                        if sentinel_stream is not None:
+                            sentinel_stream.close()
                 except BaseException as close_error:
                     if primary_error is None: raise
                     print(f'Journal close also failed: {close_error}', file=sys.stderr)

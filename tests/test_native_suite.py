@@ -88,43 +88,47 @@ class NativeSuite(unittest.TestCase):
         else:
             info = path.stat()
             result = {'payload': path.read_bytes().hex(), 'mode': info.st_mode,
-                      'identity': (info.st_dev, info.st_ino)}
+                      'identity': (info.st_dev, info.st_ino),
+                      'entries': {'': {'kind': 'file', 'uid': info.st_uid, 'gid': info.st_gid, 'size': info.st_size,
+                                       'device_inode': [info.st_dev, info.st_ino]}}}
         self.snapshot_results.append(result)
         return result
 
     @staticmethod
     def compare(before, after, baseline=None):
-        if 'entries' in before: return COMPARE(before, after, baseline)
+        if 'payload' not in before: return COMPARE(before, after, baseline)
         equal = (before['payload'], before['mode']) == (after['payload'], after['mode'])
         return {'strict_equal': equal, 'independent_clone': True,
                 'sparse_preserved': True, 'differences': [] if equal else ['payload or mode']}
 
     @staticmethod
     def verify_clone(before, after):
-        if 'entries' in before: return VERIFY_CLONE(before, after)
+        if 'payload' not in before: return VERIFY_CLONE(before, after)
         return NativeSuite.compare(before, after) | {'independent_clone': before['identity'] != after['identity']}
 
     @staticmethod
     def verify_source(before, after):
-        if 'entries' in before: return VERIFY_SOURCE(before, after)
+        if 'payload' not in before: return VERIFY_SOURCE(before, after)
         differences = [key for key in ('payload', 'mode', 'identity') if before[key] != after[key]]
         return {'unchanged': not differences, 'differences': differences}
 
-    def fixtures(self, base, names):
+    def fixtures(self, base, names, *, bind):
         self.assertEqual(names, ['tiny_4kib'])
         self.fixture_calls.append(tuple(names))
         folder = base / 'fixtures'; folder.mkdir()
+        bind(folder)
         source = folder / 'tiny'
         source.write_bytes(b'tiny fixture payload')
+        bind(source)
         return {'tiny_4kib': source}
 
-    def scan_fixture(self, root, files, layout):
+    def scan_fixture(self, root, files, layout, *, bind):
         self.scan_fixture_calls.append((root, files, layout))
-        expected = SCAN_FIXTURE(root, 2, layout)  # Coordinator test; no 20k workload is executed.
+        expected = SCAN_FIXTURE(root, 2, layout, bind=bind)  # Coordinator test; no 20k workload is executed.
         self.scan_expected[str(root)] = expected
         return expected
 
-    def enrich_metadata(self, root, *, receipt, scan_layout=None, precision_links=()):
+    def enrich_metadata(self, root, *, receipt, bind, scan_layout=None, precision_links=()):
         self.assertEqual(tuple(precision_links), suite.native_fixtures.precision_link_paths(root.name))
         self.metadata_calls.append((root, scan_layout, len(self.snapshot_calls)))
         current = list(self.journal.iter_latest('metadata_preparation'))
@@ -199,7 +203,7 @@ class NativeSuite(unittest.TestCase):
                 'cpu_s': 0.2, 'rss_bytes': 16384, 'io_input_blocks': 0, 'io_output_blocks': 1,
                 'precision_floor': {'wall_s': 1e-9, 'user_s': 0.01, 'system_s': 0.01, 'cpu_s': 0.02}}
 
-    def run_suite(self, *, operations=('clone',), cache=('warm',), copy_tools=('cp-clone',), collector=None, command=None, fixture='tiny_4kib', extra=(), fixture_names=None, sharing=None, enrich=None, coverage=None, digest=None, system='Darwin', free_space=None):
+    def run_suite(self, *, operations=('clone',), cache=('warm',), copy_tools=('cp-clone',), collector=None, command=None, fixture='tiny_4kib', extra=(), fixture_names=None, sharing=None, enrich=None, coverage=None, digest=None, system='Darwin', free_space=None, check_mounts=False):
         fixture_names = (fixture,) if fixture_names is None else fixture_names
         argv = ['native_suite.py', *([] if system == 'Linux' else ['--binary', str(self.binary)]), '--scratch', str(self.root),
                 '--output', str(self.output), '--fixtures', *fixture_names, '--copy-tools', *copy_tools,
@@ -229,7 +233,8 @@ class NativeSuite(unittest.TestCase):
                 mock.patch.object(suite.native_fixtures, 'scan_fixture', side_effect=self.scan_fixture),
                 mock.patch.object(suite.native_fixtures, 'enrich_metadata', side_effect=enrich or self.enrich_metadata),
                 mock.patch.object(suite.native_fixtures, 'verify_metadata_coverage', side_effect=coverage or self.verify_metadata_coverage),
-                mock.patch.object(suite.fileops, 'no_mounts_below'),
+                mock.patch.object(suite.fileops, 'no_mounts_below',
+                                  side_effect=suite.fileops.no_mounts_below if check_mounts else None),
                 mock.patch.object(suite.fileops, 'manifest', side_effect=warm_manifest),
                 mock.patch.object(suite.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(2**60, 0, 2**60 if free_space is None else free_space)),
                 mock.patch.object(suite.native_metrics, 'collect', side_effect=collector or self.collect),
@@ -243,9 +248,10 @@ class NativeSuite(unittest.TestCase):
             ]
             for patch in patches: stack.enter_context(patch)
             if system == 'Linux':
-                def tiny_large(base, name, specification):
+                def tiny_large(base, name, specification, *, bind):
                     self.large_fixture_calls.append((name, dict(specification)))
                     path = base/name; path.write_bytes(b'tiny Linux coordinator fixture')
+                    bind(path)
                     return path
                 read_text = Path.read_text
                 stack.enter_context(mock.patch.object(suite.fileops, 'linux_mounts', return_value=[]))
@@ -779,11 +785,19 @@ class NativeSuite(unittest.TestCase):
             Path(argv[-1]).unlink()
             os.link(argv[-2], argv[-1])
             return receipt
-        report = self.run_suite(operations=('copy',), collector=alias)
+        with self.assertRaisesRegex(RuntimeError, 'Unaccounted destination entry'):
+            self.run_suite(operations=('copy',), collector=alias)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(report['status'], 'failed')
         self.assertFalse(report['passed'])
         self.assertEqual(len(self.measured), 1)
+        self.assertEqual(len(report['rows']), 1)
         self.assertFalse(report['rows'][0]['correctness']['independent_clone'])
         self.assertFalse(report['rows'][0]['validated'])
+        base = Path(report['retained_fixture'])
+        source, destination = base / 'fixtures' / 'tiny', base / 'destination'
+        self.assertTrue(source.samefile(destination))
+        self.assertEqual(source.read_bytes(), b'tiny fixture payload')
 
     def test_enrichment_failure_retains_partial_fixture_before_measurement(self):
         def enrich(root, **options):
@@ -1274,6 +1288,357 @@ class NativeSuite(unittest.TestCase):
                         self.assertEqual(row['stderr_b64'], '')
                         self.assertFalse(row['validated'])
                         self.assertNotIn('source_verification', row)
+
+    def after_fixture_comparisons(self, action):
+        append = JOURNAL.append
+
+        def inject(journal, kind, index, payload):
+            result = append(journal, kind, index, payload)
+            if kind == 'comparisons' and payload['phase'] == next(reversed(suite.native_metrics.PHASE_METRICS)):
+                source = self.metadata_calls[-1][0]
+                base = Path(journal.state['fixture_root'])
+                self.assertFalse((base/'target').exists() or (base/'destination').exists())
+                action(base, source)
+            return result
+
+        return mock.patch.object(JOURNAL, 'append', inject)
+
+    def test_failed_purge_only_removes_the_validated_setup(self):
+        for operation, replace in (('move', False), ('move', True), ('copy', False)):
+            with self.subTest(operation=operation, replace=replace):
+                self.output = self.root/f'purge-{operation}-{replace}.json'
+                def purge(argv, **options):
+                    if argv[0] == '/usr/bin/sudo':
+                        base = self.metadata_calls[-1][0].parent.parent
+                        target = base/'target'
+                        if replace:
+                            target.rename(base/'original-setup')
+                        if replace or operation == 'copy':
+                            target.mkdir()
+                            (target/'marker').write_bytes(b'keep')
+                    return self.command(argv, **options)
+
+                options = dict(cache=('cold',), operations=(operation,), command=purge, extra=('--runs', '1'))
+                if operation == 'move' and not replace:
+                    report = self.run_suite(**options)
+                    self.assertTrue(report['cleanup_passed'])
+                else:
+                    with self.assertRaisesRegex(RuntimeError, 'identity changed|Unexpected operation path'):
+                        self.run_suite(**options)
+                    report = json.loads(self.output.read_text())
+                    base = Path(report['retained_fixture'])
+                    self.assertEqual((base/'target/marker').read_bytes(), b'keep')
+                    self.assertFalse(report.get('cleanup_passed'))
+                self.assertEqual(report['unavailable'][0]['cache_receipt']['exit_code'], 1)
+                self.assertFalse(report['rows'])
+
+    def test_failed_purge_preserves_both_operands_when_sentinel_bytes_change(self):
+        original = {}
+
+        def purge(argv, **options):
+            if argv[0] == '/usr/bin/sudo':
+                base = self.metadata_calls[-1][0].parent.parent
+                for name in ('target', 'fixtures/tiny', 'outside-sentinel'):
+                    original[name] = (base/name).lstat()
+                sentinel = base/'outside-sentinel'
+                sentinel.write_bytes(b'X' + sentinel.read_bytes()[1:])
+            return self.command(argv, **options)
+
+        with self.assertRaisesRegex(RuntimeError, 'Fixture sentinel contents changed'):
+            self.run_suite(operations=('move',), cache=('cold',), command=purge, extra=('--runs', '1'))
+        report = json.loads(self.output.read_text())
+        base = Path(report['retained_fixture'])
+        self.assertEqual(report['status'], 'failed')
+        self.assertEqual(report['unavailable'][0]['cache_receipt']['exit_code'], 1)
+        self.assertFalse(report['rows'])
+        self.assertFalse(report.get('cleanup_passed'))
+        for name in ('target', 'fixtures/tiny', 'outside-sentinel'):
+            self.assertTrue(os.path.samestat(original[name], (base/name).lstat()))
+        self.assertEqual((base/'target').read_bytes(), b'tiny fixture payload')
+        self.assertEqual((base/'fixtures/tiny').read_bytes(), b'tiny fixture payload')
+        self.assertEqual((base/'outside-sentinel').read_bytes(), b'Xeep outside linked trees\n')
+
+    def test_failed_purge_rechecks_mounts_before_removing_setup(self):
+        mounted = None
+        def command(argv, **options):
+            nonlocal mounted
+            if argv[0] == '/usr/bin/sudo':
+                mounted = self.metadata_calls[-1][0].parent.parent/'target'
+            if argv[1:] == ['--json', 'volumes']:
+                paths = [self.root] if mounted is None else [self.root, mounted]
+                return subprocess.CompletedProcess(argv, 0, json.dumps([{'path': str(p)} for p in paths]).encode(), b'')
+            return self.command(argv, **options)
+
+        with self.assertRaisesRegex(RuntimeError, 'mounted filesystem'):
+            self.run_suite(operations=('delete',), cache=('cold',), command=command, check_mounts=True)
+        report = json.loads(self.output.read_text())
+        self.assertEqual(mounted.read_bytes(), b'tiny fixture payload')
+        self.assertFalse(report['rows'])
+        self.assertFalse(report.get('cleanup_passed'))
+
+    def test_reference_loss_preserves_row_and_continues_other_comparisons(self):
+        def collect(argv, **options):
+            result = self.collect(argv, **options)
+            if list(argv[:2]) == ['/bin/cp', '-cRp']:
+                Path(argv[-1]).write_bytes(b'wrong payload')
+            return result
+
+        report = self.run_suite(copy_tools=('cp-clone', 'cp'), collector=collect, extra=('--runs', '1'))
+        losses = [row for row in report['rows'] if row['method'] == 'cp-clone']
+        self.assertEqual(len(losses), 1)
+        self.assertFalse(losses[0]['validated'])
+        self.assertEqual(losses[0]['correctness']['differences'], ['payload or mode'])
+        self.assertEqual(sum(row['reference'] == 'cp' and row['validated'] for row in report['rows']), 40)
+        self.assertEqual(report['comparisons'], suite.summarize_report(report['rows'], 10))
+        self.assertTrue(report['cleanup_passed'])
+        self.assertFalse(report['passed'])
+
+    def test_scan_owns_neither_operation_path(self):
+        for name in ('target', 'destination'):
+            with self.subTest(path=name):
+                self.output = self.root/f'scan-{name}.json'
+                def inject(argv, **options):
+                    result = self.collect(argv, **options)
+                    base = self.metadata_calls[-1][0].parent
+                    (base/name).symlink_to('missing')
+                    return result
+
+                with self.assertRaisesRegex(RuntimeError, 'Unexpected operation path'):
+                    self.run_suite(operations=('scan',), fixture='scan_flat_20k', collector=inject)
+                report = json.loads(self.output.read_text())
+                self.assertEqual(os.readlink(Path(report['retained_fixture'])/name), 'missing')
+                self.assertEqual(len(report['rows']), 1)
+                self.assertFalse(report.get('cleanup_passed'))
+
+    def test_copy_cleanup_rechecks_validated_destination_and_disallows_target(self):
+        for path in ('destination', 'target'):
+            with self.subTest(path=path):
+                self.output = self.root/f'copy-{path}.json'
+                verify = self.verify_source
+                def inject(expected, actual):
+                    result = verify(expected, actual)
+                    base = self.metadata_calls[-1][0].parent.parent
+                    if path == 'destination':
+                        (base/path).rename(base/'original-output')
+                    (base/path).write_bytes(b'keep')
+                    return result
+
+                with mock.patch.object(self, 'verify_source', side_effect=inject), self.assertRaisesRegex(
+                        RuntimeError, 'identity changed|Unexpected operation path'):
+                    self.run_suite(operations=('copy',))
+                report = json.loads(self.output.read_text())
+                self.assertEqual(len(report['rows']), 1)
+                base = Path(report['retained_fixture'])
+                self.assertEqual((base/path).read_bytes(), b'keep')
+                if path == 'target':
+                    self.assertEqual((base/'destination').read_bytes(), b'tiny fixture payload')
+
+    def test_output_cleanup_checks_source_owner_and_group(self):
+        snapshot = self.snapshot
+        for operation, field in (('copy', 'uid'), ('clone', 'gid')):
+            with self.subTest(operation=operation, field=field):
+                self.output = self.root/f'owner-{field}.json'
+                def changed_owner(path, **options):
+                    observed = snapshot(path, **options)
+                    if Path(path).name == 'destination':
+                        observed['entries'][''][field] += 1
+                    return observed
+
+                with mock.patch.object(self, 'snapshot', side_effect=changed_owner), self.assertRaisesRegex(
+                        RuntimeError, 'Unaccounted destination entry'):
+                    self.run_suite(operations=(operation,))
+                report = json.loads(self.output.read_text())
+                base = Path(report['retained_fixture'])
+                self.assertEqual((base/'destination').read_bytes(), b'tiny fixture payload')
+                self.assertEqual((base/'fixtures/tiny').read_bytes(), b'tiny fixture payload')
+                self.assertFalse(report.get('cleanup_passed'))
+
+    def test_cleanup_rejects_extra_root_entry_before_removing_any_operand(self):
+        for phase in ('purge', 'sample', 'source'):
+            with self.subTest(phase=phase), ExitStack() as stack:
+                self.output = self.root/f'root-{phase}.json'
+                def add_sibling(base, source):
+                    (base/'unexpected').write_bytes(b'keep')
+
+                def purge(argv, **options):
+                    if argv[0] == '/usr/bin/sudo':
+                        source = self.metadata_calls[-1][0]
+                        add_sibling(source.parent.parent, source)
+                    return self.command(argv, **options)
+
+                def collect(argv, **options):
+                    result = self.collect(argv, **options)
+                    if phase == 'sample':
+                        source = self.metadata_calls[-1][0]
+                        add_sibling(source.parent.parent, source)
+                    return result
+
+                if phase == 'source':
+                    stack.enter_context(self.after_fixture_comparisons(add_sibling))
+                cold = phase == 'purge'
+                with self.assertRaisesRegex(RuntimeError, 'Unexpected operation path'):
+                    self.run_suite(operations=('move' if cold else 'copy',), cache=('cold' if cold else 'warm',),
+                                   command=purge, collector=collect, extra=('--runs', '1'))
+                report = json.loads(self.output.read_text())
+                base = Path(report['retained_fixture'])
+                self.assertEqual((base/'unexpected').read_bytes(), b'keep')
+                self.assertEqual((base/'fixtures/tiny').read_bytes(), b'tiny fixture payload')
+                if phase != 'source':
+                    self.assertEqual((base/('target' if cold else 'destination')).read_bytes(), b'tiny fixture payload')
+                self.assertFalse(report.get('cleanup_passed'))
+
+    def test_source_cleanup_rejects_an_extra_descendant_or_wrapper_sibling(self):
+        for profile in ('scan_flat_20k', 'tiny_4kib', 'installed_dependencies'):
+            with self.subTest(profile=profile):
+                self.output = self.root/f'extra-{profile}.json'
+                def prepare(root, *, bind, **options):
+                    root.mkdir()
+                    bind(root)
+                    config = root/'empty-user.npmrc'
+                    config.touch(exist_ok=False)
+                    bind(config)
+                    config.rename(self.root/'created-config')
+                    config.write_bytes(b'keep')
+                    source = root/'node_modules'
+                    source.write_bytes(b'test install')
+                    bind(source)
+                    return source
+
+                def inject(base, source):
+                    if profile != 'installed_dependencies':
+                        folder = source/'empty' if profile == 'scan_flat_20k' else source.parent
+                        (folder/'extra').write_bytes(b'keep')
+
+                install = ('--node', 'node', '--npm', 'npm', '--npm-cache', 'cache') if profile == 'installed_dependencies' else ()
+                with mock.patch.object(suite.native_fixtures, 'installed_dependencies', side_effect=prepare), \
+                        self.after_fixture_comparisons(inject), self.assertRaisesRegex(RuntimeError, 'identity changed'):
+                    self.run_suite(fixture=profile, operations=('scan' if profile == 'scan_flat_20k' else 'copy',),
+                                   extra=('--runs', '1', *install))
+                report = json.loads(self.output.read_text())
+                base = Path(report['retained_fixture'])
+                leaf = 'empty-user.npmrc' if profile == 'installed_dependencies' else 'extra'
+                self.assertEqual([p.read_bytes() for p in base.rglob(leaf)], [b'keep'])
+                self.assertTrue(self.metadata_calls[-1][0].exists())
+                self.assertFalse(report.get('cleanup_passed'))
+
+    def test_cleanup_preserves_same_bytes_sentinel_replacement_and_source(self):
+        def replace(base, source):
+            sentinel = base/'outside-sentinel'
+            sentinel.rename(self.root/'saved-sentinel')
+            sentinel.write_bytes((self.root/'saved-sentinel').read_bytes())
+
+        with self.after_fixture_comparisons(replace), self.assertRaisesRegex(RuntimeError, 'identity changed'):
+            self.run_suite(extra=('--runs', '1'))
+        report = json.loads(self.output.read_text())
+        self.assertIn('identity changed', report['error'])
+        base = Path(report['retained_fixture'])
+        self.assertEqual((base/'outside-sentinel').read_bytes(), b'keep outside linked trees\n')
+        self.assertEqual((base/'fixtures/tiny').read_bytes(), b'tiny fixture payload')
+        self.assertFalse(report.get('cleanup_passed'))
+
+    def test_source_cleanup_reads_late_mount_inventory(self):
+        for scenario in ('mounted', 'unknown', 'clear'):
+            with self.subTest(scenario=scenario):
+                self.output = self.root/f'cleanup-{scenario}.json'
+                mountpoint = None
+                observed = False
+
+                def mark(base, source):
+                    nonlocal mountpoint
+                    mountpoint = source/'empty'
+                    if scenario != 'clear':
+                        (mountpoint/'marker').write_bytes(b'keep')
+
+                def command(argv, **kwargs):
+                    nonlocal observed
+                    if argv[1:] != ['--json', 'volumes']:
+                        return self.command(argv, **kwargs)
+                    inventory = [{'path': str(self.root)}]
+                    if mountpoint is not None and not observed:
+                        observed = True  # A fallback cleanup would see a clear inventory.
+                        if scenario == 'mounted':
+                            inventory.append({'path': str(mountpoint)})
+                        elif scenario == 'unknown':
+                            inventory = []
+                    return subprocess.CompletedProcess(argv, 0, json.dumps(inventory).encode(), b'')
+
+                with self.after_fixture_comparisons(mark):
+                    options = dict(operations=('scan',), fixture='scan_flat_20k', extra=('--runs', '1'),
+                                   command=command, check_mounts=True)
+                    if scenario == 'clear':
+                        report = self.run_suite(**options)
+                        self.assertTrue(report['cleanup_passed'])
+                        self.assertFalse(Path(report['fixture_root']).exists())
+                    else:
+                        message = 'mounted filesystem' if scenario == 'mounted' else 'inventory is unavailable'
+                        with self.assertRaisesRegex(RuntimeError, message):
+                            self.run_suite(**options)
+                        report = json.loads(self.output.read_text())
+                        self.assertEqual(report['status'], 'failed')
+                        self.assertEqual(report['retained_fixture'], report['fixture_root'])
+                        self.assertFalse(report.get('cleanup_passed'))
+                        self.assertEqual((mountpoint/'marker').read_bytes(), b'keep')
+                self.assertTrue(observed)
+
+    def test_source_cleanup_refuses_swapped_file_container_or_base(self):
+        for swapped in ('source', 'container', 'base'):
+            with self.subTest(swapped=swapped):
+                self.output = self.root/f'replaced-{swapped}.json'
+                saved = self.root/f'original-{swapped}'
+                def replace(base, source):
+                    original = {'source': source, 'container': source.parent, 'base': base}[swapped]
+                    original.rename(saved)
+                    if swapped != 'source':
+                        source.parent.mkdir(mode=0o700, parents=True)
+                        if swapped == 'base':
+                            base.chmod(0o700)
+                    if swapped == 'container':
+                        # Even the expected source inode can be linked into a different container.
+                        os.link(saved/source.name, source)
+                    else:
+                        source.write_bytes(b'replacement')
+                    (source.parent/'marker').write_bytes(b'keep')
+
+                with self.after_fixture_comparisons(replace), self.assertRaisesRegex(
+                        RuntimeError, 'Fixture .*identity changed'):
+                    self.run_suite(extra=('--runs', '1'))
+                report = json.loads(self.output.read_text())
+                base = Path(report['retained_fixture'])
+                self.assertTrue(saved.exists())
+                self.assertEqual((base/'fixtures'/'marker').read_bytes(), b'keep')
+                self.assertTrue((base/'fixtures'/'tiny').is_file())
+                self.assertFalse(report.get('cleanup_passed'))
+
+    def test_failed_source_removal_retains_base_without_retry(self):
+        unlink = os.unlink
+        attempts = []
+        def fail(name, **kwargs):
+            if name == 'tiny':
+                attempts.append(name)
+                raise OSError('injected source removal failure')
+            return unlink(name, **kwargs)
+
+        with mock.patch.object(os, 'unlink', side_effect=fail), self.assertRaisesRegex(
+                OSError, 'injected source removal failure'):
+            self.run_suite(extra=('--runs', '1'))
+        report = json.loads(self.output.read_text())
+        base = Path(report['retained_fixture'])
+        self.assertEqual(attempts, ['tiny'])
+        self.assertEqual((base/'fixtures'/'tiny').read_bytes(), b'tiny fixture payload')
+        self.assertFalse(report.get('cleanup_passed'))
+
+    def test_deferred_linux_clone_cleanup_refuses_swapped_source(self):
+        def replace(base, source):
+            source.rename(self.root/'original')
+            source.write_bytes(b'replacement')
+
+        with self.after_fixture_comparisons(replace), self.assertRaisesRegex(RuntimeError, 'Fixture entry identity'):
+            self.run_suite(system='Linux', operations=('clone',), copy_tools=('cp-clone',), fixture='docs_5k_100mb')
+        report = json.loads(self.output.read_text())
+        base = Path(report['retained_fixture'])
+        self.assertEqual((self.root/'original').read_bytes(), b'tiny Linux coordinator fixture')
+        self.assertEqual((base/'docs_5k_100mb').read_bytes(), b'replacement')
+        self.assertFalse(report.get('cleanup_passed'))
 
     def test_invalid_destination_with_unchanged_source_is_cleaned(self):
         def collector(argv, **kwargs):

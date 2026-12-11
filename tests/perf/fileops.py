@@ -200,18 +200,30 @@ def selected_workloads(suite, names=None, operations=None):
     return selected
 
 
-def fixtures(base, names=None):
+def fixture_directory(path, created, bind, mode=0o750):
+    if path not in created:
+        fixture_directory(path.parent, created, bind, mode=0o777)
+        path.mkdir(mode=mode)
+        bind(path)
+        created.add(path)
+
+
+def fixtures(base, names=None, *, bind=lambda path, **kwargs: None):
     source = base / "fixtures"
     source.mkdir(mode=0o700)
+    bind(source)
     block = random.Random(42).randbytes(1024 * 1024)
     tiny, large = source / "tiny", source / "large"
     roots = {}
     if names is None or "tiny_4kib" in names:
-        tiny.write_bytes(block[:4096])
+        with tiny.open("xb") as stream:
+            stream.write(block[:4096])
+            bind(tiny, stream=stream)
         tiny.chmod(0o640)
         roots["tiny_4kib"] = tiny
     if names is None or "large_64mib" in names:
         with large.open("xb", buffering=0) as stream:
+            bind(large, stream=stream)
             for _ in range(64):
                 require(stream.write(block) == len(block), "Short fixture write")
         large.chmod(0o640)
@@ -221,17 +233,24 @@ def fixtures(base, names=None):
             continue
         root = source / name
         root.mkdir(mode=0o750)
+        bind(root)
+        directories = {root}
         for index in range(count):
             parent = root if count == 2000 else root / f"group-{index // 500:02}" / f"part-{index // 50 % 10:02}"
-            parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+            fixture_directory(parent, directories, bind)
             path = parent / f"file-{index:05}"
             payload = index.to_bytes(8, "little") + block[:504]
-            path.write_bytes(payload)
+            with path.open("xb") as stream:
+                bind(path, stream=stream)
+                stream.write(payload)
             path.chmod(0o750 if index % 97 == 0 else 0o640)
         first = next(root.rglob("file-00000"))
         (root / "relative-link").symlink_to(first.relative_to(root))
+        bind(root / "relative-link")
         (root / "dangling-link").symlink_to("absent-target")
+        bind(root / "dangling-link")
         (root / "outside-link").symlink_to(base / "outside-sentinel")
+        bind(root / "outside-link")
         roots[name] = root
     return roots
 
@@ -250,10 +269,12 @@ def git_command(root, *arguments):
         raise ChildCompletionUnknown("Git command did not finish cleanly; preserve its fixture") from exc
 
 
-def large_fixture(base, name, specification):
+def large_fixture(base, name, specification, *, bind=lambda path, **kwargs: None):
     """Materialize synthetic source bytes; a Git profile also has a real committed object store."""
     root = base / name
     root.mkdir(mode=0o750)
+    bind(root)
+    directories = {root}
     count, total = specification["files"], specification["bytes"]
     require(count > 0 and total >= count * 128, "Fixture sizes must allow complete file contents")
     block = random.Random(42).randbytes(1024 * 1024)
@@ -271,7 +292,7 @@ def large_fixture(base, name, specification):
             filename = f"page-{index:06}.html" if index % 5 == 0 else f"asset-{index:06}.bin"
         else:
             parent, filename = root / f"shard-{index // 100:04}", f"record-{index:06}.bin"
-        parent.mkdir(mode=0o750, parents=True, exist_ok=True)
+        fixture_directory(parent, directories, bind)
         prefix, suffix, payload = index.to_bytes(8, "little"), b"", block
         if filename.endswith(".html"):
             prefix = f"<!doctype html><html><title>Page {index}</title><body><pre>".encode()
@@ -280,6 +301,7 @@ def large_fixture(base, name, specification):
             prefix, suffix, payload = f"export const module{index} = '".encode(), b"';\n", text_block
         require(size >= len(prefix) + len(suffix), "Fixture file is too small for its format")
         with (parent / filename).open("xb", buffering=0) as stream:
+            bind(parent / filename, stream=stream)
             require(stream.write(prefix) == len(prefix), "Short fixture write")
             remaining = size - len(prefix) - len(suffix)
             while remaining:
@@ -289,13 +311,16 @@ def large_fixture(base, name, specification):
             require(stream.write(suffix) == len(suffix), "Short fixture write")
         (parent / filename).chmod(0o640)
     if name.startswith("git_"):
+        require(not os.path.lexists(root / ".git"), "Stale Git fixture metadata")
         git_command(root, "init", "--quiet", "--template=", "--initial-branch=main")
+        bind(root / ".git")
         git_command(root, "add", "--all")
         git_command(root, "commit", "--quiet", "-m", "Synthetic source fixture")
         git_command(root, "gc", "--quiet", "--prune=now")
         git_command(root, "fsck", "--full", "--strict")
         require(not git_command(root, "status", "--porcelain=v1", "--untracked-files=all").stdout,
                 "Generated Git fixture is not a clean committed repository")
+        bind(root / ".git", tree=True)
     return root
 
 
