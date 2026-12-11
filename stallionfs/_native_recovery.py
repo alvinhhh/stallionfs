@@ -10,7 +10,7 @@ import shlex
 import time
 
 from . import _native, core
-from .lifecycle import identity, finite_time, STALE_SECONDS
+from .lifecycle import entry_exists, identity, finite_time, STALE_SECONDS
 
 CATALOG = ('native-snapshot', 'native-restore', 'native-catalog-observe')
 MOVES = ('native-retire', 'native-return')
@@ -179,11 +179,18 @@ def _matching_mount(store, path, metadata, target, *, expected=None):
     return state, row
 
 
-def _read_compound(store, path, operation_id):
+def _read_compound(store, path, operation_id, *, unlocked_status=False):
     core.identifier(operation_id, 32)
     journal = store.root / 'journals' / (path.name + '.json')
-    if journal.exists():
-        record = core.read_json(journal)
+    if entry_exists(journal):
+        try:
+            record = core.read_json(journal)
+        except core.MetadataReplacedError:
+            if not unlocked_status:
+                raise
+            # The publisher replaces the active journal atomically. Try once
+            # more from lstat; the new descriptor must pass every check.
+            record = core.read_json(journal)
         if record.get('id') != operation_id:
             raise core.StallionError('A different operation owns this workspace; retained unchanged')
     else:
@@ -195,7 +202,7 @@ def _read_compound(store, path, operation_id):
             or record.get('operation') not in COMPOUND or record.get('phase') not in PHASES
             or record['target']['directory'] != str(path) or record['target']['component'] != 'image.sfs'):
         raise core.StallionError('Operation identity or workspace path changed; retained unchanged')
-    return record, journal.exists()
+    return record, entry_exists(journal)
 
 
 def _load_compound(store, path, operation_id):
@@ -270,8 +277,8 @@ def format_compound_status(status):
     return '\n'.join(lines)
 
 
-def compound_status(store, path, metadata, operation_id):
-    record, pending = _read_compound(store, path, operation_id)
+def compound_status(store, path, metadata, operation_id, *, unlocked_status=False):
+    record, pending = _read_compound(store, path, operation_id, unlocked_status=unlocked_status)
     status = {'workspace': path.name, 'operation': operation_id, 'phase': record['phase'],
               'pending': pending, 'path': str(path / 'volume'), 'native_operation': record, 'next_action': None}
     try:
