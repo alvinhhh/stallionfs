@@ -2055,6 +2055,83 @@ done.write_text('done')
                         os.close(descriptor)
                 self.assertTrue(self.lease_is_free())
 
+    def test_killed_ordinary_run_wrapper_leaves_writer_lease_held(self):
+        snapshot = self.snapshot()
+        payload = self.repo / 'file'
+        payload.write_text('live edit\n')
+        closed = self.stale()
+        cli = [sys.executable, '-m', 'stallionfs', '--root', str(self.store.root)]
+        cleanup_commands = ((('cleanup',), 'would_retire'), (('cleanup', '--apply'), 'retired'))
+
+        def command(*args, status=0):
+            result = subprocess.run([*cli, '--json', *args], capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, status, result.stderr or result.stdout)
+            return json.loads(result.stderr if status else result.stdout)
+
+        self.assertEqual(command('cleanup')['would_retire'], [self.workspace])
+        state_path = self.store._state(self.workspace)
+        identities = (lifecycle.identity(self.path), lifecycle.identity(self.repo))
+        ready = self.base / 'writer-ready'
+        writer = """import pathlib, sys
+pathlib.Path(sys.argv[1]).touch()
+if sys.stdin.buffer.read(1) == b'W':
+    pathlib.Path('file').write_text('writer finished\\n')
+"""
+        release = None
+        wrapper = subprocess.Popen([*cli, 'run', self.workspace, '--', sys.executable, '-c', writer, str(ready)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.wait_for(ready.exists, 'ordinary run writer readiness')
+            opened = state_path.read_bytes()
+            state = json.loads(opened)
+            self.assertEqual(state['status'], 'open')
+            self.assertIs(state['enrolled'], True)
+            self.assertNotEqual(state['generation'], closed['generation'])
+            self.assertNotIn('closed_at', state)
+            self.assertNotIn('auto_retire', state)
+            wrapper.kill()
+            self.assertEqual(wrapper.wait(timeout=5), -signal.SIGKILL)
+            self.assertFalse(self.lease_is_free())
+
+            managed_use = f'Workspace is in managed use: {self.workspace}'
+            for args, key in cleanup_commands:
+                result = command(*args)
+                self.assertEqual(result[key], [])
+                self.assertEqual(result['skipped'], [{'id': self.workspace, 'reason': managed_use}])
+
+            for args in (('close', self.workspace, '--quiescent'), ('remove', self.workspace),
+                         ('rollback', self.workspace, snapshot, '--quiescent')):
+                self.assertEqual(command(*args, status=1)['error'], managed_use, args[0])
+            self.assertEqual(state_path.read_bytes(), opened)
+            self.assertEqual((lifecycle.identity(self.path), lifecycle.identity(self.repo)), identities)
+            self.assertEqual(payload.read_text(), 'live edit\n')
+            for name in ('journals', 'recovery', 'trash', 'protected'):
+                self.assertEqual(list((self.store.root / name).iterdir()), [])
+            release = b'W'
+        finally:
+            # The surviving writer inherits stdin. EOF on failure cancels its write.
+            with wrapper.stdin, wrapper.stdout, wrapper.stderr:
+                try:
+                    _, errors = wrapper.communicate(input=release, timeout=8)
+                except subprocess.TimeoutExpired:
+                    if wrapper.poll() is None:
+                        wrapper.kill()
+                    wrapper.communicate(timeout=8)
+                    raise
+            self.wait_for(self.lease_is_free, 'ordinary run writer lease release')
+
+        self.assertEqual(payload.read_text(), 'writer finished\n', errors)
+        for args, key in cleanup_commands:
+            result = command(*args)
+            self.assertEqual(result[key], [])
+            self.assertEqual(result['skipped'], [])
+        self.assertEqual(state_path.read_bytes(), opened)
+        rolled_back = command('rollback', self.workspace, snapshot, '--quiescent')
+        previous = self.store.root / 'recovery' / rolled_back['recovery'] / 'repo'
+        self.assertEqual(lifecycle.identity(previous), identities[1])
+        self.assertEqual((previous / 'file').read_text(), 'writer finished\n')
+        self.assertEqual(payload.read_text(), 'original\n')
+
     def test_auto_retire_normal_and_nonzero_exit_observe_exact_session(self):
         self.store.enroll(self.workspace)
         self.store.cleanup_config(enabled=True)

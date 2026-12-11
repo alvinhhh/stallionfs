@@ -415,6 +415,33 @@ class NativeSuite(unittest.TestCase):
                 self.assertEqual(len(self.measured), prior)
                 self.assertTrue((retained/'target'/'one').exists() and (retained/'docs_5k_100mb'/'one').exists())
 
+    def test_linux_delete_rechecks_mounts_after_cache_preparation(self):
+        for phase, prior in (('resources', 0), ('timing', 10)):
+            with self.subTest(phase=phase), mock.patch.object(
+                    suite, 'cache_prepare', wraps=suite.cache_prepare) as conditioned:
+                self.measured.clear()
+                self.output = self.root/f'late-mount-{phase}.json'
+
+                def mounts():
+                    rows = [{'path': str(self.root)}]
+                    # The setup copy and its first mount check have already succeeded.
+                    if conditioned.call_count == prior + 1:
+                        target = self.metadata_calls[-1][0].parent/'target'
+                        rows.append({'path': str(target/'same-device-bind')})
+                    return rows
+
+                with self.assertRaisesRegex(RuntimeError, 'mounted filesystem'):
+                    self.run_suite(system='Linux', operations=('delete',), copy_tools=('cp',),
+                                   fixture='docs_5k_100mb', mounts=mounts)
+                report = json.loads(self.output.read_text())
+                self.assertEqual(len(self.measured), prior)
+                self.assertEqual(report['active_operation']['phase'], phase)
+                self.assertTrue(report['preparation'][-1]['validated'])
+                self.assertEqual(len(report['rows']), prior)
+                retained = Path(report['retained_fixture'])
+                for name in ('target', 'docs_5k_100mb'):
+                    self.assertEqual((retained/name/'one').read_bytes(), b'tiny Linux delete operand')
+
     def test_linux_delete_failure_retains_unremoved_operand_without_retry(self):
         def stays(argv, **kwargs):
             self.measured.append(argv)
