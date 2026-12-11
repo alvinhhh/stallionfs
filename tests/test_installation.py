@@ -2,6 +2,8 @@
 from contextlib import redirect_stderr, redirect_stdout
 import ctypes
 import errno
+import hashlib
+import importlib.util
 import io
 import json
 import os
@@ -459,6 +461,99 @@ class Installation(unittest.TestCase):
             self.assertFalse(result['ready'])
             self.assertEqual(result['gatekeeper']['state'], 'skipped')
             probe.assert_not_called()
+
+    @staticmethod
+    def source_install_tool():
+        tool = Path(__file__).resolve().parents[1] / 'tools/ci_source_install.py'
+        spec = importlib.util.spec_from_file_location('ci_source_install', tool)
+        source_install = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(source_install)
+        return source_install
+
+    def test_source_install_requires_the_complete_bundled_git_payload(self):
+        from stallionfs import _git_runtime
+
+        tool = self.source_install_tool()
+        git = self.root / '_git'
+        (git / 'bin').mkdir(parents=True)
+        binary = git / 'bin/git'
+        binary.write_bytes(b'test executable')
+        binary.chmod(0o755)
+        recipe = self.root / 'tools/build_git_runtime.py'
+        recipe.parent.mkdir()
+        recipe.write_bytes(b'test recipe')
+        manifest = {
+            'kind': 'package-git-runtime',
+            'build': {'recipe_sha256': hashlib.sha256(recipe.read_bytes()).hexdigest()},
+            'files': [{'path': 'bin/git', 'sha256': hashlib.sha256(binary.read_bytes()).hexdigest()}],
+        }
+        (git / 'manifest.json').write_text(json.dumps(manifest))
+        with patch.object(_git_runtime, 'regular_payload', wraps=_git_runtime.regular_payload) as admit:
+            with self.assertRaisesRegex(tool.AdmissionError, 'Git payload failed validation'):
+                tool.verify_git(self.root, git)
+            admit.assert_called_once_with(git, allow_wheel_umask=True)
+        with patch.object(_git_runtime, 'regular_payload', return_value={'manifest': manifest}):
+            tool.verify_git(self.root, git)
+            recipe.write_bytes(b'different recipe')
+            with self.assertRaisesRegex(tool.AdmissionError, 'source build recipe'):
+                tool.verify_git(self.root, git)
+
+    def test_source_install_reports_fixed_failure_categories_only(self):
+        tool = self.source_install_tool()
+        wheel = 'ERROR: Failed building wheel for stallionfs'
+        for lines, expected in (
+            (['Installing build dependencies ... error'], 'Build dependency setup failed'),
+            (['Pinned Git build input differs', wheel], 'Git source download or verification failed'),
+            ([wheel, 'with urllib.request.urlopen(URLS[name], timeout=30)'], 'Git source download or verification failed'),
+            ([wheel], 'StallionFS wheel build failed'),
+            ([], 'Source installation failed'),
+        ):
+            with self.subTest(expected=expected):
+                log = ['unrecognized diagnostic', *lines, 'other output']
+                self.assertEqual(tool.pip_failure(line + ' /private/example' for line in log), expected)
+
+    def test_source_install_admits_only_the_complete_missing_app_report(self):
+        source_install = self.source_install_tool()
+        app = self.root / 'missing.app'
+        scripts = self.root / 'venv/bin'
+        scripts.mkdir(parents=True)
+        executable = scripts / 'sfs'
+        executable.touch()
+        executable.chmod(0o755)
+        (self.bin / 'sfs').unlink()
+        store = self.root / 'absent-store'
+        macos = '15.6'
+        context = dict(version=installation.__version__, scripts=scripts, store=store, home=self.home, macos=macos)
+
+        with (patch.object(installation, 'APP', app), patch.object(source_install, 'APP', app),
+              patch.object(installation.sys, 'platform', 'darwin'),
+              patch.object(installation.sys, 'argv', [str(scripts / 'stallionfs-python')]),
+              patch.object(installation.platform, 'mac_ver', return_value=(macos, ('', '', ''), '')),
+              patch.dict(os.environ, {'PATH': str(scripts), 'STALLIONFS_HOME': str(store)}),
+              patch.object(installation, '_probe') as probe):
+            reports = []
+            for options in ([], ['--json']):
+                with redirect_stdout(io.StringIO()) as output, redirect_stderr(io.StringIO()) as error:
+                    self.assertEqual(cli.main([*options, 'doctor', '--installation']), 1)
+                self.assertEqual(error.getvalue(), '')
+                reports.append(output.getvalue())
+            probe.assert_not_called()
+            self.assertFalse(store.exists())
+
+            text, structured = reports
+            source_install.verify_doctor(text, structured, **context)
+            for field, value in (
+                ('command', {'state': 'error', 'error': 'probe failed'}),
+                ('signature', {'state': 'unknown'}),
+                ('gatekeeper', {'state': 'timeout'}),
+                ('python_helper', '/other/bin/stallionfs-python'),
+                ('store_root', {'path': '/other/store', 'exists': False}),
+            ):
+                changed = dict(json.loads(structured), **{field: value})
+                with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'structured installation report'):
+                    source_install.verify_doctor(text, json.dumps(changed, sort_keys=True) + '\n', **context)
+            with self.assertRaisesRegex(ValueError, 'text installation report'):
+                source_install.verify_doctor(text.split('\n', 1)[0] + '\n', structured, **context)
 
     def test_command_missing_dangling_foreign_and_admission_failure(self):
         link = self.bin / 'sfs'
