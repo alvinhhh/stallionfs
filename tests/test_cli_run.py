@@ -12,6 +12,7 @@ CLI_SCRIPT = textwrap.dedent('''\
     import contextlib
     from pathlib import Path
     import sys
+    import tempfile
     import types
 
     native = types.ModuleType('stallionfs._scan')
@@ -23,8 +24,10 @@ CLI_SCRIPT = textwrap.dedent('''\
     class FolderStore(core.Store):
         def __init__(self, root):
             self.root = Path.cwd()
+        @contextlib.contextmanager
         def _lease(self, workspace):
-            return contextlib.nullcontext(None)
+            with tempfile.TemporaryFile() as lease:
+                yield lease.fileno()
         def _reconcile(self, workspace):
             pass
         def object(self, kind, workspace):
