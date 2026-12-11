@@ -493,16 +493,22 @@ is also validated and preserved byte for byte.
 
 ## Linux/OpenZFS native references
 
-Linux admits the five original bulk profiles with clone/cp-clone or delete/cp.
-The separate ordinary-copy controls remain `docs_5k_100mb` and
-`dependencies_100k` with copy/cp. Each report selects one workload and method
-with warm cache, ten direct and ten resource samples, one run, and no
-StallionFS binary or worker-count option.
+Linux supports `copy/cp`, `clone/cp-clone` and `delete/cp` for
+`dependencies_100k`, `git_50k_2gb`, `cache_200k_10gb`, `docs_5k_100mb`
+and `dataset_2k_50gb`. Ordinary copy defaults to the docs fixture. Git, cache
+and dataset copies require explicit `--operations copy`. Select one workload
+and method per report, with warm cache, ten direct timing samples, ten GNU Time
+resource samples, one run, and no StallionFS binary or worker-count option.
+
+Use a writable Linux/OpenZFS dataset with sufficient free space, GNU cp and GNU
+Time. The dataset must support POSIX ACLs, user xattrs and observable sparse
+holes. The Git fixture also requires `/usr/bin/git`. Use a fresh report path
+and set the per-command timeout for the selected workload.
 
 ```sh
 python tests/perf/native_suite.py --scratch /path/on/zfs \
-  --output /path/to/new-copy.json --fixtures docs_5k_100mb \
-  --operations copy --copy-tools cp --cache warm --samples 10 --runs 1 --timeout 120
+  --output /path/to/new-copy.json --fixtures git_50k_2gb \
+  --operations copy --copy-tools cp --cache warm --samples 10 --runs 1 --timeout 600
 
 python tests/perf/native_suite.py --scratch /path/on/zfs \
   --output /path/to/new-clone.json --fixtures docs_5k_100mb \
@@ -513,13 +519,22 @@ python tests/perf/native_suite.py --scratch /path/on/zfs \
 `gnu-cp-reflink` executes `/bin/cp -a --reflink=always -- SOURCE DESTINATION`;
 an unsupported clone fails rather than falling back to byte copy. Both retain
 the same content, metadata, POSIX ACL/xattr, hardlink, sparse, independent-inode,
-unchanged-source and sentinel checks. A clone command, raw measurement or
-semantic failure stops the cell and retains the owned fixture and journal.
+unchanged-source and sentinel checks. Missing required source metadata or hole
+coverage refuses measurement. A destination metadata or hole mismatch, including
+unobservable hole ranges, invalidates the sample and prevents a complete
+ordinary-copy summary.
+
+The Git fixture is generated locally. Before treating separate reports as the
+same workload, require matching `metadata_preparation[].source_payload_sha256`
+values, including the `.git` payload, and verify comparable metadata and hole
+coverage separately. A matching profile name alone cannot establish equality.
+
 For deletion, `gnu-rm` times `rm -rf --one-file-system -- TARGET` on a fresh
 independent operand prepared with `gnu-cp` outside timing. The runner checks
-space before each copy and rechecks the owned paths and mount inventory before
-running the command. A failed clone or delete cell retains the fixture and
-journal. Do not resume or rerun a failed cell.
+space before each setup copy and rechecks the owned paths and mount inventory
+before running the command. A command, raw measurement or validation failure
+in a clone or delete cell stops collection and retains the fixture and journal.
+Do not resume or rerun a failed cell.
 
 Clone evidence has separate outcomes:
 
