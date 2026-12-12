@@ -446,13 +446,66 @@ the reported file name, length and digest for every expected file.
 
    Require the same committed and verified-mount evidence for rollback and
    check that its `snapshot` is `A`.
-   Capture the current mount row, then run `verify-a` again to require A's
-   exact bytes and B's `ENOENT`. Unmount normally and capture
+   Capture the current mount row and run `verify-a` again. In the current
+   mounted workspace, require A's exact bytes and B's absence (`ENOENT`).
+   Perform and verify the final ordinary unmount as in step 1, then capture
    `"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json snapshots "$ID"`.
-   Require a unique catalog row with `id` and `name` matching the returned
-   `recovery` and `view` matching `native_image_result.recovery_view`. This
-   proves recovery catalog membership only. Retained B bytes require separate
-   evidence.
+
+   **Read back displaced B from an isolated copy**
+
+   - From the first workspace's rollback response, set `RECOVERY` to
+     `recovery` (match `recovery-[0-9a-f]{32}` and
+     `native_image_result.recovery` exactly) and `VIEW` to
+     `native_image_result.recovery_view` (an integer from 1 through 32).
+     In the JSON array returned by `snapshots "$ID"` after the final unmount,
+     require exactly one row for that recovery name. Check that `id` and
+     `name` both equal `RECOVERY`, `view` equals `VIEW` and `backend` is
+     `native-image`. Use the first workspace's `ID` and `TRIAL` and set
+     `B_SHA256` to the independently verified `files.B.sha256` from its
+     pre-rollback `verify-b` record.
+   - From the final ordinary unmount's `native_operation.current_guard`, pin
+     `uuid`, `generation`, `committed_end` and `root_digest` as `UUID`,
+     `GENERATION`, `COMMITTED_END` and `ROOT_DIGEST`. Require 32 lowercase hex
+     digits for the UUID, positive decimal integers for generation and
+     committed end, and 64 lowercase hex digits for the root digest. Match
+     the guard's UUID and `[device, inode]` to the create response's
+     `native_image.uuid` and `native_image.file`. Match the guarded device and
+     inode to the original `$STORE/workspaces/$ID/image.sfs`.
+   - Keep the original unmounted and quiescent through readback. Copy it to
+     `$COPY_DIR/image.sfs`, where `COPY_DIR` is a fresh, empty, canonical
+     absolute directory owned by the operator with mode `0700` on local APFS
+     outside `STORE`. Require a fresh, inactive, operator-owned regular file
+     with mode `0600`, one link and a distinct device/inode pair. Independently
+     record the original's identity, size, modification and change times, and
+     whole-file SHA-256 before copying. Check that they match after copying
+     and that the copy has the same whole-file size and SHA-256. Record the
+     copy's device and inode. Use ordinary file metadata and hashing tools
+     (for example, `/usr/bin/stat` and `/usr/bin/shasum -a 256`).
+   - Use the reviewed checkout containing both the test reader and its image
+     implementation. Set `READER` to an unused private absolute output path
+     and compile and run it from the checkout without installing it.
+
+     ```sh
+     /usr/bin/xcrun clang -std=c11 -Wall -Wextra -O1 -I filesystem \
+       tests/fskit_recovery_readback.c filesystem/image.c -o "$READER"
+     "$READER" "$COPY_DIR" "$UUID" "$GENERATION" "$COMMITTED_END" "$ROOT_DIGEST" \
+       "$RECOVERY" "$VIEW" "$ID" "$TRIAL" "$B_SHA256"
+     ```
+
+   - The reader opens only the copy read-only and checks the pinned recovery
+     view and B's exact 94 bytes. Require exit zero and exactly one fresh
+     stdout JSON record emitted after successful close. Match `workspace`,
+     `trial`, `uuid`, `generation`, `committed_end`, `root_digest`, `recovery`
+     and `view` to the pins, `length` to 94 and `sha256` to `B_SHA256`.
+     Match `device` and `inode` to the independently recorded copy identity.
+     Check the image format against the pinned importer. For this release,
+     require `major` 0 and `minor` 6.
+     Keep the original, the copy and the evidence. Leave the copy unmounted
+     and unregistered.
+
+   A passing readback establishes B's bytes in the named recovery view of
+   the copy pinned after final unmount. The intervening remount leaves exact
+   commit continuity from the rollback receipt unverified.
 3. For the separate cross-boot phase, use the second workspace and normally
    unmount it as in step 1. Record the current boot UUID before the operator
    reboots the Mac. After reboot, require a different boot UUID, re-admit the
