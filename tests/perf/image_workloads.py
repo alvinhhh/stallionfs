@@ -407,22 +407,29 @@ def work_bounds(case, reference, candidate, corpus):
             limits['growth'] = reference['growth'] // 4
         if case == 'sparse_import':
             limits['read_bytes'] = (2 << 20) + 32 * candidate['source_data_bytes']
-        if case == 'tags':
-            if candidate['xattr_bytes'] < 4 * 8 * 48 * 32:
-                raise ValueError('incomplete tag coverage')
+        # Count positive-size requests, returned bytes and the largest logical
+        # source buffer. These are exact for both versions of the fixed fixtures.
+        old = new = (0, 0, 0)
+        if case == 'mixed':
+            # The nine-byte file tag has three names. The directory has one.
+            # Capture and comparisons visit each name. Load visits each inode.
+            old = new = (10 + 4, 10 * 9 + 4 * 5, 9)
+        elif case == 'tags':
+            calls = 4 * 8 * 48
+            old = new = (calls, calls * 32, 32)
             limits.update(reads=reference['reads'] // 2, growth=reference['growth'] // 2,
                           read_bytes=reference['read_bytes'] * 2 // 3)
-        if case == 'resource_fork':
-            # Each verification pass saves a full scratch read of the value.
-            limits['read_bytes'] = reference['read_bytes'] - 2 * candidate['fork_bytes']
-            # Four complete value passes. Include one one-byte capability probe per pass.
+        elif case == 'resource_fork':
             size = candidate['fork_bytes']
-            calls = 4 * ((size + 65535) // 65536 + 1)
-            limits.update(xattr_reads=calls, xattr_bytes=4 * size + 4, xattr_value_peak=65536)
-            if candidate['xattr_bytes'] < 4 * size or candidate['xattr_value_peak'] <= 0:
-                raise ValueError('incomplete resource-fork measurement')
-            # Each bounded scratch write replaces one whole-value transfer per pass.
-            limits['writes'] = reference['writes'] + (size + 65535) // 65536
+            windows = (size + 65535) // 65536
+            # Four complete value passes, each with a one-byte positioning probe.
+            old = (4, 4 * size, size)
+            new = (4 * (windows + 1), 4 * (size + 1), 65536)
+            limits['read_bytes'] = reference['read_bytes'] - 2 * size
+            limits['writes'] = reference['writes'] + windows
+        for row, expected in ((reference, old), (candidate, new)):
+            if (row['xattr_reads'], row['xattr_bytes'], row['xattr_value_peak']) != expected:
+                raise ValueError(f'{case} inconsistent attribute work')
     for metric, limit in limits.items():
         if not 0 <= candidate[metric] <= limit:
             raise ValueError(f'{case} {metric}={candidate[metric]} exceeds {limit}')

@@ -65,6 +65,40 @@ class PairedImageResults(unittest.TestCase):
             with self.subTest(metric=metric), self.assertRaises(ValueError):
                 self.check()
 
+    def test_recomputed_results_still_require_exact_attribute_passes(self):
+        report = dict(self.result, suite='resource', cases={})
+        fork = (64 << 20) + 23
+        for name, entries in (('resource_fork', 2), ('tags', 9)):
+            samples = sparse_samples()
+            for pair in samples:
+                for role in ('reference', 'candidate'):
+                    row = pair[role]
+                    del row['logical_bytes'], row['source_data_bytes']
+                    row.update(units=entries, inventory_dirents=entries + 1,
+                               directory_entries=3 * (entries + 1))
+                    if name == 'tags':
+                        row.update(xattr_reads=1536, xattr_bytes=49152, xattr_value_peak=32)
+                        if role == 'candidate':
+                            row.update(growth=40960, write_bytes=45056)
+                    elif role == 'candidate':
+                        row.update(fork_bytes=fork, xattr_reads=4104, xattr_bytes=4 * (fork + 1),
+                                   xattr_value_peak=65536)
+                    else:
+                        row.update(fork_bytes=fork, xattr_reads=4, xattr_bytes=4 * fork,
+                                   xattr_value_peak=fork)
+            report['cases'][name] = dict(samples=samples, summary=bench['summarize'](samples))
+        bench['verify_report'](report, HEAD, 'resource', 10)
+        for name in report['cases']:
+            for role in ('candidate', 'reference'):
+                for metric in ('xattr_reads', 'xattr_bytes', 'xattr_value_peak'):
+                    altered = copy.deepcopy(report)
+                    case = altered['cases'][name]
+                    case['samples'][2][role][metric] = 0
+                    case['summary'] = bench['summarize'](case['samples'])
+                    with self.subTest(case=name, role=role, metric=metric), \
+                            self.assertRaisesRegex(ValueError, 'inconsistent attribute work'):
+                        bench['verify_report'](altered, HEAD, 'resource', 10)
+
     def test_focused_checks_require_all_named_tests_and_clean_completion(self):
         checks = runpy.run_path(str(Path(__file__).with_name('perf') / 'image_checks.py'))
         module, methods = checks['FOCUSED']['sanitized']
@@ -81,11 +115,12 @@ class PairedImageResults(unittest.TestCase):
         suite = checks['select']('sanitized', unittest.TestSuite(selected))
         result = unittest.TestResult()
         suite.run(result)
-        self.assertTrue(checks['complete'](result, 6))
-        for count in (5, 7):
+        expected = len(methods)
+        self.assertTrue(checks['complete'](result, expected))
+        for count in (expected - 1, expected + 1):
             self.assertFalse(checks['complete'](result, count))
         result.addSkip(selected[0], 'missing fixture')
-        self.assertFalse(checks['complete'](result, 6))
+        self.assertFalse(checks['complete'](result, expected))
         self.assertFalse(checks['complete'](unittest.TestResult(), 0))
         with self.assertRaises(ValueError):
             checks['select']('image', unittest.TestSuite(selected))
