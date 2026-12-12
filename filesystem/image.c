@@ -3164,11 +3164,11 @@ static void encode_xattr(uint8_t row[MAX_ROW], sfs_inode owner, const void *name
 }
 /* The whole-value API often receives an unchanged fork, or an edit to
  * just its header. Bound the list of replacements and the overlay. When
- * either fills, stop comparing and use the ordinary dense builder. */
+ * either fills, the dense builder can still reuse the verified prefix. */
 typedef struct {
     reference source;
     unsigned count, page_bound;
-    uint64_t blocks[8];
+    uint64_t prefix, blocks[RAW_RUN];
 } xattr_delta;
 static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uint8_t *value,
                                         size_t length, xattr_delta *delta) {
@@ -3193,8 +3193,15 @@ static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uin
         for (size_t i = 0; i < n; i += CELL) {
             if (!memcmp(bytes+i, value+at+i, n-i < CELL ? n-i : CELL)) continue;
             if (count == sizeof(delta->blocks)/sizeof(delta->blocks[0]) ||
-                (count+1) * height > MAX_HEIGHT || (count+1) * (height+1) >= dense_count(length))
+                (count+1) * height > MAX_HEIGHT || (count+1) * (height+1) >= dense_count(length)) {
+                uint64_t prefix = (at+i) / CELL;
+                if (prefix > count) {
+                    delta->source = source;
+                    delta->count = count;
+                    delta->prefix = prefix;
+                }
                 return SFS_OK;
+            }
             delta->blocks[count++] = (at+i) / CELL;
         }
         at += n;
@@ -3204,6 +3211,42 @@ static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uin
     delta->page_bound = count * height;
     return SFS_OK;
 }
+/* Once a replacement exceeds the overlay bound, rebuild the dense index
+ * without appending an already compared prefix twice. All prefix cells
+ * are full, since the first excess change lies strictly after them. */
+static enum sfs_status emit_xattr_prefix(reader *r, prefix_builder *builder, const xattr_delta *delta,
+                                          const uint8_t *value, size_t length, uint64_t *remaining,
+                                          int *late) {
+    cursor c;
+    enum sfs_status e = cursor_start(&c, r, delta->source, MAP_EXTENT, UINT64_MAX, length, NULL);
+    if (e) return e;
+    reference changed[RAW_RUN];
+    uint8_t bytes[RAW_RUN * CELL];
+    for (unsigned i = 0; i < delta->count; ++i)
+        memcpy(bytes + i * CELL, value + delta->blocks[i] * CELL, CELL);
+    *late = 1;
+    r->phase = SFS_PHASE_RECORDS;
+    if (delta->count) {
+        e = append_run(r->h, RAW, bytes, delta->count, changed, remaining, NULL);
+        if (e) { if (e == SFS_IO) r->error = errno; return e; }
+    }
+    unsigned next = 0;
+    for (uint64_t block = 0; block < delta->prefix; ++block) {
+        uint8_t row[MAX_ROW];
+        int found;
+        r->phase = SFS_PHASE_READ;
+        e = cursor_next(&c, row, &found);
+        if (e) return e;
+        if (!found || get64(row) != block || get16(row+64) != CELL) return SFS_CORRUPT;
+        if (next < delta->count && block == delta->blocks[next]) encode_ref(row+8, &changed[next++]);
+        key k = number_key(block);
+        r->phase = SFS_PHASE_RECORDS;
+        e = prefix_feed(builder, 0, row, k, k, remaining);
+        if (e) { if (e == SFS_IO) r->error = errno; return e; }
+    }
+    return next == delta->count ? SFS_OK : SFS_CORRUPT;
+}
+
 /* The comparison proved every key exists. Replacing one row cannot
  * split a page. Keep the old tree immutable even for a detached pin. */
 static enum sfs_status apply_xattr_delta(reader *r, sfs_inode id, const xattr_delta *delta,
@@ -3272,13 +3315,14 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
     if (found && !remove && !read_value && length >= 16*CELL && length == get64(row+272)) {
         e = plan_xattr_delta(&r, row, value, length, &delta);
         if (e) goto failed;
-        if (delta.source.type) { count = delta.count; page_total = delta.page_bound; }
+        if (delta.source.type && !delta.prefix) { count = delta.count; page_total = delta.page_bound; }
     }
     uint64_t attr_bound = remove ? 3u * ha + 3u : found ? ha : 3u * (ha < MAX_HEIGHT ? ha + 1 : ha) + 3u;
     uint64_t inode_bound = id == 1 ? 0 : hi, total = old_cost, start;
-    if (!add64(total, count, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) ||
+    uint64_t raw_needed = delta.prefix ? count - delta.prefix + delta.count : count;
+    if (!add64(total, raw_needed, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) ||
         !add64(total, publication_cells(target, hi), &total) || !reserve_cells(h, total) || !aligned(h->eof, &start)) { e = SFS_LIMIT; goto failed; }
-    if (count && !delta.source.type) {
+    if (count && (!delta.source.type || delta.prefix)) {
         builder = calloc(1, sizeof(*builder)); if (!builder) { e = SFS_NOMEM; goto failed; }
         builder->h = h; builder->map = MAP_EXTENT; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = count;
         for (unsigned i = 1; i < levels; ++i) builder->input[i] = pages[i - 1];
@@ -3300,13 +3344,17 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
     e = target_get(&r, target, &owner); if (e) goto failed;
     if (!same_logical_node(&owner, &before)) { e = SFS_CORRUPT; goto failed; }
     ns = h->staged.ns; owner.attributes.change = t; extent = (reference){0};
-    if (delta.source.type) {
+    if (delta.source.type && !delta.prefix) {
         e = apply_xattr_delta(&r, id, &delta, value, length, &extent, &late);
         if (e) goto failed;
     } else if (count) {
-        uint64_t remaining; if (!add64(count, page_total, &remaining)) { e = SFS_LIMIT; goto failed; }
-        size_t consumed = 0;
-        uint64_t raw_count = 0;
+        uint64_t remaining; if (!add64(raw_needed, page_total, &remaining)) { e = SFS_LIMIT; goto failed; }
+        if (delta.prefix) {
+            e = emit_xattr_prefix(&r, builder, &delta, value, length, &remaining, &late);
+            if (e) goto failed;
+        }
+        size_t consumed = (size_t)delta.prefix * CELL;
+        uint64_t raw_count = delta.prefix;
         while (raw_count < count) {
             reference refs[RAW_RUN];
             uint8_t bytes[RAW_RUN * CELL];

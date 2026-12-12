@@ -21,7 +21,7 @@ BASE = 'a708e110d6163b12bc7786b3af5092a1b71c91bb'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'initialize', 'resave', 'update', 'verify')
 IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'tags', 'vendored', 'allocated')
-FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
+FORK_CASES = ('fork_resave', 'fork_edit', 'fork_tail', 'fork_replace')
 MUTATIONS = frozenset(('export', 'initialize', 'resave', 'update', *FORK_CASES))
 
 
@@ -314,6 +314,9 @@ def work_bounds(case, reference, candidate, corpus):
         limits['read_bytes'] += 128 * 1024
         if case == 'fork_replace':
             limits['writes'] = reference['writes'] // 4
+        elif case == 'fork_tail':
+            # A ninth edit at the end keeps the validated data prefix.
+            limits.update(growth=24 * 4096, write_bytes=25 * 4096)
         else:
             limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case in IMPORT_CASES:

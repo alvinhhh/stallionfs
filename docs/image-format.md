@@ -507,8 +507,13 @@ less than N. In that case K×(H+1) replaces N+Pe(N) in the reservation.
 An unchanged value uses zero for this term. The comparison verifies the
 extent root's first and last keys and authenticates up to eight cells before
 examining each window for changes. An excess change switches to the dense
-builder without comparing the remaining windows. Different lengths
-and streaming inputs always use the dense builder. No attributes or old
+index builder without comparing the remaining windows. If the first P
+cells before that change include K edits, the builder reuses the P−K
+already authenticated, unchanged data cells. It reserves N−P+K new data
+cells plus Pe(N) index cells and rewrites the entire remaining suffix.
+That can add comparison reads for the edited cells and another traversal
+of the prefix index. Different lengths and streaming inputs always use
+the dense builder without reusing a prefix. No attributes or old
 values are cached across operations.
 
 Removing an inode first counts K owned attributes without a list, probes the

@@ -481,7 +481,8 @@ int main(int argc, char **argv) {
     int mismatch = 0;
     static uint8_t first[CHUNK], middle[CHUNK], last[CHUNK];
     int fork_edit = !strcmp(op, "fork_edit"), fork_replace = !strcmp(op, "fork_replace");
-    int fork_set = fork_edit || fork_replace || !strcmp(op, "fork_resave");
+    int fork_tail = !strcmp(op, "fork_tail");
+    int fork_set = fork_edit || fork_tail || fork_replace || !strcmp(op, "fork_resave");
     sfs_pin pin;
     if (!strcmp(op, "seed-fork")) {
         db = fork_value(argv[4]);
@@ -502,6 +503,7 @@ int main(int argc, char **argv) {
         db = fork_value(argv[4]);
         size = FORK_BYTES;
         if (fork_edit) db[size-2] ^= 1;
+        if (fork_tail) for (size_t i = 0; i < 9; ++i) db[size-1-i*BLOCK] ^= 1;
         if (fork_replace) for (size_t i = 0; i < size; ++i) db[i] ^= 0xff;
     } else if (change) db = load(argv[5], &size);
     else if (sequential) db = load(argv[4], &size);

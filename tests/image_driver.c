@@ -3374,7 +3374,17 @@ static void xattr_reuse(void) {
     expect(h, 0, id, "abc");
     xattr_expect(h, 0, id, "tag", 3, data, n);
     xattr_expect(h, view, id, "tag", 3, original, n);
-    /* A ninth changed page uses the ordinary dense rebuild. */
+    /* Late fallback reuses the verified prefix, including changes before
+     * the last window. It also handles the partial final cell. */
+    for (unsigned i = 0; i < 9; ++i) data[n-1-i*CELL] ^= 8;
+    before = r.physical_end;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r));
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end <= before + 24*CELL);
+    xattr_expect(h, 0, id, "tag", 3, data, n);
+    xattr_expect(h, view, id, "tag", 3, original, n);
+    /* A ninth changed page with no matching prefix rebuilds everything. */
     for (unsigned i = 0; i < 9; ++i) data[i*CELL + 7] ^= 2;
     before = r.physical_end;
     OK(sfs_image_begin(h, &r));
