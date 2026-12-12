@@ -357,6 +357,31 @@ enum sfs_status sfs_image_close(sfs_image *, sfs_result *);
 enum sfs_status sfs_image_verify(sfs_image *, const sfs_verify_budget *, sfs_result *);
 
 enum sfs_status sfs_image_begin(sfs_image *, sfs_result *);
+
+/* Private prepared-clone loader. Only a fresh, empty 0.6 transaction accepts
+ * this stream. Each entry is a unique directory or regular file, ordered by
+ * (parent inode, name bytes), with its parent already defined. The loader
+ * assigns consecutive inodes starting at 2. Data arrives as increasing runs
+ * of mapped blocks, with a short block allowed only at EOF. No callbacks may
+ * reenter the handle. The caller owns all source cleanup, commit and FULL
+ * verification. A failed load never installs a partial namespace. */
+typedef struct {
+    sfs_inode parent;
+    enum sfs_kind kind;
+    uint8_t name[SFS_NAME_MAX];
+    size_t length;
+    uint64_t size, blocks;
+    sfs_metadata_initial metadata;
+} sfs_load_entry;
+typedef struct {
+    void *context;
+    int (*entry)(void *, sfs_inode id, sfs_load_entry *);
+    int (*data)(void *, uint64_t *offset, uint8_t *bytes, size_t capacity, size_t *length);
+    int (*finish)(void *);
+    int (*cancelled)(void *);
+} sfs_load_source;
+enum sfs_status sfs_image_load_sorted(sfs_image *, uint64_t count,
+                                      const sfs_load_source *, sfs_result *);
 enum sfs_status sfs_image_abort(sfs_image *, sfs_result *);
 #ifdef SFS_IMAGE_DIAGNOSTIC_TESTING
 /* Private helper only: boundary injection, absent from ordinary objects. */

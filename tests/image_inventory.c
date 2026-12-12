@@ -230,11 +230,97 @@ static void complete_import(void) {
     check_sparse(&c, destination);
     assert(!close(inventory_fd));
 }
+enum run_fault { GOOD, UNORDERED, REPEAT, FORWARD, NON_DIRECTORY, BAD_RUN, BAD_EOF,
+                 DUPLICATE_BLOCK, STOP_DATA, STOP_ENTRY, STOP_FINISH, STOP_CHECK };
+typedef struct { enum run_fault fault; unsigned chunk; } stream_input;
+static int stream_entry(void *context, sfs_inode id, sfs_load_entry *e) {
+    stream_input *input = context;
+    int dir = id == 2 && input->fault != NON_DIRECTORY;
+    e->kind = dir ? SFS_DIRECTORY : SFS_FILE;
+    e->metadata.mode = dir ? S_IFDIR|0700 : S_IFREG|0600;
+    e->parent = id == 2 ? 1 : 2;
+    unsigned name = (unsigned)id;
+    if (id == 10) {
+        if (input->fault == FORWARD) e->parent = id;
+        if (input->fault == REPEAT) name--;
+        if (input->fault == UNORDERED) name -= 2;
+        if (input->fault == STOP_ENTRY) return -1;
+    }
+    e->length = (size_t)snprintf((char *)e->name, sizeof(e->name), "e%05u", name);
+    if (id == 3) { e->size = 100 * CELL + 13; e->blocks = 49; }
+    return 0;
+}
+static int stream_data(void *context, uint64_t *at, uint8_t *bytes, size_t capacity, size_t *n) {
+    stream_input *input = context;
+    unsigned chunk = input->chunk++;
+    assert(capacity == 65536 && chunk < 4);
+    *at = chunk == 3 ? 100 * CELL : chunk * capacity;
+    *n = chunk == 3 ? 13 : capacity;
+    memset(bytes, (int)chunk+1, *n);
+    if (chunk == 1) {
+        if (input->fault == BAD_RUN) *at += 1;
+        if (input->fault == BAD_EOF) --*n;
+        if (input->fault == DUPLICATE_BLOCK) *at = 0;
+        if (input->fault == STOP_DATA) return -1;
+    }
+    return 0;
+}
+static int stream_finish(void *context) { return ((stream_input *)context)->fault == STOP_FINISH; }
+static int stream_cancelled(void *context) { return ((stream_input *)context)->fault == STOP_CHECK; }
+static void check_sorted_stream(void) {
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    for (int fault = GOOD; fault <= STOP_CHECK; ++fault) {
+        char name[36];
+        snprintf(name, sizeof(name), "ordered-%d", fault);
+        stream_input input = {.fault=(enum run_fault)fault};
+        sfs_load_source source = {&input, stream_entry, stream_data, stream_finish, stream_cancelled};
+        sfs_result r; sfs_image *h = NULL;
+        assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        enum sfs_status code = sfs_image_load_sorted(h, fault ? 14 : 773, &source, &r);
+        if (fault) {
+            assert(code == (fault >= STOP_DATA ? SFS_INCOMPLETE : SFS_INVALID));
+            assert(!r.transaction_active && !r.poisoned);
+        } else {
+            assert(code == SFS_OK && r.transaction_active);
+            assert(sfs_image_load_sorted(h, 1, &source, &r) == SFS_STATE);
+            assert(sfs_image_commit(h, &r) == SFS_OK && r.generation == 2);
+            assert(r.physical_end < (2u << 20));
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK);
+        assert(sfs_image_open(directory, name, &h, &r) == SFS_OK);
+        assert(r.generation == (fault ? 1 : 2));
+        sfs_entry e;
+        if (fault) {
+            assert(sfs_image_lookup(h, 0, 1, "e00002", 6, &e, &r) == SFS_NOT_FOUND);
+        } else {
+            int saturated = 0;
+            sfs_verify_budget budget = sfs_import_default_budget(r.physical_end, 773, 773, &saturated);
+            assert(!saturated && sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+            assert(sfs_image_lookup(h, 0, 2, "e00003", 6, &e, &r) == SFS_OK && e.inode == 3);
+            uint8_t buf[4110]; size_t got;
+            assert(sfs_image_read(h, 0, 3, 99 * CELL, buf, sizeof(buf), &got, &r) == SFS_OK && got == 4109);
+            for (unsigned i = 0; i < got; ++i) assert(buf[i] == (i < CELL ? 0 : 4));
+            /* A packed page must remain editable through the ordinary COW path. */
+            assert(sfs_image_begin(h, &r) == SFS_OK);
+            assert(sfs_image_remove(h, 57, &r) == SFS_OK);
+            assert(sfs_image_rename(h, 3, 2, "active", 6, &r) == SFS_OK);
+            assert(sfs_image_write(h, 3, 0, "abc", 3, &r) == SFS_OK);
+            assert(sfs_image_commit(h, &r) == SFS_OK);
+            budget = sfs_import_default_budget(r.physical_end, 773, 773, &saturated);
+            assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK);
+    }
+}
 int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
     check_runs();
     check_deep_reopen();
     complete_import();
+    check_sorted_stream();
     puts("PASS inventory");
     return 0;
 }

@@ -39,6 +39,7 @@ typedef struct {
     uint64_t count, value_end, range_end, current, directory_scratch;
     identity_slot *identities;
     size_t identity_capacity, identity_used;
+    int ordered_load;
     sfs_image *image;
 } importer;
 
@@ -502,6 +503,9 @@ static int inventory(importer *c) {
         if (slot->count!=(uint64_t)r.captured.st_nlink) return fail(c,"external-hardlink",ENOTSUP);
     }
     c->report->entries=c->count;
+    /* The value stream contains every attribute and symlink target.
+     * One inventory record per physical inode excludes aliases. */
+    c->ordered_load=c->count>12 && !c->value_end && c->identity_used==c->count;
     /* All link counts have been reconciled. Population, comparison and
      * verification use only the retained records from this point on. */
     free(c->identities); c->identities=NULL;
@@ -608,8 +612,84 @@ static sfs_metadata_initial initial(const record *r) {
         .access=timestamp(r->captured.st_atimespec),.modification=timestamp(r->captured.st_mtimespec)};
 }
 static int core(importer *c,enum sfs_status status) { return status==SFS_OK ? 0 : fail(c,status==SFS_INCOMPLETE ? "verification-incomplete" : status==SFS_LIMIT ? "capacity" : "core",0); }
-static int populate(importer *c) {
-    if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;
+/* Capture order is both inode order and (parent, name) order. A source
+ * with unique, attribute-free files and directories can therefore build
+ * both indexes directly. Keep the general mutation path for other inputs. */
+typedef struct {
+    importer *c;
+    record item;
+    int fd;
+    uint64_t range_index;
+    range data;
+} ordered_input;
+static int load_cancelled(void *context) {
+    ordered_input *input=context;
+    return poll(input->c);
+}
+static int load_entry(void *context,sfs_inode id,sfs_load_entry *out) {
+    ordered_input *input=context;
+    importer *c=input->c; record *r=&input->item;
+    uint64_t i=id-2; c->current=i;
+    if (poll(c) || get_record(c,i,r)) return -1;
+    if ((i && (r->parent>=i || !r->length || r->length>255)) || r->first!=i ||
+        (!S_ISREG(r->captured.st_mode) && !S_ISDIR(r->captured.st_mode)) ||
+        r->attributes!=r->attributes_end) return fail(c,"source-changed",ESTALE);
+    input->fd=open_record(c,i);
+    if (input->fd<0) return -1;
+    r->inode=id;
+    out->parent=i ? r->parent+2 : SFS_ROOT_INODE;
+    out->kind=S_ISDIR(r->captured.st_mode) ? SFS_DIRECTORY : SFS_FILE;
+    out->metadata=initial(r);
+    out->length=i ? r->length : 4;
+    memcpy(out->name,i ? r->name : "repo",out->length);
+    input->range_index=0; input->data=(range){0};
+    if (out->kind==SFS_DIRECTORY) return 0;
+    out->size=(uint64_t)r->captured.st_size;
+    if (r->ranges>c->range_end || r->range_count>(c->range_end-r->ranges)/sizeof(range))
+        return fail(c,"source-changed",ESTALE);
+    uint64_t end=0;
+    for (uint64_t j=0;j<r->range_count;++j) {
+        range area;
+        if (transfer(c,c->ranges,&area,sizeof(area),r->ranges+j*sizeof(area),0)) return -1;
+        if (area.start<end || area.start%CELL || area.end<=area.start || area.end>out->size ||
+            (area.end!=out->size && area.end%CELL)) return fail(c,"source-changed",ESTALE);
+        out->blocks+=(area.end-area.start)/CELL+!!(area.end%CELL);
+        if (!j) { input->data=area; input->range_index=1; }
+        end=area.end;
+    }
+    return 0;
+}
+static int load_data(void *context,uint64_t *offset,uint8_t *bytes,size_t capacity,size_t *length) {
+    ordered_input *input=context; record *r=&input->item; range *d=&input->data;
+    if (d->start==d->end) {
+        if (input->range_index>=r->range_count) return fail(input->c,"source-changed",ESTALE);
+        if (transfer(input->c,input->c->ranges,d,sizeof(*d),r->ranges+input->range_index*sizeof(*d),0)) return -1;
+        input->range_index++;
+        if (d->start>=d->end || d->end>(uint64_t)r->captured.st_size) return fail(input->c,"source-changed",ESTALE);
+    }
+    *offset=d->start; *length=d->end-d->start>capacity ? capacity : (size_t)(d->end-d->start);
+    if (transfer(input->c,input->fd,bytes,*length,*offset,0)) return -1;
+    d->start+=*length;
+    return 0;
+}
+static int load_finish(void *context) {
+    ordered_input *input=context; importer *c=input->c; record *r=&input->item;
+    if (S_ISREG(r->captured.st_mode) && (input->range_index!=r->range_count || input->data.start!=input->data.end))
+        return fail(c,"source-changed",ESTALE);
+    int failed=attributes(c,input->fd,r,0,0) || check_fd(c,input->fd,r) || put_record(c,c->current,r);
+    if (close_fd(c,input->fd)) failed=1;
+    input->fd=-1;
+    return failed ? -1 : 0;
+}
+static int populate_ordered(importer *c) {
+    ordered_input input={.c=c,.fd=-1};
+    const sfs_load_source source={.context=&input,.entry=load_entry,.data=load_data,
+                                  .finish=load_finish,.cancelled=load_cancelled};
+    int failed=core(c,sfs_image_load_sorted(c->image,c->count,&source,&c->report->original));
+    if (close_fd(c,input.fd)) failed=1;
+    return failed ? -1 : 0;
+}
+static int populate_general(importer *c) {
     for (uint64_t i=0;i<c->count;i++) {
         c->current=i; if (poll(c)) return -1;
         record r,parent; if (get_record(c,i,&r)) return -1;
@@ -659,6 +739,11 @@ static int populate(importer *c) {
     sfs_metadata_update root={.fields=SFS_META_MODE|SFS_META_UID|SFS_META_GID|SFS_META_FLAGS,
         .mode=S_IFDIR|0700,.uid=geteuid(),.gid=getegid()};
     if (core(c,sfs_image_set_metadata(c->image,SFS_ROOT_INODE,&root,&c->report->original))) return -1;
+    return 0;
+}
+static int populate(importer *c) {
+    if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;
+    if (c->ordered_load ? populate_ordered(c) : populate_general(c)) return -1;
     enum sfs_status status=sfs_image_commit(c->image,&c->report->commit);
     c->report->original=c->report->commit;
     if (core(c,status)) return -1;
