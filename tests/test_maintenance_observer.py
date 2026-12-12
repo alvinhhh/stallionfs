@@ -288,10 +288,18 @@ class Inert(unittest.TestCase):
                          lambda:subprocess.Popen(['/usr/bin/true'])):
                 with self.assertRaises(AssertionError):call()
         self.assertFalse((self.root/'forbidden').exists())
-        # Observer has no product import/dispatch path at all.
-        for node in ast.walk(ast.parse(OBSERVER.read_text())):
-            if isinstance(node,ast.Import):self.assertTrue(all(not a.name.startswith('stallionfs') for a in node.names))
-            if isinstance(node,ast.ImportFrom):self.assertEqual(node.level,0)
+        # Only the inventoried loader may import the installed validators.
+        tree = ast.parse(OBSERVER.read_text())
+        loader, = (node for node in tree.body if isinstance(node, ast.FunctionDef)
+                   and node.name == 'installed_validators')
+        admitted = set(ast.walk(loader))
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                self.assertFalse(any(a.name.split('.')[0] == 'stallionfs' for a in node.names))
+            elif isinstance(node, ast.ImportFrom):
+                self.assertEqual(node.level, 0)
+                if node.module.split('.')[0] == 'stallionfs':
+                    self.assertIn(node, admitted)
         for prohibited in ('Store','reconcile','lease','git','mount','unmount','native_engine'):
             with self.assertRaises(AttributeError):getattr(o,prohibited)
         self.assertEqual(self.check()['exit_code'],0)
@@ -572,6 +580,35 @@ class CleanupRegression(unittest.TestCase):
             records.append(caught.exception.cleanup_failures[0])
         self.assertIsNot(records[0], records[1]); self.assertEqual(*records)
         return records
+
+    def test_main_marks_cleanup_incomplete_for_unresolved_owned_child(self):
+        retention = self.retention()
+        self.addCleanup(retention.close)
+        child = types.SimpleNamespace(pid=987654321, poll=lambda: None)
+
+        def acquisition(*args):
+            o._UNRESOLVED_TOOLS.append(child)
+            return dict(status='no-known-blockers-at-observation', exit_code=0,
+                        cleanup_complete=True, cleanup_failures=[])
+
+        output = io.StringIO()
+        args = ['remove', '--authorization', '/inert', '--authorization-sha256', 'a'*64,
+                '--publisher', 'inert', '--retain', str(self.root)]
+        with patch.object(o, '_UNRESOLVED_TOOLS', []), \
+             patch.object(o, 'retained_read', return_value=b'{}'), \
+             patch.object(o, 'validate_authorization', return_value={}), \
+             patch.object(o, 'Retention', return_value=retention), \
+             patch.object(o, 'acquisition', side_effect=acquisition), \
+             contextlib.redirect_stdout(output):
+            status = o.main(args)
+        result = json.loads(output.getvalue())
+        self.assertEqual(status, 1)
+        self.assertEqual(result['exit_code'], status)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertEqual(result['owned_helpers_unresolved'], [child.pid])
+        self.assertIs(result['cleanup_complete'], False)
+        self.assertIs(result['maintenance_clearance'], False)
+        self.assertFalse(retention.access.fds)
 
     def test_main_returned_final_close_history_once(self):
         import io
@@ -954,17 +991,24 @@ class CleanupRegression(unittest.TestCase):
         args=['remove','--authorization','/inert','--authorization-sha256',pin,
               '--publisher',o.PUBLISHER_TEAM,'--retain',str(controls)]
         output=io.StringIO()
-        def write(name,*args):
-            if fail_report and name == 'observation.json':raise o.Refusal('report-write')
+        plan = dict(software_only_eligible=False, software_blockers=[], store_blockers=[])
+        writes = []
+        def write(name, *args):
+            writes.append(name)
+            if fail_report and name == 'observation.json':
+                raise o.Refusal('report-write')
         with patch.object(o,'Existing',return_value=a),patch.object(a,'names',side_effect=o.Refusal('read')), \
              patch.object(o.os,'close',side_effect=close),patch.object(o,'Retention',return_value=r), \
              patch.object(o,'original_request',return_value=request),patch.object(o,'retained_read',return_value=b'{}'), \
              patch.object(o,'validate_authorization',return_value=auth),patch.object(r,'write',side_effect=write), \
              patch.object(o,'actual_runtime',return_value={}),patch.object(o,'app_inventory',return_value=[]), \
              patch.object(o,'static_signature'),patch.object(o,'acquire_native',return_value=activity), \
-             patch.object(o,'software_plan',return_value={}),contextlib.redirect_stdout(output):
+             patch.object(o,'software_plan',return_value=plan),contextlib.redirect_stdout(output):
             self.assertEqual(o.main(args),1)
         result=json.loads(output.getvalue())
+        self.assertEqual(writes.count('observation.json'), 1)
+        if fail_report:
+            self.assertEqual(result['error']['code'], 'report-write')
         self.assertFalse(result['cleanup_complete']);self.assertTrue(result['cleanup_failures'])
         self.assertEqual(len(calls),len(store_fds));self.assertFalse(r.access.fds)
 
@@ -976,21 +1020,26 @@ class InstalledAnchor(unittest.TestCase):
     @contextlib.contextmanager
     def filesystem(self, path=o.APP, *, anchor_mode=0o775, anchor_uid=0,
                    anchor_gid=80, app_mode=0o755, symlink=None, changed=None,
-                   acl_failure=False, admin=None, member=False):
+                   acl_failure=False, admin=None, member=False,
+                   contents=None, group_writable=None):
         path = Path(path)
         nodes = {}
         for index, current in enumerate(reversed([path, *path.parents])):
             mode = anchor_mode if current.name == 'Applications' else app_mode if current == path else 0o755
             uid = anchor_uid if current.name == 'Applications' else 501 if current == path else 0
             gid = anchor_gid if current.name == 'Applications' else 20 if current == path else 0
+            if current == group_writable:
+                mode, uid, gid = 0o775, 0, 80
+            file = contents is not None and current == path
             nodes[current] = types.SimpleNamespace(st_dev=1, st_ino=100+index,
-                st_uid=uid, st_gid=gid, st_mode=stat.S_IFDIR|mode,
-                st_nlink=2, st_size=0, st_mtime_ns=1, st_ctime_ns=1)
+                st_uid=uid, st_gid=gid, st_mode=stat.S_IFREG|0o644 if file else stat.S_IFDIR|mode,
+                st_nlink=1 if file else 2, st_size=len(contents) if file else 0, st_mtime_ns=1, st_ctime_ns=1)
         opened = {}; closed = []; flags_seen = []; acl_seen = []
         def opening(name, flags, *, dir_fd=None):
             current = Path('/') if dir_fd is None else opened[dir_fd]/name
             flags_seen.append(flags)
-            self.assertTrue(flags & os.O_DIRECTORY and flags & os.O_NOFOLLOW)
+            self.assertTrue(flags & os.O_NOFOLLOW)
+            self.assertEqual(bool(flags & os.O_DIRECTORY), stat.S_ISDIR(nodes[current].st_mode))
             if current == symlink:
                 raise OSError(40, 'symlink rejected')
             fd = nodes[current].st_ino; opened[fd] = current
@@ -1006,6 +1055,9 @@ class InstalledAnchor(unittest.TestCase):
             acl_seen.append((opened[fd], ancestor))
             if acl_failure and opened[fd] == Path('/Applications'):
                 raise o.Refusal('unsupported-acl')
+        def pread(fd, size, offset):
+            self.assertEqual(opened[fd], path)
+            return contents[offset:offset+size]
         group = admin if admin is not None else types.SimpleNamespace(gr_name='admin', gr_gid=80)
         lookup = unittest.mock.Mock(return_value=group)
         with contextlib.ExitStack() as stack:
@@ -1016,6 +1068,8 @@ class InstalledAnchor(unittest.TestCase):
             stack.enter_context(patch.object(o.os, 'close', side_effect=closed.append))
             stack.enter_context(patch.object(o.os, 'getuid', return_value=501))
             stack.enter_context(patch.object(o.os, 'listdir', return_value=['unsafe'] if member else []))
+            if contents is not None:
+                stack.enter_context(patch.object(o.os, 'pread', side_effect=pread))
             stack.enter_context(patch.object(o, 'empty_acl', side_effect=acl))
             yield dict(opened=opened, closed=closed, flags=flags_seen, acl=acl_seen, lookup=lookup)
         self.assertEqual(set(opened), set(closed))
@@ -1077,6 +1131,40 @@ class InstalledAnchor(unittest.TestCase):
             with self.subTest(settings=settings), self.filesystem(**settings):
                 with self.assertRaises(o.Refusal) as caught: o.app_inventory(o.APP)
                 self.assertEqual(caught.exception.code, code)
+
+    def test_retained_fixed_role_accepts_exact_applications_anchor(self):
+        app = Path(o.APP)
+        leaf = app/o.DESCRIPTOR
+        anchor = Path('/Applications')
+        data = b'inert descriptor'
+        artifact = dict(descriptor_sha256=hashlib.sha256(data).hexdigest())
+        with self.filesystem(leaf, contents=data) as fs:
+            self.assertEqual(o.admitted_role(app, artifact, 'descriptor', 'installed-role-digest'), data)
+            fs['lookup'].assert_any_call('admin')
+            self.assertEqual([ancestor for path, ancestor in fs['acl'] if path == anchor], [True, True])
+            self.assertEqual([ancestor for path, ancestor in fs['acl'] if path == leaf], [False, False])
+
+        for settings in (dict(anchor_mode=0o777), dict(anchor_mode=0o2775),
+                         dict(anchor_uid=501), dict(anchor_gid=20),
+                         dict(admin=types.SimpleNamespace(gr_name='wheel', gr_gid=80)),
+                         dict(changed=anchor), dict(acl_failure=True)):
+            with self.subTest(settings=settings), self.filesystem(leaf, contents=data, **settings):
+                with self.assertRaises(o.Refusal):
+                    o.admitted_role(app, artifact, 'descriptor', 'installed-role-digest')
+
+    def test_retained_fixed_role_keeps_other_group_writable_ancestors_unsafe(self):
+        app = Path(o.APP)
+        data = b'inert descriptor'
+        artifact = dict(descriptor_sha256=hashlib.sha256(data).hexdigest())
+        with self.filesystem(app/o.DESCRIPTOR, contents=data, group_writable=app/'Contents'):
+            with self.assertRaises(o.Refusal):
+                o.admitted_role(app, artifact, 'descriptor', 'installed-role-digest')
+
+        for other_app in ('/Applications/Other.app', '/opt/Applications/StallionFS.app'):
+            leaf = Path(other_app)/o.DESCRIPTOR
+            with self.subTest(app=other_app), self.filesystem(leaf, contents=data):
+                with self.assertRaises(o.Refusal):
+                    o.retained_read(leaf)
 
 
 if __name__ == '__main__':

@@ -677,6 +677,12 @@ class Workspaces(unittest.TestCase):
                     '=anchor apple generic and identifier "com.alvinhhh.stallionfs" '
                     'and certificate leaf[subject.OU] = "' + _bundle.PUBLISHER_TEAM + '"', str(app)]),
                 ('discover', [str(host), '--discover-json'])])
+            for protocol in (True, 1.0):
+                with self.subTest(protocol=protocol):
+                    operation = Operation(dict(inventory, protocol=protocol))
+                    with self.assertRaisesRegex(StallionError, 'Native discovery did not return a complete inventory'):
+                        _native.qualify(operation, metadata)
+                    self.assertEqual(operation.calls[-1], ('discover', [str(host), '--discover-json']))
             variants = [('disabled', {'enabled': False}), ('wrong-url', {'url': '/different/module'}),
                         ('signature', {'signature_status': -1}), ('team', {'team_identifier': None}),
                         ('wrong-team', {'team_identifier': 'OTHER'}),

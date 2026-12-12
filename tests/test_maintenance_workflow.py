@@ -1,8 +1,9 @@
 """Owned inert fixtures for maintenance acquisition and software/STORE boundaries."""
 import copy
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, contextmanager, redirect_stdout
 import hashlib
 import importlib.util
+import io
 import json
 import os
 from pathlib import Path
@@ -12,13 +13,14 @@ import shutil
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 SOURCE = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location('maintenance_workflow',SOURCE/'filesystem/fskit/maintenance_observer.py')
 o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
 INSTALLED_VALIDATORS = o.installed_validators
 ACQUIRE_ATTACHMENTS = o.acquire_attachments
+ACQUIRE_NATIVE = o.acquire_native
 
 
 @contextmanager
@@ -209,7 +211,8 @@ class Upgrade(unittest.TestCase):
         self.validators = self.stack.enter_context(patch.object(o, 'installed_validators',
             side_effect=lambda release: contextlib.nullcontext(None)))
 
-    def release(self, app, source, observer, predecessors=None):
+    def release(self, app, source, observer, predecessors=None, *, git_input_inventory='1'*64,
+                extension_info=b'inert extension'):
         app.mkdir(mode=0o755)
         def write(name, data, mode=0o644):
             path = app/name; path.parent.mkdir(parents=True, exist_ok=True)
@@ -221,10 +224,10 @@ class Upgrade(unittest.TestCase):
         build = dict(bundle_id='com.alvinhhh.stallionfs', bundle_version='1' if source == 'a' else '2',
                      package_version='0.7.0', source_build_id=source*64)
         write('Contents/Info.plist', plistlib.dumps(dict(CFBundleIdentifier=build['bundle_id'], CFBundleVersion=build['bundle_version'])))
-        write('Contents/Extensions/StallionFS.appex/Contents/Info.plist', b'inert extension')
+        write('Contents/Extensions/StallionFS.appex/Contents/Info.plist', extension_info)
         write('Contents/Resources/Runtime/CPython/bin/python3.13', b'inert python', 0o755)
         write('Contents/Resources/Runtime/Git/bin/git', b'inert git', 0o755)
-        git = dict(o.GIT_CONTRACT, input_inventory_sha256='1'*64, payload_entries=1, payload_sha256='2'*64)
+        git = dict(o.GIT_CONTRACT, input_inventory_sha256=git_input_inventory, payload_entries=1, payload_sha256='2'*64)
         write(o.DESCRIPTOR, o.json_bytes(dict(schema=2, git=git, source_build_id=build['source_build_id'],
              package_version=build['package_version'], bundle_version=build['bundle_version'])))
         write(o.RESOURCE_ROLES['observer'], observer)
@@ -311,6 +314,95 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(result['store_access_eligible'])
         self.assertEqual((self.controls/'request.json').read_bytes(), before)
         self.assertEqual(o.app_inventory(self.old_path), self.session['old']['inventory'])
+
+    def test_cli_preserves_reaped_native_cleanup_evidence(self):
+        signature = self.signature
+        for operation in ('upgrade', 'remove', 'restore'):
+            if operation == 'remove':
+                self.install_candidate()
+            authorized = self.session if operation == 'upgrade' else o.upgrade_authority(self.session, 'candidate')
+            raw = o.json_bytes(authorized)
+            authorization = self.base/(operation+'.json')
+            authorization.write_bytes(raw)
+            authorization.chmod(0o600)
+            for case, complete, prior_fault in (('clean', True, False), ('native', False, False),
+                                                ('combined', False, True)):
+                with self.subTest(operation=operation, case=case):
+                    controls = self.base/(operation+'-'+case)
+                    controls.mkdir(mode=0o700)
+                    earlier = dict(code='close-failed', path=str(controls/'earlier-control'))
+                    process = Mock(pid=12346)
+                    process.wait.return_value = 0 if complete else 1
+
+                    def sign(path, requirement, retention, label):
+                        if prior_fault and label == 'external-leaf-signature':
+                            retention.cleanup_failures.append(earlier)
+                        return signature(path, requirement, retention, label)
+
+                    def launch(argv, **kwargs):
+                        leaf, verb, directory = argv
+                        directory = Path(directory)
+                        self.assertEqual(verb, 'retain')
+                        self.assertEqual(Path(leaf).read_bytes(), b'inert native leaf')
+                        started = o.time.time_ns()
+                        kernel = dict(pid=0, ppid=0, uid=0, start_sec=0, start_usec=0,
+                                      path=None, path_errno=2, stable=True, kernel=True)
+                        native = o.json_bytes(dict(schema=1, scope='global-kernel-snapshot', complete=True,
+                            uncertainties=[], boot_id='boot', started_ns=started, finished_ns=started+1,
+                            mounts=[], processes=[kernel], sessions=[]))
+                        receipt = dict(schema=1, worker_pid=12347, complete=complete, reaped=True, returncode=0,
+                            outcome='success' if complete else 'io-error', streams_eof=True,
+                            output_durable=True, output_readback=True, directory_bound=True,
+                            output_bound=True, cleanup_complete=complete, io_error=not complete,
+                            close_errors=not complete, output_bytes=len(native),
+                            output_sha256=hashlib.sha256(native).hexdigest())
+                        for name, data in (('native.json', native), ('native-completion.json', o.json_bytes(receipt))):
+                            path = directory/name
+                            path.write_bytes(data)
+                            path.chmod(0o600)
+                        return process
+
+                    args = [operation, '--root', str(self.store), '--retain', str(controls),
+                            '--authorization', str(authorization),
+                            '--authorization-sha256', hashlib.sha256(raw).hexdigest(), '--publisher', o.PUBLISHER_TEAM]
+                    if operation == 'upgrade':
+                        args.extend(['--phase', 'prepare', '--candidate-app', str(self.candidate_path)])
+                    output = io.StringIO()
+                    with patch.object(o, 'acquire_native', ACQUIRE_NATIVE), \
+                         patch.object(o, 'static_signature', side_effect=sign), \
+                         patch.object(o, '_UNRESOLVED_TOOLS', []) as unresolved, \
+                         patch('subprocess.Popen', side_effect=launch), redirect_stdout(output):
+                        status = o.main(args)
+                        self.assertEqual(unresolved, [])
+                    result = json.loads(output.getvalue())
+                    process.wait.assert_called_once_with(timeout=10)
+                    self.assertEqual(status, 0 if complete else 1, result)
+                    self.assertEqual(result['exit_code'], status)
+                    self.assertIs(result['cleanup_complete'], complete)
+                    self.assertIs(result['maintenance_clearance'], False)
+                    failure = controls/'failure.json'
+                    if complete:
+                        self.assertFalse(failure.exists())
+                        self.assertEqual(result.get('cleanup_failures', []), [])
+                        continue
+                    receipt, = controls.rglob('native-completion.json')
+                    launch_receipt = receipt.parent.parent/'native-launch.json'
+                    self.assertEqual(json.loads(launch_receipt.read_bytes()),
+                                     dict(pid=process.pid, reaped=True, returncode=1))
+                    expected = [dict(code='native-cleanup-incomplete', path=str(receipt))]
+                    if prior_fault:
+                        expected.append(earlier)
+                    for report in (result, json.loads(failure.read_bytes())):
+                        self.assertEqual(report['status'], 'blocked')
+                        self.assertEqual(report['exit_code'], 1)
+                        self.assertEqual(report['error']['code'], 'native-controller-refused')
+                        self.assertIs(report['cleanup_complete'], False)
+                        self.assertIs(report['maintenance_clearance'], False)
+                        self.assertNotIn('owned_helpers_unresolved', report)
+                        self.assertNotIn('next_action', report)
+                        self.assertCountEqual(report['cleanup_failures'], expected)
+                    self.assertFalse(any(controls.rglob('observation.json')))
+                    self.assertFalse((controls/'step-0000.json').exists())
 
     def test_authority_pair_controller_source_runtime_and_publisher_refuse(self):
         paths = (('controller','observer_sha256'), ('controller','artifact_id'),
@@ -698,9 +790,9 @@ class AcquisitionIntegration(unittest.TestCase):
             self.assertNotEqual(request['runtime'],auth['runtime'])
             return idle()
         original_observe=o.observe
-        def observe(request):
+        def observe(request, **kwargs):
             self.assertTrue((controls/'request.json').exists())
-            return original_observe(request)
+            return original_observe(request, **kwargs)
         retention=o.Retention(controls)
         try:
             with patch.object(pwd,'getpwuid',return_value=type('User',(),dict(pw_dir=str(home)))()), \
@@ -896,10 +988,11 @@ class BoundNativeConsumer(unittest.TestCase):
 class PopulatedUpgrade(Upgrade):
     """Real parser sources and controls; extension loading/hosting identity are inert doubles."""
     volume_uuid = '12345678-1234-1234-1234-123456789abc'
+    native_workspace = '1'*32
 
-    def release(self, app, source, observer, predecessors=None):
+    def release(self, app, source, observer, predecessors=None, **fixture):
         import importlib.machinery
-        result = super().release(app, source, observer, predecessors)
+        result = super().release(app, source, observer, predecessors, **fixture)
         package = app/'Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs'
         package.mkdir(parents=True)
         for name in o.VALIDATOR_SOURCES:
@@ -977,12 +1070,14 @@ class PopulatedUpgrade(Upgrade):
         self.save(path/'meta.json',meta); self.lifecycle(path,path/('repo' if backend == 'folder' else 'workspace.sparseimage'))
         return path, seed
 
-    def native_object(self, seed, *, modern=True):
-        path = self.store/'workspaces'/('1'*32); path.mkdir(mode=0o700)
+    def native_object(self, seed, *, modern=True, stage=None, discovery_fault=None):
+        path = self.store/'workspaces'/self.native_workspace; path.mkdir(mode=0o700)
         (path/'volume').mkdir(mode=0o700)
         image = path/'image.sfs'; image.write_bytes(b'opaque native contents\x00preserved'); image.chmod(0o600)
         anchor = dict(generation=2,root_digest='4'*64,committed_end=16384)
         target = dict(component='image.sfs',parent=[1,2],object=self.ident(path),file=self.ident(image),uuid='5'*32,anchor=anchor)
+        if stage is not None:
+            target['parent'] = self.ident(stage)
         receipt = dict(status=0,uuid=target['uuid'],device=target['file'][0],inode=target['file'][1],
             poisoned=False,transaction_active=False,phase=0,system_errno=0,coverage=0,incomplete_reason=0,
             limit_reason=0,fence_attempted=0,fence_succeeded=0,physical_end=16384,**anchor)
@@ -1001,8 +1096,12 @@ class PopulatedUpgrade(Upgrade):
             native_image=target,creation_proof='native-create.json')
         created = dict(operation='native-create',id=path.name,transaction=origin['transaction'],seed=seed,
                        native_image=target,import_contract='prepared-tree-v1',result=result)
-        with self.loaded(self.session['old']) as validators:
+        release = self.session['old'] if stage is None else self.same_artifact_authority()
+        with self.loaded(release) as validators:
             from stallionfs import _native_create_recovery as recovery, _native, _native_interval as interval
+            if stage is not None:
+                created['writer'] = self.completed_create_writer(
+                    origin, stage, release['store_runtime'], discovery_fault=discovery_fault)
             metadata = dict(recovery.installed_metadata(origin,self.ident(path.parent),'production',str(_native.HOST)),state='installed')
             live = validators.binding.historical_target(path,metadata)
             guard = dict(receipt,core_consumed=True,parent_close_errno=0)
@@ -1050,6 +1149,593 @@ class PopulatedUpgrade(Upgrade):
     def snapshot_store(self):
         return {str(p.relative_to(self.store)):(p.stat().st_mode,p.stat().st_ino,p.stat().st_mtime_ns,
             hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None) for p in self.store.rglob('*')}
+
+    def same_artifact_authority(self):
+        release = self.session['candidate']
+        result = authority(self.home)
+        for key in ('artifact', 'archive', 'inventory', 'store_runtime'):
+            result[key] = copy.deepcopy(release[key])
+        artifact = result['artifact']['id']
+        result.update(last_installed=artifact, executable_history=[artifact],
+                      store_history=dict(runtime=artifact, mutation='known-same-artifact'))
+        return result
+
+    def existing_native_store(self, *, stage=None, discovery_fault=None):
+        folder, seed = self.ordinary('folder')
+        names = ['seed-'+seed]
+        for workspace in (folder.name, self.native_workspace):
+            names.extend(('use-'+workspace, 'workspace-'+workspace))
+        for name in names:
+            (self.store/'locks'/name).touch(mode=0o600)
+        return folder, self.native_object(seed, stage=stage, discovery_fault=discovery_fault)
+
+    def completed_create_writer(self, origin, stage, runtime, *, discovery_fault=None):
+        from runpy import run_path
+        from stallionfs import _bundle, _native, _native_create_git as git
+        from stallionfs import _native_create_authority as authority, _native_create_request as request
+
+        # Load the existing inert builder against this test's exact package namespace.
+        packet = run_path(str(SOURCE/'tests/native_writer_fixture.py'))['writer'](origin, stage)
+        spec = packet['spec']
+        locks = self.store/'locks'
+        workspace, seed = origin['id'], origin['seed']
+        lease = locks/('use-'+workspace)
+        spec.update(install=True, runtime=runtime, store_lock=self.ident(self.store/'.lock'),
+                    workspace_lock=self.ident(locks/('workspace-'+workspace)), seed_lock=self.ident(locks/('seed-'+seed)),
+                    seed_identity=self.ident(self.store/'seeds'/seed))
+        retired_input = stage/'input'
+        repo = retired_input/'repo'
+        (repo/'.git').mkdir(parents=True, mode=0o700)
+        (repo/'.git/config').write_bytes(b'[core]\n\trepositoryformatversion = 0\n')
+        spec['input_identity'] = self.ident(retired_input)
+        actor_input = git.bindings(repo)
+        shutil.rmtree(retired_input)
+        spec['lease']['file'] = self.ident(lease)
+        lease.write_bytes((spec['lease']['generation']+'\n').encode())
+
+        def streams(row, stdout=b'', stderr=b''):
+            Path(row['stdout']).parent.mkdir(mode=0o700)
+            for key, data in (('stdout', stdout), ('stderr', stderr)):
+                path = Path(row[key])
+                path.touch(mode=0o600)
+                path.write_bytes(data)
+            row['output_bytes'] = len(stdout) + len(stderr)
+
+        app = _native.HOST.parents[2]
+        executable = str(app/_bundle.RELATIVE_PATHS['git'])
+        (stage/'actors').mkdir(mode=0o700)
+        environment = stage/'actors/environment'
+        environment.mkdir(mode=0o700)
+        for name in ('home', 'xdg', 'tmp', 'inspect'):
+            (environment/name).mkdir(mode=0o700)
+        (environment/'empty-config').touch(mode=0o600)
+        outputs = [(b'core.repositoryformatversion\n0\0', b''), (b'HEAD\n', b''),
+                   ((origin['commit']+'\n').encode(), b''), (b'', b''),
+                   (b'', f"Switched to a new branch '{spec['branch']}'\n".encode())]
+        for actor, (stdout, stderr) in zip(packet['actors'], outputs, strict=True):
+            actor.update(input=actor_input, runtime=runtime, executable=dict(path=executable, sha256=runtime['executable_sha256']))
+            actor['argv'][0] = executable
+            streams(actor, stdout, stderr)
+
+        discovery = stage/'discovery'
+        discovery.mkdir(mode=0o700)
+        profile = _native.PROFILES[spec['profile']]
+        extension = Path('Contents/Extensions/StallionFS.appex')
+        module_path = app/extension
+        info = plistlib.loads((self.installed/extension/'Contents/Info.plist').read_bytes())
+        module = dict(bundle_id=profile['bundle'], signing_identifier=profile['bundle'], short_name=profile['type'],
+                      url=str(module_path), enabled=True, signature_status=0, team_identifier=_bundle.PUBLISHER_TEAM,
+                      access_policy='contextual-writes', version=info['CFBundleVersion'],
+                      minimum_os=info['LSMinimumSystemVersion'])
+        other = dict(module, bundle_id='com.example.other', signing_identifier='com.example.other',
+                     url='/inert/Other.appex', enabled=False, short_name='other')
+        inventory = dict(protocol=1, ok=True, modules=[module, other])
+        if discovery_fault == 'missing-minimum-os':
+            del module['minimum_os']
+        elif discovery_fault == 'mismatched-minimum-os':
+            module['minimum_os'] = '27.0'
+        elif discovery_fault == 'mismatched-version':
+            module['version'] = '2'
+        elif discovery_fault == 'unrelated-module-field-type':
+            other['short_name'] = 7
+        elif discovery_fault == 'boolean-protocol':
+            inventory['protocol'] = True
+        elif discovery_fault == 'float-protocol':
+            inventory['protocol'] = 1.0
+        verify, = packet['preflight']['helpers']
+        discover = dict(verify, label='discover', argv=[spec['host'], '--discover-json'],
+                        stdout=str(discovery/'01-discover/stdout'), stderr=str(discovery/'01-discover/stderr'))
+        stdout = o.json_bytes(inventory)
+        stderr = b''
+        if discovery_fault in ('stdout-at-limit', 'oversized-stdout'):
+            # JSON whitespace makes the two stream sizes differ by a single byte.
+            limit = _native.DISCOVERY_BYTES + (discovery_fault == 'oversized-stdout')
+            stdout += b' ' * (limit - len(stdout))
+            stderr = b'inert diagnostic\n'
+        streams(verify)
+        streams(discover, stdout, stderr)
+        marker = request.marker(dict(spec, operation='native-create', final=str(self.store/'workspaces'/workspace),
+                                     candidate=str(stage/'owned'), spec_digest=request.digest(spec)))
+        for name, value in (('create-spec.json', spec), ('native-create', marker)):
+            member = stage/name
+            member.touch(mode=0o600)
+            member.write_bytes(request.encoded(value))
+        record = dict(marker, helpers=[verify, discover], discovery=inventory, child_pending=False,
+                      creation_attempted=False, outcome='preparing', actors=[], phase='preflight',
+                      native_image=dict(component='image.sfs', file=None, uuid=None, anchor=None))
+        self.save(discovery/'record.json', record)
+        return authority.packet(spec, dict(record, actors=packet['actors']))
+
+    def completed_create_store(self, *, discovery_fault=None):
+        extension = dict(CFBundleIdentifier='com.alvinhhh.stallionfs.module', CFBundleVersion='9',
+                         LSMinimumSystemVersion='27.1', EXAppExtensionAttributes=dict(FSShortName='stallionfs'),
+                         StallionFSAccessPolicy='contextual-writes')
+        self.candidate_path = self.base/'Create.app'
+        self.session['candidate'] = self.release(
+            self.candidate_path, 'c', self.controller.read_bytes(), extension_info=plistlib.dumps(extension),
+            git_input_inventory='9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700')
+        self.install_candidate()
+        stage = self.store/'staging'/('native-create-'+'2'*32)
+        stage.mkdir(mode=0o700)
+        _, native = self.existing_native_store(stage=stage, discovery_fault=discovery_fault)
+        return native, stage, self.same_artifact_authority()
+
+    def observe_same_artifact(self, operation, authorized, *, explicit=True, activity=None):
+        controls = Path(tempfile.mkdtemp(prefix='same-artifact-', dir=self.base))
+        authorization = controls.with_suffix('.json')
+        raw = o.json_bytes(authorized)
+        authorization.write_bytes(raw)
+        authorization.chmod(0o600)
+        leaf = controls/'stallionfs-maintenance'
+        directory = controls/'native'
+
+        def launch(argv, **kwargs):
+            self.assertEqual(argv, [str(leaf), 'retain', str(directory)])
+            self.assertEqual(leaf.read_bytes(), b'inert native leaf')
+            self.assertEqual(leaf.stat().st_mode & 0o777, 0o700)
+            retained = json.loads((controls/'request.json').read_bytes())
+            self.assertNotIn('activity', retained)
+            acquired_ns = retained['acquisition']['acquired_ns']
+            kernel = dict(pid=0, ppid=0, uid=0, start_sec=0, start_usec=0,
+                          path=None, path_errno=2, stable=True, kernel=True)
+            native = dict(schema=1, scope='global-kernel-snapshot', complete=True, uncertainties=[],
+                          boot_id=authorized['cooperation']['boot_id'], started_ns=acquired_ns,
+                          finished_ns=acquired_ns+1, mounts=[], processes=[kernel], sessions=[])
+            if activity == 'mounted':
+                native['mounts'].append(dict(source=str(self.store/'workspaces'/('1'*32)),
+                                             target=str(self.store/'workspaces'/('1'*32)/'volume'),
+                                             type='stallionfs'))
+            elif activity == 'unattributed':
+                native['processes'].append(dict(pid=12345, ppid=1, uid=os.getuid(), start_sec=1,
+                                                start_usec=0, path=None, path_errno=13, stable=True))
+            data = o.json_bytes(native)
+            receipt = dict(schema=1, worker_pid=12347, complete=True, reaped=True, returncode=0,
+                           outcome='success', streams_eof=True, output_durable=True, output_readback=True,
+                           directory_bound=True, output_bound=True, cleanup_complete=True,
+                           io_error=False, close_errors=False, output_bytes=len(data),
+                           output_sha256=hashlib.sha256(data).hexdigest())
+            for name, contents in (('native.json', data), ('native-completion.json', o.json_bytes(receipt))):
+                path = directory/name
+                path.write_bytes(contents)
+                path.chmod(0o600)
+            process = Mock(pid=12346)
+            process.wait.return_value = 0
+            return process
+
+        args = [operation, '--authorization', str(authorization), '--authorization-sha256',
+                hashlib.sha256(raw).hexdigest(), '--publisher', o.PUBLISHER_TEAM, '--retain', str(controls)]
+        if explicit:
+            args += ['--root', str(self.store)]
+        before = self.snapshot_store()
+        root_stamp = o.stamp(self.store.stat())
+        output = io.StringIO()
+        with patch.object(o, 'acquire_native', ACQUIRE_NATIVE), patch('subprocess.Popen', side_effect=launch), \
+                redirect_stdout(output):
+            exit_code = o.main(args)
+        self.assertEqual(self.snapshot_store(), before)
+        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['exit_code'], exit_code)
+        self.assertFalse(result['maintenance_clearance'])
+        self.assertFalse(result.get('store_access_eligible', False))
+        self.assertNotIn('next_action', result)
+        report_path = controls/'observation.json'
+        report = json.loads(report_path.read_bytes()) if report_path.exists() else None
+        if report is not None:
+            self.assertEqual(result['status'], report['status'])
+            self.assertEqual(exit_code, report['exit_code'])
+            self.assertFalse(report['maintenance_clearance'])
+            self.assertFalse(report['software_plan']['store_access_eligible'])
+            self.assertNotIn('next_action', report)
+        return result, report, controls
+
+    def test_same_artifact_remove_and_post_restore_recognize_retained_native_workspace(self):
+        folder, native = self.existing_native_store()
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        default = self.home/'Library/Application Support/stallionfs'
+        roots = [dict(literal=str(default), reason='default'), dict(literal=str(self.store), reason='explicit')]
+        for operation in ('remove', 'restore', 'reinstall'):
+            with self.subTest(operation=operation):
+                if operation != 'remove':
+                    saved_app = self.base/(operation+'-previous.app')
+                    self.installed.rename(saved_app)
+                    self.assertFalse(self.installed.exists())
+                    shutil.copytree(saved_app, self.installed)
+                result, report, controls = self.observe_same_artifact(operation, authorized)
+                self.assertEqual(result['exit_code'], 0, (result, report))
+                self.assertEqual(result['status'], 'no-known-blockers-at-observation')
+                self.assertEqual(result['retained'], str(controls))
+                self.assertTrue(result['cleanup_complete'])
+                self.assertEqual(result['cleanup_failures'], [])
+                self.assertTrue(report['cleanup_complete'])
+                self.assertEqual(report['cleanup_failures'], [])
+                self.assertTrue(report['complete'])
+                self.assertTrue(report['declaration_complete'])
+                self.assertEqual(report['blockers'], [])
+                self.assertEqual(report['operation'], operation)
+                self.assertEqual(report['old'], authorized['artifact'])
+                self.assertEqual(report['archives'], authorized['archive'])
+                self.assertEqual(report['runtime'], authorized['store_runtime'])
+                self.assertEqual(report['declared_roots'], roots)
+                missing, store = report['roots']
+                self.assertEqual([missing['input'], store['input']], roots)
+                self.assertEqual(missing['status'], 'absent-default')
+                self.assertEqual(missing['blockers'], [])
+                self.assertFalse(default.exists())
+                self.assertEqual(store['physical_identity'], self.ident(self.store))
+                self.assertEqual(store['blockers'], [])
+                self.assertEqual(store['omitted'], [])
+                self.assertEqual(set(store['coverage']), set(o.COLLECTIONS)|{'.lock', 'store.json', 'cleanup.json:absent'})
+                entries = {row['path']: row for row in store['entries']}
+                self.assertEqual(entries[str(folder)]['status'], 'recognized-offline-folder')
+                for lock in (self.store/'locks').iterdir():
+                    self.assertEqual(entries[str(lock)]['status'], 'idle-at-observation')
+                retained_native = entries[str(native)]
+                self.assertEqual(retained_native['status'], 'recognized-offline-native')
+                self.assertFalse(retained_native['blocking'])
+                self.assertNotIn('next_action', retained_native)
+                self.assertEqual(retained_native['identity'], self.ident(native))
+                self.assertEqual(retained_native['payload_identity'], self.ident(native/'image.sfs'))
+                for name in ('meta.json', 'native-binding.json', 'native-mount.json',
+                             'native-operations/'+('8'*32)+'/record.json'):
+                    path = native/name
+                    self.assertEqual(retained_native['control_hashes'][str(path.relative_to(self.store))],
+                                     hashlib.sha256(path.read_bytes()).hexdigest())
+                raw = (controls/'request.json').read_bytes()
+                request = json.loads(raw)
+                self.assertEqual(request['roots'], roots)
+                self.assertEqual(report['original_request_sha256'], hashlib.sha256(raw).hexdigest())
+                self.assertEqual(json.loads((controls/'authorization.json').read_bytes()), authorized)
+                activity = json.loads((controls/'activity.json').read_bytes())
+                self.assertEqual(report['activity'], activity)
+                self.assertEqual(report['request_binding'], o.digest(dict(request, activity=activity)))
+                self.assertEqual(activity['native_sha256'], o.digest(json.loads((controls/report['native_evidence']).read_bytes())))
+                self.assertTrue(json.loads((controls/'native-launch.json').read_bytes())['reaped'])
+        self.assertGreaterEqual(self.validators.call_count, 2)
+
+    def test_same_artifact_remove_recognizes_completed_create_stage(self):
+        native, stage, authorized = self.completed_create_store(discovery_fault='stdout-at-limit')
+        inventory = self.assert_completed_create_discovery_streams(native, 1024 * 1024)
+        self.assertIs(type(inventory['protocol']), int)
+        self.assertEqual(inventory['protocol'], 1)
+        module, other = inventory['modules']
+        self.assertEqual((module['version'], module['minimum_os']), ('9', '27.1'))
+        self.assertEqual(other['bundle_id'], 'com.example.other')
+        self.assertIs(other['enabled'], False)
+        result, report, controls = self.observe_same_artifact('remove', authorized)
+        self.assertEqual(result['exit_code'], 0, (result, report))
+        self.assertEqual(result['status'], 'no-known-blockers-at-observation')
+        self.assertTrue(report['complete'])
+        self.assertEqual(report['blockers'], [])
+        store = report['roots'][-1]
+        self.assertEqual(store['blockers'], [])
+        self.assertEqual(store['omitted'], [])
+        entries = {row['path']: row for row in store['entries']}
+        self.assertEqual(entries[str(native)]['status'], 'recognized-offline-native')
+        self.assertEqual(entries[str(stage)], dict(path=str(stage), status='recognized-completed-create',
+                                                  blocking=False, workspace=native.name, identity=self.ident(stage)))
+        for member in (native/'native-create.json', native/'native-mount.json'):
+            self.assertEqual(entries[str(native)]['control_hashes'][str(member.relative_to(self.store))],
+                             hashlib.sha256(member.read_bytes()).hexdigest())
+        self.assertEqual(result['retained'], str(controls))
+        self.assertTrue((controls/report['native_evidence']).is_file())
+
+    def test_same_artifact_remove_blocks_invalid_completed_create_stage(self):
+        native, stage, authorized = self.completed_create_store()
+        lease = self.store/'locks'/('use-'+native.name)
+        archive = stage/'discovery/record.json'
+        stream = stage/'actors/02-head/stdout'
+        cases = (
+            ('input', 'creation-stage-layout'), ('sidecar', 'creation-stage-layout'),
+            ('stream', 'creation-stage-layout'), ('length', 'creation-stage-log-length'),
+            ('lease', 'creation-stage-lease'), ('stage', 'creation-stage-identity'),
+            ('marker', 'creation-stage-marker'), ('discovery', 'archive-journal-disagreement'),
+            ('orphan', 'creation-stage-owner'),
+        )
+        for fault, code in cases:
+            with self.subTest(fault=fault), ExitStack() as rollback:
+                if fault == 'input':
+                    (stage/'input').mkdir(mode=0o700)
+                    rollback.callback((stage/'input').rmdir)
+                elif fault == 'sidecar':
+                    extra = stage/'actors/environment/inspect/sidecar'
+                    extra.touch(mode=0o600)
+                    rollback.callback(extra.unlink)
+                elif fault in ('stream', 'stage', 'orphan'):
+                    path = {'stream': stream, 'stage': stage, 'orphan': native}[fault]
+                    saved = self.base/'original'
+                    path.rename(saved)
+                    rollback.callback(saved.rename, path)
+                    if fault == 'stage':
+                        shutil.copytree(saved, stage)
+                        rollback.callback(shutil.rmtree, stage)
+                else:
+                    path = {'length': stream, 'lease': lease, 'marker': stage/'native-create', 'discovery': archive}[fault]
+                    raw = path.read_bytes()
+                    rollback.callback(path.write_bytes, raw)
+                    if fault == 'length':
+                        path.write_bytes(raw + b'x')
+                    elif fault == 'lease':
+                        path.write_bytes(b'0'*64 + b'\n')
+                    else:
+                        record = json.loads(raw)
+                        if fault == 'marker':
+                            record['spec_digest'] = '0'*64
+                        else:
+                            record['discovery']['modules'][0]['enabled'] = False
+                        path.write_bytes(o.json_bytes(record))
+                result, report, controls = self.observe_same_artifact('remove', authorized)
+                self.assertEqual(result['exit_code'], 1, (result, report))
+                self.assertEqual(result['status'], 'blocked')
+                store = report['roots'][-1]
+                self.assertIn(code, {item['code'] for item in store['blockers']})
+                self.assertIn(str(stage), store['omitted'])
+                self.assertNotIn(str(stage), [row['path'] for row in store['entries']])
+                self.assertTrue((controls/report['native_evidence']).is_file())
+
+    def assert_completed_create_discovery_blocked(self, native, stage, authorized, code):
+        result, report, _ = self.observe_same_artifact('remove', authorized)
+        self.assertEqual(result['exit_code'], 1, (result, report))
+        self.assertEqual(result['status'], 'blocked')
+        store = report['roots'][-1]
+        self.assertEqual([item['code'] for item in store['blockers']], [code], store['blockers'])
+        self.assertEqual(store['omitted'], [str(stage)])
+        entries = {row['path']: row for row in store['entries']}
+        self.assertNotIn(str(stage), entries)
+        self.assertEqual(entries[str(native)]['status'], 'recognized-offline-native')
+        self.assertFalse(entries[str(native)]['blocking'])
+
+    def test_same_artifact_remove_blocks_completed_create_missing_discovery_minimum_os(self):
+        fixture = self.completed_create_store(discovery_fault='missing-minimum-os')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def test_same_artifact_remove_blocks_completed_create_mismatched_discovery_minimum_os(self):
+        fixture = self.completed_create_store(discovery_fault='mismatched-minimum-os')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def test_same_artifact_remove_blocks_completed_create_mismatched_discovery_version(self):
+        fixture = self.completed_create_store(discovery_fault='mismatched-version')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def test_same_artifact_remove_blocks_completed_create_invalid_unrelated_discovery_module(self):
+        fixture = self.completed_create_store(discovery_fault='unrelated-module-field-type')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def test_same_artifact_remove_blocks_completed_create_boolean_discovery_protocol(self):
+        fixture = self.completed_create_store(discovery_fault='boolean-protocol')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def test_same_artifact_remove_blocks_completed_create_float_discovery_protocol(self):
+        fixture = self.completed_create_store(discovery_fault='float-protocol')
+        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+
+    def assert_completed_create_discovery_streams(self, native, stdout_size):
+        created = json.loads((native/'native-create.json').read_bytes())
+        preflight = created['writer']['preflight']
+        discover = preflight['helpers'][1]
+        stdout = Path(discover['stdout']).read_bytes()
+        stderr_bytes = Path(discover['stderr']).stat().st_size
+        self.assertEqual(len(stdout), stdout_size)
+        self.assertGreater(stderr_bytes, 0)
+        self.assertEqual(discover['output_bytes'], len(stdout) + stderr_bytes)
+        self.assertLess(discover['output_bytes'], 2 * 1024 * 1024)
+        inventory = json.loads(stdout)
+        self.assertEqual(inventory, preflight['discovery'])
+        return inventory
+
+    def test_same_artifact_remove_blocks_completed_create_oversized_discovery_stdout(self):
+        native, stage, authorized = self.completed_create_store(discovery_fault='oversized-stdout')
+        self.assert_completed_create_discovery_streams(native, 1024 * 1024 + 1)
+        self.assert_completed_create_discovery_blocked(native, stage, authorized, 'creation-stage-discovery-length')
+
+    def test_same_artifact_remove_blocks_overflowing_seed_created(self):
+        folder, _ = self.existing_native_store()
+        self.install_candidate()
+        seed_id = json.loads((folder/'meta.json').read_bytes())['seed']
+        seed = self.store/'seeds'/seed_id
+        metadata = seed/'meta.json'
+        raw = metadata.read_bytes()
+        self.assertEqual(raw.count(b'"created":123.0'), 1)
+        raw = raw.replace(b'"created":123.0', b'"created":1e400')
+        metadata.write_bytes(raw)
+
+        result, report, _ = self.observe_same_artifact('remove', self.same_artifact_authority())
+        self.assertEqual(result['exit_code'], 1, (result, report))
+        self.assertEqual(result['status'], 'blocked')
+        store = report['roots'][-1]
+        self.assertEqual([(item['code'], item['path']) for item in store['blockers']],
+                         [('nonfinite-json', str(seed))])
+        self.assertEqual(store['omitted'], [str(seed)])
+        self.assertNotIn(str(seed), [row['path'] for row in store['entries']])
+        self.assertEqual(metadata.read_bytes(), raw)
+
+    def test_same_artifact_retained_native_refuses_activity_and_invalid_history(self):
+        _, native = self.existing_native_store()
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        cases = (
+            ('mounted', None, 'activity-busy-or-unresolved'),
+            ('unattributed', None, 'activity-busy-or-unresolved'),
+            ('pending', native/'native-operations'/('8'*32)/'record.json', 'interval-owner-conflict'),
+            ('interval', native/'native-mount.json', 'interval-schema'),
+            ('marker', native/'native-mount.json', 'binding-resolution-marker'),
+            ('binding', native/'native-binding.json', 'invalid-native-binding'),
+            ('hosting', None, 'native-hosting-binding'),
+        )
+        for fault, changed, expected in cases:
+            with self.subTest(fault=fault), ExitStack() as rollback:
+                if changed is not None:
+                    raw = changed.read_bytes()
+                    rollback.callback(changed.write_bytes, raw)
+                    value = json.loads(raw)
+                    if fault == 'pending':
+                        value.update(outcome='prepared', child_pending=True)
+                    elif fault == 'interval':
+                        value['ordinary_interval']['workspace'] = '0'*32
+                    elif fault == 'marker':
+                        value['operation'] = '0'*32
+                    else:
+                        value['historical'] = '0'*64
+                    changed.write_bytes(o.json_bytes(value))
+                if fault == 'hosting':
+                    rollback.enter_context(patch.object(self, 'volume_uuid', '98765432-1234-1234-1234-123456789abc'))
+                activity = fault if fault in ('mounted', 'unattributed') else None
+                loads = self.validators.call_count
+                result, report, _ = self.observe_same_artifact('remove', authorized, activity=activity)
+                if activity is None:
+                    self.assertGreater(self.validators.call_count, loads)
+                else:
+                    self.assertEqual(self.validators.call_count, loads)
+                self.assertEqual(result['exit_code'], 1)
+                self.assertEqual(result['status'], 'blocked')
+                self.assertIsNotNone(report, result)
+                blockers = report['blockers'] + [blocker for root in report['roots'] for blocker in root['blockers']]
+                self.assertIn(expected, {blocker['code'] for blocker in blockers})
+                if activity is not None:
+                    key = 'mounts' if activity == 'mounted' else 'uncertainties'
+                    self.assertTrue(report['activity'][key])
+
+    def test_same_artifact_retained_native_refuses_missing_validator_source(self):
+        self.existing_native_store()
+        self.install_candidate()
+        package = self.installed/'Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs'
+        (package/'_native_binding.py').unlink()
+        authorized = self.same_artifact_authority()
+        authorized['inventory'] = o.app_inventory(self.installed)
+        artifact = o.digest(authorized['inventory'])
+        authorized['artifact']['id'] = artifact
+        authorized.update(last_installed=artifact, executable_history=[artifact],
+                          store_history=dict(runtime=artifact, mutation='known-same-artifact'))
+        result, report, _ = self.observe_same_artifact('remove', authorized)
+        self.assertGreaterEqual(self.validators.call_count, 1)
+        self.assertEqual(result['exit_code'], 1)
+        self.assertEqual(result['status'], 'blocked')
+        self.assertIsNotNone(report, result)
+        missing, store = report['roots']
+        self.assertEqual(missing['status'], 'absent-default')
+        self.assertEqual(store['input'], dict(literal=str(self.store), reason='explicit'))
+        self.assertFalse(store['complete'])
+        self.assertIn('validator-module-missing-or-ambiguous', {b['code'] for b in store['blockers']})
+        self.assertIn(str(self.store/'seeds')+'/*', store['omitted'])
+
+    def test_same_artifact_retained_native_refuses_absent_or_wrong_app(self):
+        self.existing_native_store()
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        self.installed.rename(self.base/'Removed.app')
+        for expected in ('FileNotFoundError', 'installed-inventory-mismatch'):
+            with self.subTest(expected=expected):
+                if expected == 'installed-inventory-mismatch':
+                    shutil.copytree(self.old_path, self.installed)
+                result, report, controls = self.observe_same_artifact('restore', authorized)
+                self.assertEqual(result['exit_code'], 1)
+                self.assertEqual(result['status'], 'blocked')
+                self.assertEqual(result['error']['code'], expected)
+                self.assertIsNone(report)
+                self.assertFalse((controls/'native').exists())
+        self.validators.assert_not_called()
+
+    def test_same_artifact_empty_and_absent_default_never_load_validators(self):
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        default = self.home/'Library/Application Support/stallionfs'
+        self.validators.side_effect = AssertionError('default observation loaded product validators')
+        for present in (False, True):
+            with self.subTest(present=present):
+                if present:
+                    self.store.rename(default)
+                    self.store = default
+                result, report, _ = self.observe_same_artifact('remove', authorized, explicit=False)
+                self.assertEqual(result['exit_code'], 0, (result, report))
+                self.assertEqual(result['status'], 'no-known-blockers-at-observation')
+                root, = report['roots']
+                self.assertEqual(root['input'], dict(literal=str(default), reason='default'))
+                self.assertEqual(root['entries'], [])
+                self.assertEqual(root['blockers'], [])
+                self.assertEqual(default.exists(), present)
+                if present:
+                    self.assertEqual(root['physical_identity'], self.ident(default))
+                else:
+                    self.assertEqual(root['status'], 'absent-default')
+        self.validators.assert_not_called()
+
+    def test_same_artifact_empty_and_absent_default_block_unbound_authority(self):
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        self.assertEqual(o.app_inventory(self.installed), authorized['inventory'])
+        artifact_id = authorized['artifact']['id']
+        self.assertEqual(o.digest(authorized['inventory']), artifact_id)
+        wrong_id = '0'*64
+        self.assertNotEqual(artifact_id, wrong_id)
+        default = self.home/'Library/Application Support/stallionfs'
+        self.validators.side_effect = AssertionError('unbound observation loaded product validators')
+
+        for present in (False, True):
+            if present:
+                self.store.rename(default)
+                self.store = default
+            self.assertEqual(default.exists(), present)
+            for fault in ('last-installed', 'executable-history', 'store-history', 'artifact-id'):
+                with self.subTest(present=present, fault=fault):
+                    authority = copy.deepcopy(authorized)
+                    if fault == 'last-installed':
+                        authority['last_installed'] = None
+                    elif fault == 'executable-history':
+                        authority['executable_history'] = []
+                    elif fault == 'store-history':
+                        authority['store_history']['mutation'] = 'unknown'
+                    else:
+                        authority['artifact']['id'] = wrong_id
+                        authority.update(last_installed=wrong_id, executable_history=[wrong_id])
+                        authority['store_history']['runtime'] = wrong_id
+                    result, report, _ = self.observe_same_artifact('remove', authority, explicit=False)
+                    self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        self.validators.assert_not_called()
+
+    def test_same_artifact_refuses_folder_workspace_with_double_dot_branch(self):
+        folder, seed = self.ordinary('folder')
+        for lock in ('seed-'+seed, 'use-'+folder.name, 'workspace-'+folder.name):
+            (self.store/'locks'/lock).touch(mode=0o600)
+        self.install_candidate()
+        authorized = self.same_artifact_authority()
+        metadata = folder/'meta.json'
+        value = json.loads(metadata.read_bytes())
+        self.assertEqual((value['name'], value['branch']), ('', 'stallionfs/'+folder.name))
+        result, report, _ = self.observe_same_artifact('remove', authorized)
+        self.assertEqual(result['exit_code'], 0, (result, report))
+        store = next(root for root in report['roots'] if root['input']['literal'] == str(self.store))
+        entry = next(row for row in store['entries'] if row['path'] == str(folder))
+        self.assertEqual(entry['status'], 'recognized-offline-folder')
+
+        value.pop('format')
+        value.update(name='bad..name', branch='stallionfs/bad..name-'+folder.name)
+        self.save(metadata, value)
+        result, report, _ = self.observe_same_artifact('remove', authorized)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        store = next(root for root in report['roots'] if root['input']['literal'] == str(self.store))
+        self.assertTrue(any(row['path'] == str(folder) for row in store['blockers']))
+        self.assertFalse(any(row['path'] == str(folder) and not row['blocking'] for row in store['entries']))
 
     def test_populated_folder_image_and_native_history_upgrade_preserves_data(self):
         _,seed=self.ordinary('folder');self.ordinary('image');self.native_object(seed)

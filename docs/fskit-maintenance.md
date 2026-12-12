@@ -9,13 +9,12 @@ cross-version controller below requires an explicit signed exact-pair declaratio
 and release qualification for the final artifacts.
 
 The implementation supplies a standalone native collector and an external
-observer. Same-artifact observation uses only the standard library; populated
-cross-version observation additionally uses the independently admitted installed
-package's bounded schema validators and read-only hosting identity primitive.
-Its parser reports and policy functions are diagnostics, not
-a maintenance reservation or execution capability. `maintenance_clearance` and
-`store_access_eligible` remain false. Follow this procedure only after the exact
-installed qualification rows below pass for the final signed artifact.
+observer. For populated stores that need structural validation, the observer can
+use bounded, read-only validators and a hosting identity check from the exact
+admitted installed package. Its reports describe conditions at observation time.
+`maintenance_clearance` and `store_access_eligible` remain false. Use this
+procedure for controlled qualification. End-user support requires the installed
+checks below to pass on the exact signed artifact.
 
 ## Delivery and independent admission
 
@@ -80,14 +79,18 @@ record through a separately authenticated release channel; a candidate's own
 resource, a locally calculated hash, or a self-reported publisher is insufficient.
 The compatibility resource deliberately contains no final/self hash.
 
-Before launching any installed Python, use trusted system static verification
-and the independently retained final record to admit the physical fixed-path
-app, its complete inventory, descriptor, interpreter and expected publisher.
-Do not run a candidate interpreter or Host to authenticate that candidate. For
-`codesign -R`, literal requirements start with `=`; for example the leaf requires
+Before launching the observer for withdrawal or after restoration, use trusted
+system static verification and the independently authenticated final release
+mapping. Verify the physical fixed-path app, complete inventory, runtime
+descriptor, interpreter, validator modules and extensions, and the expected
+publisher for each signed nested role. Match the external observer and standalone
+leaf to the authenticated release bytes and verify the leaf's publisher. Verify
+the provenance and fixed paths of the external system tools used for verification
+and observation. Follow the [exact layout checks](#exact-installed-layout-before-any-runtime-launch).
+Use the static checks to establish trust before starting the installed
+interpreter or Host. For `codesign -R`, start a literal requirement with `=`.
+The leaf requires
 `=anchor apple generic and identifier "com.alvinhhh.stallionfs.maintenance" and certificate leaf[subject.OU] = "4CQS5J4848"`.
-Independently check nested publishers; an outer deep signature check alone is
-not an assertion that every nested role has the expected publisher.
 
 Retain the admitted observer, leaf, exact app ZIP and release mapping outside
 the app in accessible owner-controlled storage before withdrawal. Copy controls
@@ -124,9 +127,11 @@ runtime, at the fixed path, with `-I -B -S`:
 /Applications/StallionFS.app/Contents/Resources/Runtime/CPython/bin/python3.13 -I -B -S /external/observer.py remove --authorization /external/session.json --authorization-sha256 EXPECTED --publisher 4CQS5J4848 --retain /external/new-observation --root /explicit/store
 ```
 
-Use `reinstall` or `restore` for those operations. The external directory must
-exist and be empty. No product module is imported, no site initialization or
-`.pth` processing occurs, and package-resource execution under
+Use `reinstall` or `restore` after the exact app has been restored and verified.
+Use a fresh empty external retention directory for each invocation. When
+structural validation is needed, the isolated observer loads only the inventoried
+validator modules and extensions from that installed app. Site initialization and
+`.pth` processing stay disabled. Package-resource execution under
 `__name__='maintenance_observer_resource'` stays inert.
 
 The observer acquires the account database home/default root, actual literal
@@ -142,7 +147,36 @@ architecture, GIL build, executable, isolation flags and initial search paths
 against independent expectations. It separately verifies static app/nested
 role signatures and hashes before collecting stores, and rechecks the full
 installed inventory afterward. The original request and separately retained
-activity have distinct hashes; native evidence cannot rewrite requested roots.
+activity have distinct hashes. Native evidence cannot rewrite requested roots.
+
+A missing default store with verified parents and an initialized empty store can
+be observed without creating anything. A populated native workspace can be
+recognized structurally when it is offline and its layout, physical and stable
+hosting bindings, lifecycle controls and terminal operation history validate.
+Missing explicitly requested stores, live or uncertain activity, unknown
+records and pending work still block the procedure. Recognition describes
+one invocation. The observer does not hash the full backing image, compare
+separate invocations, grant store access or edit the app.
+
+For same-artifact `remove`, `reinstall` and `restore` observations, a retained
+`staging/native-create-<transaction>` can be reported as
+`recognized-completed-create` when it belongs to a recognized offline native
+workspace and that workspace has no creation journal. The observer validates
+the retained writer proof against the creation request and physical identities.
+It checks the fixed layout and owner-only modes of the stage, including its
+creation spec, marker, actor logs and discovery archive. It validates terminal
+actor and discovery helper receipts and matches recorded output lengths to the
+retained streams. The retained store, seed, use and workspace locks must be
+idle during the check and match their recorded identities. The use lock's lease
+generation must also match.
+
+Stream lengths do not authenticate log bytes. Retained receipts do not replace
+the fresh checks for live activity. If the stage is unrecognized, stop and
+preserve the stage, store and report for separate qualification.
+
+New ordinary native helper `stdout` and `stderr` files are created with
+owner-only permissions. Preexisting helper logs with group or other read
+access still block observation.
 
 The leaf's typed `sysctl(KERN_PROC_ALL)` spine includes rows missed by
 libproc-only enumeration. `proc_pidpath` supplements those rows, with repeated
@@ -179,14 +213,21 @@ separate qualified same-runtime recovery route; keep unknown/mixed mutation
 history as a STORE blocker. The observer never initializes, reconciles, purges,
 mounts, unmounts, creates locks or reserves a store. Its existing finite
 per-root entry/document/control-byte limits and global request/output limits
-still apply. Complete enumeration can contain blockers; omitted scope,
-revalidation/close errors and serialization limits refuse explicitly.
+still apply. A complete inventory can contain blockers. Missing coverage,
+revalidation or close errors, and serialization failures stop the procedure.
+
+Check `ulimit -Sn` in the launch shell. The observer holds descriptors for
+one root at a time, including its operation records and logs. A limit of 256
+can be too low after the two-workspace trial below. If observation fails with
+`EMFILE`, preserve all evidence and repeat the full observation in a fresh
+retention directory with enough descriptor capacity. Keep every original root.
 
 ## Fresh observation without Python
 
-After removal, an interrupted copy or a reboot, use the already admitted
-external standalone leaf directly in a **new empty private child of the
-previously admitted external retention location**:
+When the app is absent or damaged, use only the independently verified external
+standalone leaf for native activity collection. This branch allows only
+software restoration. Run the leaf in a **new empty private child of the
+previously admitted external retention location**.
 
 ```text
 /external/stallionfs-maintenance retain /external/new-native-observation
@@ -229,10 +270,10 @@ silently replace it with the current default alone.
 
 ## Finite removal and restoration procedure
 
-1. Retain exact independently authenticated recovery bytes, final mapping,
-   original request and current history outside the app. Check complete archive
-   extraction, static signatures, fixed path and available copy space. An
-   estimate is not a space reservation; disk-full remains an interruption case.
+1. Retain exact independently authenticated recovery bytes, the final mapping,
+   current history and any existing request outside the app. Check complete
+   archive extraction, static signatures, fixed path and available copy space.
+   A full disk can still interrupt the copy.
 2. Establish the controlled/cooperative all-user window. Finish known helpers
    and managed descendants normally. Resolve only separately supported pending
    work under its exact runtime. Normally unmount each exactly identified owned
@@ -245,27 +286,63 @@ silently replace it with the current default alone.
    foreign entries; app-first deletion requires same-artifact restoration before
    the normal owned-link action. Other users manage their own links.
 4. Quit normally, use ordinary File System Extensions settings when required,
-   and inspect actual selection/enablement separately from app bytes. Repeat
-   fresh native/store observation after intended unmount/link/Settings changes.
-   Keep all writers stopped. Use Finder Move to Trash only for the exact admitted
-   app. Do not empty Trash or remove stores, sidecars or registration globally.
+   and inspect actual selection and enablement separately from app bytes.
+   After unmount, link and Settings changes, run the `remove` observation.
+   Save the following baseline privately outside the app and stores.
+
+   - Keep the authenticated release mapping and authorization for the exact
+     artifact. Save the ordered literal roots and reasons in `request.json`
+     and the root status, membership and physical identities in
+     `observation.json`.
+   - For each native workspace, retain `meta.json`, `native-create.json`,
+     `native-install.json`, `native-binding.json` and the separate
+     `lifecycle/ID.json` from the store. Preserve the applicable
+     `native-mount.json`, `native-operations/` and `native-reconciliations/`
+     records. Record the image UUID, the binding's `stable` fields, and the
+     current device and inode pairs with the boot UUID.
+   - Record `generation`, `root_digest` and `committed_end` from the validated
+     closed guard with the highest generation in those records. A catalog
+     operation can advance the generation after unmount. Stop if the latest
+     guard is uncertain or guards for the same generation disagree.
+   - For a same-byte claim, independently record each quiescent offline
+     backing's logical size and full SHA-256. Verify the file identity and
+     timestamps before and after hashing as in the
+     [persistence checks](#installed-native-image-persistence-qualification).
+
+   Keep all users and writers in the agreed downtime. Stop if any required
+   evidence is busy, incomplete or uncertain. Use Finder Move to Trash only
+   for the exact admitted app. Leave the withdrawn copy in Trash and preserve
+   stores, sidecars and registration.
 5. For reinstall/restoration, inspect actual target state using the table below.
    Copy only the independently admitted **same exact last artifact** to the
    physical fixed path using Finder. Cancellation, denied authorization,
    disk-full or interruption leaves the result unverified. Preserve all data,
    archives, original scope and observed uncertainty.
-6. Before store access, verify the installed full inventory/static signature,
-   descriptor and expected nested publishers again. Open only that fixed-path
-   app; use ordinary Settings enablement and admitted installed Host discovery.
-   Require exact URL/build/team, enabled state and unique supported type.
-   Wrong/stale/duplicate/unselected identity stops; no election reset or staging
-   copy launch. Reinspect each owned/foreign link separately.
-7. Repeat observation over the original denominator. Restore executable
-   availability separately from STORE readiness. Keep dormant pending requests
-   bound to their exact runtime for qualified recovery. Record the first
-   potentially mutating store dispatch externally; unknown dispatch counts as
-   potentially mutating. Then perform only the exact artifact's separately
-   qualified mount/read/write/persistence procedure.
+6. Before any restored runtime launches, repeat the independent final mapping
+   and external tool checks. Open only that fixed-path app. Use ordinary
+   Settings enablement and admitted installed Host discovery. Require the exact
+   URL, build and publisher team, enabled state and unique supported type.
+   Stop on wrong, stale, duplicate or unselected identity. Avoid election
+   resets and staging-copy launches. Reinspect owned and foreign links separately.
+   Quit the app normally and let its helpers exit before the next observation.
+7. Before store use, run `reinstall` or `restore` with the same original ordered
+   roots and reasons, including the original environment selection. Independently
+   compare the retained evidence for exact artifact identity, root and workspace
+   membership and identities, offline backing identities, image UUIDs and stable
+   hosting bindings, lifecycle and terminal operation controls, and terminal
+   generation, root digest and committed end. For a same-byte preservation
+   claim, independently repeat the quiescent size and full SHA-256 checks on the
+   same admitted backings and require both to match the baseline. Stop before
+   store use on a mismatch or on missing or uncertain evidence. Preserve all
+   copies, archives, stores, sidecars, registration, requests and observations.
+   A device number can change across boots. Compare the stable binding and
+   current identities for each boot. If the observer rejects the binding,
+   leave the store untouched.
+   Keep dormant pending requests bound to their exact runtime for separately
+   qualified recovery.
+   Record the first potentially mutating store dispatch externally and treat
+   unknown dispatch as potentially mutating. Proceed only with the exact
+   artifact's separately qualified mount, read, write and remount checks.
 
 | Actual state | Required action |
 | --- | --- |
@@ -293,7 +370,7 @@ clearance.
 | --- | --- |
 | Native producer/platform | SDK27 production build, final Developer ID nested+outer signatures, copied-leaf publisher verification, ARM64 and Intel paths independently. Current SDK26.2/ad-hoc owned fixtures are not this proof. |
 | Installed bootstrap | Exact fixed-path installed CPython flags/ABI/search path; hostile environment, wrong publisher, stale descriptor, external tamper and import-side-effect refusal. Copied-runtime evidence does not cover removal/reinstall. |
-| Normal removal/reinstall | Actual fixed-path Finder withdrawal and same-artifact reinstall; owned/no/dangling/foreign links and ordinary Settings/discovery results; preserve every requested store and external reference. |
+| Normal removal/reinstall | Actual fixed-path Finder withdrawal and exact reinstall with owned, absent, dangling and foreign links and ordinary Settings and discovery checks. Cover missing default, empty and populated offline native stores. Compare retained evidence for every original root and backing, including independent size and full SHA-256 for a same-byte claim. Preserve every store and external reference. |
 | Interruption/control loss | Cancel/denied authorization/disk full/partial copy, missing interpreter/leaf/request, controller death and reboot; fresh native evidence and same-artifact software-only recovery without reducing STORE scope. |
 | Real filesystem behavior | Normal unmount/remount and actual read/write/fsync/close/rename persistence with final signed artifact, including admitted namespace/metadata policy and lifecycle checks. |
 | Read-only metadata | Existing Documents ctime drift remains unresolved, including snapshot-only drift. Nonempty control ACLs remain unsupported. No fixture substitution or waiver closes these cases. |
@@ -853,8 +930,10 @@ interrupted same-artifact case or the admitted candidate-only upgrade repair
 above. Record cancellation/denial/space/copy failure as
 an interruption and reacquire before retry. An intact-wrong target with unknown
 or possibly newer history stops. Once installed bytes/static roles and ordinary
-Settings/discovery pass, run the restored admitted observer over the original
-roots; keep exact dormant requests pending for separately qualified recovery.
+Settings and discovery pass, quit the restored app normally and let its helpers
+exit. Then run the admitted observer over the original roots and complete the
+applicable [pre-use checks](#finite-removal-and-restoration-procedure).
+Keep exact dormant requests pending for separately qualified recovery.
 Reboot or resumed work at any point invalidates the snapshot and requires the
 whole fresh activity/boot/cooperation check again.
 

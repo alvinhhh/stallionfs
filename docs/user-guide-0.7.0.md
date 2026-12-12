@@ -25,20 +25,17 @@ Before deactivating and removing the old environment, confirm that your stores
 are outside it, including the default `~/Library/Application Support/stallionfs`
 and any stores selected with `STALLIONFS_HOME` or `--root`. Preserve those stores.
 
-There is no qualified end-user FSKit app upgrade or uninstall procedure on
-`main`. For controlled work on an already installed app, follow the
-[exact-artifact removal and restoration procedure](fskit-maintenance.md#finite-removal-and-restoration-procedure).
-Keep the authenticated recovery archive and every store. Stop all writers
-across users and normally unmount each identified owned workspace through the
-admitted app while it is intact. Stop if a workspace is busy or its mount state
-is uncertain. Quit normally and check the exact extension's selection and
-enablement in File System Extensions settings as directed by the procedure.
+Installed FSKit app removal, reinstall, restoration and upgrade remain
+unqualified until live verification with the exact signed artifacts. The
+[exact-artifact maintenance procedure](fskit-maintenance.md#finite-removal-and-restoration-procedure)
+covers controlled qualification. Keep the authenticated recovery archive,
+app copies and every store. Stop writers across all users and normally
+unmount each identified workspace while the verified app is intact. Stop if
+the app is incomplete, its versions disagree, or any workspace is busy or
+its state is uncertain. Never delete workspace data to unblock maintenance.
 
-If the app copy is incomplete or the app and extension have different product
-versions or build numbers, preserve the copies and stores until you can verify
-the exact installed artifact. The bundled
-`sfs command install` and `sfs command remove` only manage the owned
-per-user `~/.local/bin/sfs` link, not the app, extension, or workspace data.
+The bundled `sfs command install` and `sfs command remove` manage only the
+owned per-user `~/.local/bin/sfs` link.
 
 ## Check your workspace store
 

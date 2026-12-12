@@ -865,3 +865,118 @@ def adopt_current(root, workspace, transaction):
         response.update(diagnostic(error))
         if isinstance(error, BlockingIOError): response['status'] = 'busy'
     return response
+
+
+def validate_creation_stage(access, path, entries, runtime, version, minimum_os):
+    """Bind retained creation controls to one previously admitted offline workspace."""
+    from . import _native_create_authority as authority, _native_create_request as request
+    from ._native_create_recovery import preflight_archive
+
+    def layout(directory, children):
+        require(set(access.names(directory)) == set(children)
+                and stat.S_IMODE(os.fstat(access.directory(directory)).st_mode) == 0o700,
+                'creation-stage-layout', directory)
+
+    def control(member):
+        info = os.fstat(access._open(member, directory=False))
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_nlink == 1, 'creation-stage-control', member)
+        return info
+
+    def recognized(member, status):
+        matches = [row for row in entries if row['path'] == str(member)]
+        require(len(matches) == 1 and matches[0]['status'] == status
+                and matches[0]['blocking'] is False, 'creation-stage-owner', member)
+        return matches[0]
+
+    require(path.parent == access.root / 'staging' and re.fullmatch('native-create-[0-9a-f]{32}', path.name),
+            'creation-stage-location', path)
+    layout(path, {'create-spec.json', 'native-create', 'actors', 'discovery'})
+    control(path / 'create-spec.json')
+    spec = access.read(path / 'create-spec.json')
+    workspace = core.identifier(spec['workspace'], 32)
+    final = access.root / 'workspaces' / workspace
+    owner = recognized(final, 'recognized-offline-native')
+    require(not access.exists(access.root / 'journals' / (workspace + '.json')), 'creation-stage-journal', final)
+    metadata = access.read(final / 'meta.json')
+    origin = metadata['origin']
+    writer = authority.proof(origin, access.read(final / 'native-create.json'))
+    require(_same_evidence(spec, writer['spec']) and spec['install'] is True
+            and spec['stage'] == str(path) and path.name == 'native-create-' + spec['transaction']
+            and spec['host'] == metadata['native_host'] == str(_native.HOST)
+            and spec['profile'] == metadata['controller_profile'] == 'production'
+            and _same_evidence(spec['runtime'], runtime), 'creation-stage-request', path)
+    require(spec['stage_identity'] == pair(os.fstat(access.directory(path)))
+            and _same_evidence(origin['native_image']['parent'], spec['stage_identity'])
+            and spec['object'] == owner['identity'] == pair(os.fstat(access.directory(final)))
+            and origin['native_image']['file'] == owner['payload_identity'] == pair(os.fstat(access.fds[final / 'image.sfs'])),
+            'creation-stage-identity', path)
+
+    lease = access.root / 'locks' / ('use-' + workspace)
+    bindings = ((access.root / '.lock', spec['store_lock']),
+                (access.root / 'locks' / ('seed-' + spec['seed']), spec['seed_lock']),
+                (lease, spec['lease']['file']),
+                (access.root / 'locks' / ('workspace-' + workspace), spec['workspace_lock']))
+    for lock, expected in bindings:
+        access.lock(lock)
+        info = control(lock)
+        require(pair(info) == expected and info.st_size == (65 if lock == lease else 0),
+                'creation-stage-lock', lock)
+    require(access.read(lease, document=False) == (spec['lease']['generation'] + '\n').encode(),
+            'creation-stage-lease', lease)
+    seed = access.root / 'seeds' / spec['seed']
+    if access.exists(seed):
+        row = recognized(seed, 'recognized-offline-folder')
+        require(row['identity'] == spec['seed_identity'] and access.read(seed / 'meta.json')['commit'] == spec['commit'],
+                'creation-stage-seed', seed)
+
+    marker = request.marker(dict(spec, operation='native-create', candidate=str(path / 'owned'),
+                                 final=str(final), spec_digest=writer['spec_digest']))
+    control(path / 'native-create')
+    require(_same_evidence(access.read(path / 'native-create'), marker), 'creation-stage-marker', path)
+    preflight = writer['preflight']
+    inventory = preflight['discovery']
+    profile = _native.PROFILES[spec['profile']]
+    app = _native.HOST.parents[2]
+    module = str(app / 'Contents/Extensions/StallionFS.appex')
+    require(_native.discovery_error(inventory, profile, module, version, minimum_os) is None,
+            'creation-stage-discovery', path)
+    snapshot = {**marker, **preflight}
+    discovery = path / 'discovery'
+    helpers = {f"{i:02}-{row['label']}": row for i, row in enumerate(preflight['helpers'])}
+    layout(discovery, {'record.json', *helpers})
+    control(discovery / 'record.json')
+    preflight_archive(access, snapshot, path)
+    archived = access.read(discovery / 'record.json')
+    require(archived['creation_attempted'] is False
+            and _same_evidence({key: archived[key] for key in snapshot}, snapshot),
+            'creation-stage-preflight', discovery)
+
+    actors = path / 'actors'
+    roles = {row['role']: row for row in writer['actors']}
+    layout(actors, {'environment', *roles})
+    environment = actors / 'environment'
+    empty_dirs = ('home', 'xdg', 'tmp', 'inspect')
+    layout(environment, {'empty-config', *empty_dirs})
+    for name in empty_dirs:
+        layout(environment / name, ())
+    require(control(environment / 'empty-config').st_size == 0, 'creation-stage-environment', environment)
+
+    terminal = {'argv', 'outcome', 'child_pending', 'pid', 'stdout', 'stderr', 'returncode', 'reaped',
+                'streams_eof', 'streams_durable', 'output_bytes', 'cwd', 'environment'}
+    executable = str(app / _bundle.RELATIVE_PATHS['git'])
+    for parent, rows in ((discovery, helpers), (actors, roles)):
+        for name, row in rows.items():
+            log = parent / name
+            if parent == actors:
+                require(set(row) == terminal | {'role', 'runtime', 'executable', 'input'}
+                        and row['executable']['path'] == executable and _same_evidence(row['runtime'], runtime),
+                        'creation-stage-actor', log)
+            else:
+                require(set(row) == terminal | {'label'}, 'creation-stage-helper', log)
+            layout(log, {'stdout', 'stderr'})
+            stdout_size = control(log / 'stdout').st_size
+            if parent == discovery and row['label'] == 'discover':
+                require(stdout_size <= _native.DISCOVERY_BYTES, 'creation-stage-discovery-length', log)
+            require(stdout_size + control(log / 'stderr').st_size == row['output_bytes'], 'creation-stage-log-length', log)
+    return workspace

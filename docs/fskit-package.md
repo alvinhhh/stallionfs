@@ -586,11 +586,13 @@ assembly can omit this entry and produces no hosted component binding.
 Runtime assembly includes `Contents/Resources/Maintenance/observer.py`, the
 separately signed standalone `stallionfs-maintenance` native leaf, and
 `compatibility.json`. The observer reads existing declared stores without
-initializing them or performing recovery, cleanup, replacement or mounts. It
-retains default, environment and explicit roots in its observation; missing
-required roots, unknown records, pending work and uncertain activity block
-clearance. Results describe one user's declared roots during cooperative
-downtime and do not reserve the stores against later writers.
+initializing them or performing recovery, cleanup, replacement or mounts.
+It retains default, environment and explicit roots and can observe a missing
+default store or an initialized empty store. For populated offline native
+workspaces, it can use the exact installed app's inventoried validators for
+structural checks. Missing required roots, unknown records, pending work and
+uncertain activity remain blockers. Results describe one user's declared
+roots at the time of observation during cooperative downtime.
 
 The bounded schema-1 resource records the observer's bytes, fixed resource
 roles, stable bundle/package/source build fields and exact runtime/parser
@@ -603,10 +605,11 @@ The resources are unsigned assembly inputs awaiting the existing app seal.
 not qualify an installed predecessor/candidate pair. The external observer and bounded native retention entry point implement the
 [exact-artifact maintenance procedure](fskit-maintenance.md). Installed
 removal/reinstall/restoration qualification remains outstanding.
-Before an external observer can execute, trusted system static verification
-must admit the candidate seal, its observer resource and an independently
-expected publisher; the old installed runtime must be admitted separately.
-Candidate declarations and hash equality provide no publisher authentication.
+Before launching the external observer, use the
+[independent admission checks](fskit-maintenance.md#delivery-and-independent-admission)
+to verify its exact bytes, the installed runtime and the applicable signed
+release mapping. In a declared upgrade, admit the candidate observer and the
+selected installed runtime separately.
 
 The compatibility resource does not contain its own hash, a final app/archive
 hash or the unfinished runtime descriptor's hash. Existing Git finalization may
