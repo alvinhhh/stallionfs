@@ -12,7 +12,7 @@ import tempfile
 import time
 import traceback
 import unittest
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
 from stallionfs import images
 from stallionfs.core import StallionError, Store, git, read_json, remove_tree, write_json
@@ -20,6 +20,20 @@ if __package__:
     from .image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection, observe_seed_create
 else:
     from image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection, observe_seed_create
+
+
+def _held_file_eject_refused(error, device):
+    disk = device.removeprefix('/dev/')
+    if (not isinstance(error, images._CommandFailure) or error.__cause__ is not None or
+            error.returncode != 1 or error.args_native != ('/usr/sbin/diskutil', 'eject', device) or
+            error.stdout.strip() not in (b'', f'Eject failed for {disk}'.encode())):
+        return False
+    diagnostic = error.stderr.decode(errors='surrogateescape').removesuffix('\n')
+    match = re.fullmatch(
+        rf'Unmount of {re.escape(disk)} failed: at least one volume could not be unmounted\n'
+        rf'Unmount was dissented by PID {os.getpid()} \((/[^\n]+)\)\n'
+        rf'Dissenter parent PPID {os.getppid()} \((/[^\n]+)\)', diagnostic)
+    return match is not None and all(path.isprintable() for path in match.groups())
 
 
 def _expect_busy_move(move, workspace, image, point):
@@ -62,7 +76,7 @@ def _expect_busy_move(move, workspace, image, point):
             refused = (images._completed_eject_failure(error, before['device']) and
                        type(cause) is StallionError and
                        str(cause) == 'Image attachment did not become the same unmounted graph')
-            if not refused:
+            if not refused and not _held_file_eject_refused(error, before['device']):
                 raise
             try:
                 still_owned = (images.mounted(image) == before and
@@ -180,15 +194,50 @@ class BusyMoveFixtureTests(unittest.TestCase):
         path.mkdir(parents=True, mode=0o700)
         image.write_bytes(b'owned backing')
         image.chmod(0o600)
+        identity = images._backing_identity(image)
         device = '/dev/disk7'
         entry = {'system-entities': [{'dev-entry': device}, {'dev-entry': '/dev/disk8s1', 'mount-point': str(point)}]}
         mounted = dict(image=str(image), device=device, mountpoint=str(point),
                        volume_device='/dev/disk8s1', attachment=plistlib.dumps(entry, fmt=plistlib.FMT_BINARY))
-        for case in ('errno', 'held', 'ownership', 'wrapped-ownership', 'changed', 'postcheck', 'success'):
+        args = ('/usr/sbin/diskutil', 'eject', device)
+        stdout = b'Eject failed for disk7'
+        binary = '/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python'
+        pid, ppid = os.getpid(), os.getppid()
+        diagnostic = ('Unmount of disk7 failed: at least one volume could not be unmounted\n'
+                      f'Unmount was dissented by PID {pid} ({binary})\n'
+                      f'Dissenter parent PPID {ppid} ({binary})\n').encode()
+        direct_cases = {
+            'direct': {},
+            'direct-stdout': dict(stdout=stdout),
+            'wrong-pid': dict(stderr=diagnostic.replace(f'PID {pid} ('.encode(),
+                                                       f'PID {pid + 1} ('.encode(), 1)),
+            'wrong-ppid': dict(stderr=diagnostic.replace(f'PPID {ppid} ('.encode(),
+                                                        f'PPID {ppid + 1} ('.encode())),
+            'wrong-disk': dict(stderr=diagnostic.replace(b'disk7', b'disk9')),
+            'wrong-command': dict(args=('/usr/sbin/diskutil', 'unmount', device)),
+            'wrong-command-device': dict(args=(*args[:2], '/dev/disk9')),
+            'wrong-status': dict(returncode=2),
+            'wrong-message': dict(stderr=diagnostic.replace(b'dissented', b'denied')),
+            'wrong-stdout': dict(stdout=b'Eject failed for disk9'),
+            'relative-path': dict(stderr=diagnostic.replace(binary.encode(), binary[1:].encode(), 1)),
+            'control-in-path': dict(stderr=diagnostic.replace(b'/Library/', b'/Library/\t', 1)),
+            'extra-line': dict(stderr=diagnostic + b'\n'),
+            'direct-with-cause': {},
+            'direct-changed': {},
+            'direct-inaccessible': {},
+            'direct-backing-changed': {},
+            'direct-device-changed': {},
+        }
+        for case in ('errno', 'held', 'ownership', 'wrapped-ownership', 'changed', 'postcheck', 'success', *direct_cases):
             with self.subTest(case=case):
-                args = ('/usr/sbin/diskutil', 'eject', device)
-                failure = images._CommandFailure(args, subprocess.CompletedProcess(
-                    args, 1, b'', b'Volume failed to eject'))
+                if case in direct_cases:
+                    native = dict(args=args, returncode=1, stdout=b'', stderr=diagnostic)
+                    result = subprocess.CompletedProcess(**(native | direct_cases[case]))
+                else:
+                    result = subprocess.CompletedProcess(args, 1, b'', b'Volume failed to eject')
+                failure = images._CommandFailure(result.args, result)
+                if case == 'direct-with-cause':
+                    failure.__cause__ = StallionError('Image attachment did not become the same unmounted graph')
                 if case == 'errno':
                     failure = OSError(errno.EBUSY, 'held open')
                 elif case == 'ownership':
@@ -209,16 +258,27 @@ class BusyMoveFixtureTests(unittest.TestCase):
                     if case == 'wrapped-ownership':
                         recovery = StallionError('Image attachment belongs to another user')
                     readings.append(recovery)
-                readings.append(OSError('inventory failed') if case == 'postcheck' else mounted)
-                with patch.object(images, 'mounted', side_effect=readings), \
+                postcheck = mounted
+                if case == 'direct-changed':
+                    postcheck = dict(mounted, volume_device='/dev/disk9s1')
+                elif case in ('postcheck', 'direct-inaccessible'):
+                    postcheck = OSError('inventory failed')
+                readings.append(postcheck)
+                with patch.object(images, 'mounted', side_effect=readings) as inventory, \
                         patch.object(images, '_command', side_effect=failure) as eject, \
-                        patch.object(images, '_device_identity', return_value=(3, 4)), \
+                        patch.object(images, '_backing_identity', wraps=images._backing_identity) as backing, \
+                        patch.object(images, '_device_identity', return_value=(3, 4)) as node, \
                         patch(__name__ + '.remove_tree') as remove:
+                    if case == 'direct-backing-changed':
+                        backing.side_effect = [identity, identity, identity, object()]
+                    if case == 'direct-device-changed':
+                        node.side_effect = [(3, 4), (3, 4), (3, 4), (5, 6)]
+
                     def body():
                         with image_fixture(store, base) as fixture:
                             fixture.call(store.move, workspace, workspace=workspace, expected='busy')
 
-                    if case == 'held':
+                    if case in ('held', 'direct', 'direct-stdout'):
                         body()
                         self.assertEqual([c.args for c in store.unmount.call_args_list],
                                          [(workspace,), (sibling,)])
@@ -234,6 +294,20 @@ class BusyMoveFixtureTests(unittest.TestCase):
                         eject.assert_not_called()
                     else:
                         eject.assert_called_once_with('/usr/sbin/diskutil', 'eject', device)
+                    if case in direct_cases:
+                        # A depleted mock also raises during inspection. Require the
+                        # precise reads that reached the intended refusal.
+                        mounts, files, devices = {
+                            'direct': (4, 4, 4),
+                            'direct-stdout': (4, 4, 4),
+                            'direct-changed': (4, 3, 3),
+                            'direct-inaccessible': (4, 3, 3),
+                            'direct-backing-changed': (4, 4, 3),
+                            'direct-device-changed': (4, 4, 4),
+                        }.get(case, (3, 3, 3))
+                        self.assertEqual(inventory.call_args_list, [call(image)] * mounts)
+                        self.assertEqual(backing.call_args_list, [call(image)] * files)
+                        self.assertEqual(node.call_args_list, [call(device)] * devices)
 
 
 class ImageRecoveryTests(unittest.TestCase):
