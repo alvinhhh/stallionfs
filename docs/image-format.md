@@ -1043,6 +1043,18 @@ each affected parent's modification time after adding the last alias in
 that directory. Every tree requires the same commit barriers, two source
 comparisons, FULL verification, close and checked read-only reopen.
 
+During this fresh import only, an optional 128 KiB byte pool with 256
+slots remembers complete dense regular files delivered in one run (up
+to 64 KiB). A sample chooses a slot. Equal length and equality of every
+byte are required to reuse an immutable extent tree. Eviction or failure
+to allocate the pool just loses reuse. Separate files retain distinct
+inodes, metadata, attributes and link counts. Later edits copy the affected
+paths independently. Identical allocated zero cells can also share one
+RAW cell within this import. Every logical mapping remains present,
+including a short final block. Reads can authenticate the shared bytes
+once within a leaf and still check every mapping's digest and visible tail.
+A hole remains distinct from an allocated zero block.
+
 The importer preserves regular files, directories, exact symlink text,
 complete internal hardlink groups, logical EOF and mapped logical 4096-byte
 positions, including allocated zero blocks. It preserves mode, UID/GID,

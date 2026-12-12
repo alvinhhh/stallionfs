@@ -464,6 +464,103 @@ static void check_sorted_stream(void) {
         assert(sfs_image_close(h, &r) == SFS_OK);
     }
 }
+typedef struct { unsigned id, reads, finished, interrupt; } copy_input;
+static int copy_entry(void *context, sfs_inode id, sfs_load_entry *e) {
+    copy_input *input = context;
+    input->id = (unsigned)id;
+    e->parent = 1; e->length = 1; e->name[0] = (uint8_t)('a' + id - 2);
+    e->kind = SFS_FILE; e->metadata.mode = S_IFREG|0600;
+    e->size = id == 6 ? CELL+9 : 65536;
+    e->blocks = (e->size+CELL-1) / CELL;
+    return 0;
+}
+static int copy_data(void *context, uint64_t *at, uint8_t *bytes, size_t capacity, size_t *n) {
+    copy_input *input = context;
+    assert(capacity == 65536 && input->id == 2 + input->reads);
+    input->reads++;
+    *at = 0; *n = input->id == 6 ? CELL+9 : capacity;
+    memset(bytes, input->id <= 4 ? 'a' : 0, *n);
+    /* Same length and sampled bytes as a and b. A full comparison must miss. */
+    if (input->id == 4) bytes[31] = 'c';
+    return 0;
+}
+static int copy_finish(void *context) {
+    copy_input *input = context;
+    input->finished++;
+    return input->interrupt && input->id == 3;
+}
+static void check_copy_bytes(sfs_image *h, sfs_view view, int changed) {
+    sfs_result r;
+    for (unsigned id = 2; id <= 6; ++id) {
+        sfs_metadata_entry meta;
+        assert(sfs_image_stat_metadata(h, view, id, &meta, &r) == SFS_OK);
+        assert(meta.entry.inode == id && meta.link_count == 1);
+        assert(meta.referenced_data_bytes == (id == 6 ? 2*CELL : 65536));
+        uint8_t bytes[65536];
+        size_t n;
+        memset(bytes, 0xcc, sizeof(bytes));
+        assert(sfs_image_read(h, view, id, 0, bytes, sizeof(bytes), &n, &r) == SFS_OK);
+        assert(n == (id == 6 ? CELL+9 : sizeof(bytes)));
+        for (size_t i = 0; i < n; ++i) {
+            int expected = id <= 4 ? 'a' : 0;
+            if (id == 4 && i == 31) expected = 'c';
+            if (changed && (id == 3 || id == 5) && i == CELL+4) expected = 'z';
+            assert(bytes[i] == expected);
+        }
+        if (id == 6) assert(bytes[n] == 0xcc);
+    }
+}
+static void check_copies(void) {
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    for (int pass = 0; pass < 3; ++pass) {
+        const char *name = pass == 0 ? "cancel-copy" : pass == 1 ? "short-copy" : "copies";
+        copy_input input = {.interrupt=pass == 0};
+        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL};
+        sfs_image *h = NULL;
+        sfs_result r;
+        assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+        /* 33 distinct RAW cells, four extent leaves, inode and name leaves,
+         * one namespace and a root. b has its own inode but shares a's tree. */
+        uint64_t end = r.physical_end + 41*CELL;
+        sfs_image_diagnostic_capacity(h, end - (pass == 1 ? CELL : 0));
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        enum sfs_status code = sfs_image_load_sorted(h, 5, &source, &r);
+        if (pass < 2) {
+            assert(code == (pass ? SFS_LIMIT : SFS_INCOMPLETE));
+            assert(!r.transaction_active && !r.poisoned);
+            if (!pass) assert(input.reads == 2 && input.finished == 2);
+            assert(sfs_image_close(h, &r) == SFS_OK);
+            assert(sfs_image_open_readonly(directory, name, &h, &r) == SFS_OK && r.generation == 1);
+        } else {
+            assert(code == SFS_OK && input.reads == 5 && input.finished == 5);
+            assert(sfs_image_commit(h, &r) == SFS_OK && r.physical_end == end);
+            sfs_image_diagnostic_capacity(h, 0);
+            int saturated = 0;
+            sfs_verify_budget budget = sfs_import_default_budget(end, 5, 0, &saturated);
+            assert(!saturated);
+            budget.raw_cells = 32;
+            assert(sfs_image_verify(h, &budget, &r) == SFS_INCOMPLETE && r.incomplete_reason == SFS_INCOMPLETE_RAW);
+            budget.raw_cells = 33;
+            assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+            check_copy_bytes(h, 0, 0);
+            sfs_view original;
+            assert(sfs_image_begin(h, &r) == SFS_OK);
+            assert(sfs_image_snapshot(h, "first", 5, &original, &r) == SFS_OK);
+            assert(sfs_image_write(h, 3, CELL+4, "z", 1, &r) == SFS_OK);
+            assert(sfs_image_write(h, 5, CELL+4, "z", 1, &r) == SFS_OK);
+            assert(sfs_image_commit(h, &r) == SFS_OK);
+            assert(sfs_image_close(h, &r) == SFS_OK);
+            assert(sfs_image_open_readonly(directory, name, &h, &r) == SFS_OK);
+            budget = sfs_import_default_budget(r.physical_end, 10, 0, &saturated);
+            assert(!saturated && sfs_image_verify(h, &budget, &r) == SFS_OK);
+            check_copy_bytes(h, original, 0);
+            check_copy_bytes(h, 0, 1);
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK);
+    }
+}
 /* Each iteration has room for exactly two RAW cells, one extent leaf, one
  * inode leaf, a namespace and a root. A spurious rollover cannot fit. */
 static void check_dirty_span(void) {
@@ -522,6 +619,7 @@ int main(int argc, char **argv) {
     check_sorted_stream();
     check_fork();
     check_dirty_span();
+    check_copies();
     puts("PASS inventory");
     return 0;
 }

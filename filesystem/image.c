@@ -1783,22 +1783,27 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
     uint64_t block = get64(row), physical = get64(row + 16);
     if (block != position / CELL) return SFS_CORRUPT;
     unsigned run = 1;
-    while (run < available && run < CELLS && (block + run) * CELL < end) {
+    int repeat = available > 1 && (block+1) * CELL < end && get64(row+72+16) == physical;
+    while (run < available && (repeat || run < CELLS) && (block + run) * CELL < end) {
         const uint8_t *next = row + run * 72;
-        if (get64(next) != block + run || get64(next + 16) != physical + run * CELL) break;
+        if (get64(next) != block + run || get64(next + 16) != physical + (repeat ? 0 : run * CELL)) break;
         run++;
     }
-    size_t got = read_prefix(r->h->fd, bytes, run * CELL, physical);
+    size_t got = read_prefix(r->h->fd, bytes, (repeat ? 1 : run) * CELL, physical);
     int error = errno;
+    uint8_t digest[32];
     for (unsigned i = 0; i < run; ++i, row += 72) {
-        if (got < (i+1) * CELL) { r->error = error; r->phase = SFS_PHASE_READ; return SFS_IO; }
-        const uint8_t *data = bytes + i * CELL;
-        uint8_t digest[32]; unsigned visible = get16(row + 64);
+        unsigned index = repeat ? 0 : i;
+        if (got < (index+1) * CELL) { r->error = error; r->phase = SFS_PHASE_READ; return SFS_IO; }
+        const uint8_t *data = bytes + index * CELL;
+        unsigned visible = get16(row + 64);
         if (dense_size) {
             uint64_t left = dense_size - (block + i) * CELL;
             if (visible != (left < CELL ? left : CELL)) return SFS_CORRUPT;
         }
-        hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
+        /* Repeated mappings may share one physical read within this call.
+         * Enforce each row's own digest and visibility independently. */
+        if (!repeat || !i) hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
         if (memcmp(digest, row + 32, sizeof(digest)) || !zero(data + visible, CELL - visible)) return SFS_CORRUPT;
         size_t first = position % CELL;
         size_t n = CELL - first;
@@ -2734,11 +2739,35 @@ static int load_complete(const prefix_builder *p) {
         if (p->rows[i] || p->emitted[i] != p->pages[i]) return 0;
     return p->root.type == INDEX;
 }
-static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source,
-                                 prefix_builder *extents, node *n, uint64_t reserved) {
-    uint64_t left = n->attributes.extents, remaining = left, required;
+/* This table lives only while creating a fresh image. The sampled bytes
+ * choose a slot, never identity. Only an exact comparison of an entire
+ * dense file can reuse a sealed extent tree. Eviction just loses a hit. */
+typedef struct { unsigned start, length; reference root; } saved_file;
+typedef struct {
+    unsigned used;
+    saved_file slots[256];
+    uint8_t bytes[128 * 1024];
+} load_files;
+static saved_file *load_candidate(load_files *table, const uint8_t *data, size_t length) {
+    unsigned slot = (unsigned)length;
+    for (unsigned i = 0; i < 8; ++i) slot = slot * 31 + data[length * i / 8];
+    return &table->slots[slot % 256];
+}
+static void remember_file(load_files *table, saved_file *slot, const uint8_t *data, unsigned length, reference root) {
+    if (length > sizeof(table->bytes) - table->used) {
+        memset(table->slots, 0, sizeof(table->slots));
+        table->used = 0;
+    }
+    memcpy(table->bytes + table->used, data, length);
+    *slot = (saved_file){table->used, length, root};
+    table->used += length;
+}
+static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source, prefix_builder *extents,
+                                 node *n, uint64_t reserved, load_files *copies, reference *blank) {
+    uint64_t left = n->attributes.extents, remaining = 0, required;
     enum sfs_status e = load_shape(extents, h, MAP_EXTENT, left, &remaining);
-    if (e || !add64(reserved, remaining, &required) || !reserve_cells(h, required)) return SFS_LIMIT;
+    if (e) return e;
+    saved_file *slot = NULL;
     uint8_t bytes[65536];
     uint64_t next = 0;
     while (left) {
@@ -2749,11 +2778,34 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source,
             dense_count(length) > left || (n->e.kind == SFS_SYMLINK && memchr(bytes, 0, length)))
             return SFS_INVALID;
         next = at + length;
+        if (copies && n->e.kind == SFS_FILE && !at && length == n->e.size) {
+            slot = load_candidate(copies, bytes, length);
+            if (slot->length == length && !memcmp(copies->bytes + slot->start, bytes, length)) {
+                n->extent = slot->root;
+                return SFS_OK;
+            }
+        }
         if (length % CELL) memset(bytes + length, 0, CELL - length % CELL);
+        /* A zero cell is still allocated data. Emit its mapping and charge
+         * the complete extent index, but store its bytes once per import. */
+        static const uint8_t zeros[CELL];
+        unsigned blank_mask = 0, add = 0;
         for (size_t i = 0; i < length; i += CELL) {
+            if (memcmp(bytes+i, zeros, CELL)) add++;
+            else blank_mask |= 1u << (i / CELL);
+        }
+        if (blank_mask && !blank->type) add++;
+        if (!add64(remaining, add, &remaining) || !add64(reserved, remaining, &required) ||
+            !reserve_cells(h, required)) return SFS_LIMIT;
+        for (size_t i = 0; i < length; i += CELL) {
+            int empty = !!(blank_mask & (1u << (i / CELL)));
             reference raw;
-            e = append_cell(h, RAW, bytes+i, &raw, &remaining);
-            if (e) return e;
+            if (empty && blank->type) raw = *blank;
+            else {
+                e = append_cell(h, RAW, bytes+i, &raw, &remaining);
+                if (e) return e;
+                if (empty) *blank = raw;
+            }
             uint64_t block = (at+i) / CELL;
             uint8_t row[72] = {0}; put64(row, block); encode_ref(row+8, &raw);
             put16(row+64, length-i < CELL ? (unsigned)(length-i) : CELL);
@@ -2765,6 +2817,7 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source,
     }
     if (remaining || !load_complete(extents)) return SFS_CORRUPT;
     n->extent = extents->root;
+    if (slot) remember_file(copies, slot, bytes, (unsigned)n->e.size, n->extent);
     return SFS_OK;
 }
 /* Parents precede children, so a cycle is impossible. Check the type once
@@ -2810,6 +2863,8 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
     e = load_shape(inodes, h, MAP_INODE, count, &remaining);
     if (!e) e = load_shape(names, h, MAP_NAME, count, &remaining);
     if (!e && !reserve_cells(h, remaining)) e = SFS_LIMIT;
+    load_files *copies = !e && count > 2 ? calloc(1, sizeof(*copies)) : NULL;
+    reference blank = {0};
     key previous = {0}; int error = 0;
     sfs_timestamp now = {0};
     enum sfs_phase phase = SFS_PHASE_RECORDS;
@@ -2834,7 +2889,7 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
         n.e.size = input.size; n.e.name_length = input.length;
         memcpy(n.e.name, input.name, input.length);
         n.attributes.extents = input.blocks;
-        if (input.blocks) e = load_file(h, source, extents, &n, remaining);
+        if (input.blocks) e = load_file(h, source, extents, &n, remaining, copies, &blank);
         if (e) break;
         if (source->finish(source->context)) { e = SFS_INCOMPLETE; break; }
         uint8_t row[MAX_ROW]; key number = number_key(id);
@@ -2855,6 +2910,7 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
         else e = write_namespace(h, &ns, &remaining);
     }
     if (e == SFS_IO && !error) error = errno;
+    free(copies);
     free(builders);
     if (e == SFS_TIME_UNAVAILABLE) { discard(h); return result(h, e, SFS_PHASE_NONE, error, out); }
     if (e) return mutation_failure(h, e, phase, error, 1, out);

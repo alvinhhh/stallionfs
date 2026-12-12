@@ -22,7 +22,7 @@ on:
       workload-set:
         description: Offline image workloads to measure
         type: choice
-        options: [all, image, workspace, sparse, resource]
+        options: [all, image, workspace, sparse, resource, storage]
         default: all
         required: false
 permissions:

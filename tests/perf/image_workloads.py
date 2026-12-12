@@ -19,7 +19,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'mixed', 'wide', 'sparse_import', 'resource_fork')
+IMPORT_CASES = ('checkout', 'mixed', 'wide', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
 MUTATIONS = frozenset(('export', 'resave', 'update'))
 
 
@@ -134,6 +134,35 @@ def sparse_fixture(source, database):
     return {'logical_bytes': logical, 'source_data_bytes': data}
 
 
+def vendored_fixture(source, reference):
+    """Independent package copies with distinct identifiers in each tree."""
+    common = {path.name: (reference / path).read_bytes() for path in map(Path, (
+        'LICENSE', 'README.md', 'tests/perf/fixture/package.json', 'tests/perf/fixture/package-lock.json'))}
+    logical = 0
+    for i in range(64):
+        package = source / f'project-{i:02d}'
+        package.mkdir(mode=0o700)
+        for name, data in {**common, 'index.js': f'export default {i};\n'.encode()}.items():
+            (package / name).write_bytes(data)
+            logical += len(data)
+    return {'logical_bytes': logical, 'packages': 64}
+
+
+def allocation_fixture(source, database):
+    """A physically written file, including mapped zeros between SQLite pages."""
+    path = source / 'reserved.dat'
+    chunk = bytes(1 << 20)
+    with path.open('xb') as file, database.open('rb') as db:
+        for i in range(32):
+            file.write(db.read(4096) + chunk[4096:] if i % 4 == 0 else chunk)
+        file.write(b'\0' * 29)
+    size = path.stat().st_size
+    with path.open('rb') as file:
+        if os.lseek(file.fileno(), 0, os.SEEK_DATA) or os.lseek(file.fileno(), 0, os.SEEK_HOLE) != size:
+            raise ValueError('allocation fixture has a hole')
+    return {'logical_bytes': size, 'source_data_bytes': size}
+
+
 def resource_fixture(source, database):
     """A large resource fork with a non-aligned tail and distinct window contents."""
     document = source / 'document'
@@ -174,6 +203,12 @@ def workspace(executable, directory, case, reference, database):
             set_attribute(shared, b'org.stallionfs.fixture', b'source\x00v1')
             set_attribute(source / 'tests', b'org.stallionfs.fixture', b'tests')
             expected += 3
+    elif case == 'vendored':
+        expected = 1 + 64 * 6
+        geometry = vendored_fixture(source, reference)
+    elif case == 'allocated':
+        expected = 2
+        geometry = allocation_fixture(source, database)
     elif case == 'resource_fork':
         expected = 2
         geometry = resource_fixture(source, database)
@@ -223,6 +258,7 @@ def compare(reference, scratch, repeats, suite):
                 if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', b'random read oracle mismatch\n'):
                     raise ValueError(f'{role} did not reject incorrect random data')
     cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
+             'storage': ('vendored', 'allocated'),
              'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
     for case in cases[suite]:
         pairs = []
@@ -260,7 +296,7 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
-    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource'), default='all')
+    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource', 'storage'), default='all')
     args = parser.parse_args()
     if sys.platform != 'darwin' or os.geteuid() == 0:
         parser.error('run as an ordinary macOS user')
