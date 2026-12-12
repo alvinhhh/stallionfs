@@ -1,6 +1,7 @@
 """Native APFS disk-image workspaces with verified attachment ownership."""
 from __future__ import annotations
 
+from contextvars import ContextVar
 import ctypes
 import fcntl
 import os
@@ -104,6 +105,30 @@ def _image(value, *, new=False):
     return path
 
 
+# Retain the original graph for the ordinary one-argument inventory read after
+# eject. Independent detaches (and reads of other images) must not share it.
+_verifying_detach = ContextVar('_verifying_detach', default=None)
+_disk_device = re.compile(r'(/dev/disk[0-9]+)(?:s[0-9]+)*')
+
+
+def _disk_family(device):
+    match = _disk_device.fullmatch(device)
+    return match[1] if match else None
+
+
+def _disk_families(entities):
+    if not isinstance(entities, list) or not entities:
+        raise _error('Invalid image attachment entities in inventory')
+    families = set()
+    for entity in entities:
+        device = entity.get('dev-entry') if isinstance(entity, dict) else None
+        family = _disk_family(device) if isinstance(device, str) else None
+        if family is None:
+            raise _error('Invalid image attachment entities in inventory')
+        families.add(family)
+    return families
+
+
 def _attachments(image):
     identity = image.stat()
     matches = []
@@ -121,11 +146,15 @@ def _attachments(image):
             raise _error('Invalid image attachment path in inventory')
         try:
             recorded_image = Path(recorded).resolve(strict=True)
+            recorded_identity = recorded_image.stat()
         except (OSError, RuntimeError) as error:
             raise _error('Cannot classify image attachment path in inventory') from error
-        if recorded_image != image:
+        # APFS can preserve distinct path spellings for the same backing inode.
+        if not os.path.samestat(recorded_identity, identity):
+            if recorded_image == image:
+                raise _error(f"Image changed while checking its attachment: {image}")
             continue
-        if entry.get('owner-uid') != os.getuid():
+        if type(entry.get('owner-uid')) is not int or entry['owner-uid'] != os.getuid():
             raise _error(f"Image attachment belongs to another user: {image}")
         matches.append(entry)
     after = image.stat()
@@ -133,22 +162,17 @@ def _attachments(image):
         raise _error(f"Image changed while checking its attachment: {image}")
     if len(matches) > 1:
         raise _error(f"Image has multiple attachments; inspect before continuing: {image}")
-    if matches:
-        selected_entities = matches[0].get('system-entities')
-        if not isinstance(selected_entities, list):
-            raise _error(f'Invalid attachment entity metadata: {image}')
-        devices = {e.get('dev-entry') for e in selected_entities
-                   if isinstance(e, dict) and isinstance(e.get('dev-entry'), str)}
-        for entry in inventory:
-            if entry is matches[0]:
-                continue
-            entities = entry.get('system-entities')
-            if (not isinstance(entities, list) or not entities or
-                    any(not isinstance(e, dict) or not isinstance(e.get('dev-entry'), str) or
-                        not re.fullmatch(r'/dev/disk[0-9]+(?:s[0-9]+)*', e['dev-entry']) for e in entities)):
-                raise _error('Invalid image attachment entities in inventory')
-            if any(isinstance(e.get('dev-entry'), str) and e['dev-entry'] in devices for e in entities):
-                raise _error(f'Ambiguous image attachment devices: {image}')
+    selected = matches[0] if matches else None
+    previous = _verifying_detach.get()
+    if selected is not None:
+        families = _disk_families(selected.get('system-entities'))
+    elif previous is not None and previous['image'] == str(image):
+        families = _disk_families(plistlib.loads(previous['attachment'])['system-entities'])
+    else:
+        return matches
+    for entry in inventory:
+        if entry is not selected and families & _disk_families(entry.get('system-entities')):
+            raise _error(f'Ambiguous image attachment devices: {image}')
     return matches
 
 
@@ -163,7 +187,7 @@ def mounted(image):
     if not isinstance(entities, list) or not all(isinstance(e, dict) for e in entities):
         raise _error(f"Invalid attachment entity metadata: {image}")
     devices = [e.get('dev-entry') for e in entities]
-    if not devices or not all(isinstance(d, str) and re.fullmatch(r'/dev/disk[0-9]+(?:s[0-9]+)*', d) for d in devices):
+    if not devices or not all(isinstance(d, str) and _disk_device.fullmatch(d) for d in devices):
         raise _error(f"Invalid attachment device metadata: {image}")
     if len(set(devices)) != len(devices):
         raise _error(f"Duplicate attachment devices: {image}")
@@ -180,9 +204,9 @@ def mounted(image):
     if volumes:
         volume = volumes[0]
         point = _path(volume['mount-point'])
-        from ._scan import mounts
-        records = [record for record in mounts() if record['path'] == str(point)]
-        if (len(records) != 1 or records[0]['device'] != volume['dev-entry']
+        records = _graph_mounts(_disk_families(entities), point)
+        if (len(records) != 1 or records[0]['path'] != str(point)
+                or records[0]['device'] != volume['dev-entry']
                 or records[0]['filesystem'] != 'apfs' or not os.path.ismount(point)):
             raise _error(f"Mount does not match the image's APFS volume: {image}")
         if records[0]['readonly'] or records[0]['ignore_ownership']:
@@ -251,15 +275,19 @@ def _unmounted_snapshot(current, point):
     return plistlib.dumps(entry, fmt=plistlib.FMT_BINARY)
 
 
-def _no_graph_mounts(current, point):
+def _graph_mounts(families, point):
     from ._scan import mounts
-    devices = {e['dev-entry'] for e in plistlib.loads(current['attachment'])['system-entities']}
     records = mounts()
     if (not isinstance(records, list) or any(not isinstance(r, dict) or
             not isinstance(r.get('device'), str) or not r['device'] or
             not isinstance(r.get('path'), str) or not r['path'].startswith('/') for r in records)):
         raise _error('Unknown mount inventory; preserve the image')
-    if os.path.ismount(point) or any(r['device'] in devices or r['path'] == str(point) for r in records):
+    return [r for r in records if r['path'] == str(point) or _disk_family(r['device']) in families]
+
+
+def _no_graph_mounts(current, point):
+    families = _disk_families(plistlib.loads(current['attachment'])['system-entities']) if current else set()
+    if _graph_mounts(families, point) or os.path.ismount(point):
         raise _error('An image device or expected mountpoint is still mounted; preserve the image')
 
 
@@ -278,10 +306,13 @@ _BUSY_DETACH_DELAYS = (0.25, 0.5, 1, 2, 2, 2)
 
 
 def _busy_detach_failure(error, device):
-    return (isinstance(error, _CommandFailure) and error.returncode == 16 and
-            error.args_native == ('/usr/bin/hdiutil', 'detach', device) and
-            error.stderr.strip() ==
-            f'hdiutil: couldn\'t eject "{device.removeprefix("/dev/")}" - Resource busy'.encode())
+    if (not isinstance(error, _CommandFailure) or error.returncode != 16 or
+            error.args_native != ('/usr/bin/hdiutil', 'detach', device)):
+        return False
+    busy = f'hdiutil: couldn\'t eject "{device.removeprefix("/dev/")}" - Resource busy'.encode()
+    warning = (b"hdiutil: WARNING: 'hdiutil detach ...' is deprecated. "
+               b"Please use 'diskutil eject ...' instead.")
+    return error.stderr.strip() == busy or error.stderr.removesuffix(b'\n') == warning + b'\n' + busy
 
 
 def detach(image, mountpoint):
@@ -291,8 +322,7 @@ def detach(image, mountpoint):
     identity = _backing_identity(image)
     current = mounted(image)
     if not current:
-        if os.path.ismount(point):
-            raise _error(f"Mountpoint belongs to another device: {point}")
+        _no_graph_mounts(None, point)
         return
     if current['mountpoint'] not in (None, str(point)):
         raise _error(f"Image is mounted at a different path: {current['mountpoint']}")
@@ -301,14 +331,24 @@ def detach(image, mountpoint):
         raise _error(f"Invalid image attachment target: {image}")
     # Keep the selected device from this owned image; never choose another
     # whole device if its attachment mapping changes before the command.
+    if current['mountpoint'] is None:
+        _no_graph_mounts(current, point)
     device_identity = _device_identity(current['device'])
     confirmed = mounted(image)
-    if (confirmed != current or identity != _backing_identity(image) or
-            device_identity != _device_identity(current['device'])):
+    if confirmed != current:
+        raise _error(f"Image attachment changed before eject: {image}")
+    if confirmed['mountpoint'] is None:
+        _no_graph_mounts(confirmed, point)
+    if identity != _backing_identity(image) or device_identity != _device_identity(current['device']):
         raise _error(f"Image attachment changed before eject: {image}")
 
     def verify_absent():
-        if mounted(image) is not None or identity != _backing_identity(image):
+        token = _verifying_detach.set(current)
+        try:
+            remaining = mounted(image)
+        finally:
+            _verifying_detach.reset(token)
+        if remaining is not None or identity != _backing_identity(image):
             raise _error(f"Image remains attached or changed; keep its files: {image}")
         _no_graph_mounts(current, point)
 
