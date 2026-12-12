@@ -684,6 +684,38 @@ static void check_copies(void) {
         assert(sfs_image_close(h, &r) == SFS_OK);
     }
 }
+static void check_value_capacity(void) {
+    char directory[PATH_MAX]; assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_result r; sfs_image *h = NULL;
+    assert(sfs_image_create_metadata_version(directory, "value-limits", UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+    uint8_t value[65537];
+    memset(value, 'v', sizeof(value));
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_set_xattr(h, 1, "tag", 3, value, sizeof(value), &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK);
+    for (int edit = 0; edit < 2; ++edit) {
+        if (edit) value[65536] = 'w';
+        uint64_t before = r.physical_end;
+        /* An attribute leaf, namespace and commit root plus, for an edit,
+         * one changed RAW cell and its sole extent leaf. */
+        uint64_t end = before + (edit ? 5 : 3)*CELL;
+        sfs_image_diagnostic_capacity(h, end-CELL);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        assert(sfs_image_set_xattr(h, 1, "tag", 3, value, sizeof(value), &r) == SFS_LIMIT);
+        assert(r.phase == SFS_PHASE_ADMISSION && r.physical_end == before && !r.transaction_active);
+        sfs_image_diagnostic_capacity(h, end);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        assert(sfs_image_set_xattr(h, 1, "tag", 3, value, sizeof(value), &r) == SFS_OK);
+        assert(sfs_image_commit(h, &r) == SFS_OK && r.physical_end == end);
+    }
+    assert(sfs_image_close(h, &r) == SFS_OK);
+    assert(sfs_image_open_readonly(directory, "value-limits", &h, &r) == SFS_OK);
+    uint8_t output[65537]; size_t got;
+    assert(sfs_image_read_xattr(h, 0, 1, "tag", 3, 0, output, sizeof(output), &got, &r) == SFS_OK);
+    assert(got == sizeof(output) && !memcmp(output, value, got));
+    assert(sfs_image_close(h, &r) == SFS_OK);
+}
 /* Each iteration has room for exactly two RAW cells, one extent leaf, one
  * inode leaf, a namespace and a root. A spurious rollover cannot fit. */
 static void check_dirty_span(void) {
@@ -742,6 +774,7 @@ int main(int argc, char **argv) {
     complete_import();
     check_sorted_stream();
     check_fork();
+    check_value_capacity();
     check_dirty_span();
     check_copies();
     check_stream_input();

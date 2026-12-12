@@ -3314,7 +3314,91 @@ static int xattr_name_order(const void *left, const void *right) {
     const xattr_name *a = left, *b = right; size_t n = a->n < b->n ? a->n : b->n; int order = memcmp(a->name, b->name, n);
     return order ? order : a->n < b->n ? -1 : a->n > b->n;
 }
+static void xattr_reuse(void) {
+    const size_t n = 128*CELL + 17;
+    unsigned char *original = malloc(n), *data = malloc(n);
+    assert(original && data);
+    for (size_t i = 0; i < n; ++i) data[i] = original[i] = (unsigned char)(i + i/CELL);
+    sfs_metadata_initial dir = metadata_input(SFS_DIRECTORY);
+    sfs_result r; sfs_image *h = NULL;
+    reset("", 0); metadata_clock(610);
+    OK(sfs_image_create_metadata_version(root, "image", TEST_CAPACITY, 6, &dir, &h, &r));
+    OK(sfs_image_begin(h, &r));
+    sfs_inode id = add(h, 1, "document", SFS_FILE);
+    OK(sfs_image_set_xattr(h, id, "tag", 3, original, n, &r));
+    metadata_commit(h);
+    sfs_view view;
+    OK(sfs_image_begin(h, &r)); OK(sfs_image_snapshot(h, "first", 5, &view, &r)); metadata_commit(h);
+    sfs_pin pin;
+    OK(sfs_image_pin_configure(h, 4, 65536, &r));
+    OK(sfs_image_pin_acquire(h, id, &pin, &r));
+    uint64_t before = r.physical_end;
+    OK(sfs_image_begin(h, &r));
+    metadata_clock(620);
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r));
+    assert(clock_calls == 1);
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end == before + 4*CELL && r.fence_succeeded == 3);
+    sfs_metadata_entry meta = metadata_get(h, 0, id);
+    assert(timestamp_is(meta.change, 620, 621));
+    before = r.physical_end;
+    /* Cross extent leaves and include the partial last cell. */
+    for (unsigned i = 0; i < 7; ++i) data[i*18*CELL] ^= 1;
+    data[n-1] ^= 1;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, "abc", 3, &r));
+    metadata_clock(621);
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r));
+    xattr_expect(h, 0, id, "tag", 3, original, n);
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end <= before + 32*CELL);
+    expect(h, 0, id, "abc");
+    xattr_expect(h, 0, id, "tag", 3, data, n);
+    xattr_expect(h, view, id, "tag", 3, original, n);
+    /* A ninth changed page uses the ordinary dense rebuild. */
+    for (unsigned i = 0; i < 9; ++i) data[i*CELL + 7] ^= 2;
+    before = r.physical_end;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_set_xattr(h, id, "tag", 3, data, n, &r));
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end > before + n);
+    xattr_expect(h, 0, id, "tag", 3, data, n);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_unlink(h, 1, "document", 8, &r)); metadata_commit(h);
+    OK(sfs_image_begin(h, &r));
+    data[0] ^= 4;
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r)); metadata_commit(h);
+    size_t got = 0; unsigned char *copy = malloc(n); assert(copy);
+    OK(sfs_image_pin_read_xattr(h, pin, "tag", 3, 0, copy, n, &got, &r));
+    assert(got == n && !memcmp(copy, data, n));
+    free(copy);
+    OK(sfs_image_pin_release(h, pin, &r)); close_image(h);
+    open_image(&h); symlink_full(h);
+    xattr_expect(h, view, id, "tag", 3, original, n);
+    close_image(h); retain(2040);
+
+    xattr_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_set_xattr(h, 1, "tag", 3, original, n, &r)); metadata_commit(h);
+    for (int fault = 0; fault < 2; ++fault) {
+        reset("", 0);
+        xattr_expect(h, 0, 1, "tag", 3, original, n);
+        OK(sfs_image_begin(h, &r));
+        reset(fault ? "write_error" : "flip_group", fault ? 2 : 1);
+        original[n-1] ^= 1;
+        enum sfs_status e = sfs_image_set_xattr(h, 1, "tag", 3, original, n, &r);
+        original[n-1] ^= 1;
+        assert(e == (fault ? SFS_IO : SFS_CORRUPT) && hit == 1 && r.poisoned && !r.transaction_active);
+        if (!fault) image_unwritten();
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        reset("", 0); close_image(h); open_image(&h);
+        xattr_expect(h, 0, 1, "tag", 3, original, n);
+    }
+    symlink_full(h); close_image(h); retain(2041);
+    free(data); free(original);
+}
 static void xattr_values(void) {
+    xattr_reuse();
     sfs_image *h; sfs_result r; xattr_create(&h, TEST_CAPACITY); XEXPECT(sfs_image_begin(h, &r), SFS_OK);
     sfs_inode neighbor = add(h, 1, "neighbor", SFS_FILE);
     static const unsigned char user[] = "user attribute\0\xff", fork[] = "resource\0fork\xff", binary_name[] = {0xFF, '/', 0x80};

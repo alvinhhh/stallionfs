@@ -185,6 +185,40 @@ static void seed(const char *directory, const char *paths, const uint8_t *db, si
     OK(sfs_image_close(image, &result));
 }
 
+static const char fork_name[] = "com.apple.ResourceFork";
+#define FORK_NAME_SIZE (sizeof(fork_name) - 1)
+#define FORK_BYTES ((1u << 20) - 23)
+static uint8_t *fork_value(const char *path) {
+    uint8_t *data = malloc(FORK_BYTES);
+    FILE *f = fopen(path, "rb");
+    CHECK(data && f && fread(data, 1, FORK_BYTES, f) == FORK_BYTES && fclose(f) == 0);
+    return data;
+}
+static void seed_fork(const char *directory, const uint8_t *data) {
+    OK(sfs_image_create_metadata_version(directory, "image", UINT64_C(1) << 30, 6, &dir_mode, &image, &result));
+    OK(sfs_image_begin(image, &result));
+    sfs_inode owner = add(1, "document", 0);
+    OK(sfs_image_set_xattr(image, owner, fork_name, FORK_NAME_SIZE, data, FORK_BYTES, &result));
+    OK(sfs_image_commit(image, &result));
+    OK(sfs_image_begin(image, &result));
+    sfs_view snap;
+    OK(sfs_image_snapshot(image, "original", 8, &snap, &result));
+    OK(sfs_image_commit(image, &result));
+    verify();
+    OK(sfs_image_close(image, &result));
+}
+static void compare_fork(sfs_inode owner, sfs_view view, const uint8_t *data) {
+    uint64_t size;
+    OK(sfs_image_xattr_size(image, view, owner, fork_name, FORK_NAME_SIZE, &size, &result));
+    CHECK(size == FORK_BYTES);
+    for (size_t pos = 0; pos < size; pos += CHUNK) {
+        size_t got;
+        OK(sfs_image_read_xattr(image, view, owner, fork_name, FORK_NAME_SIZE, pos,
+                                buffer, sizeof(buffer), &got, &result));
+        CHECK(got == (size-pos < CHUNK ? size-pos : CHUNK) && !memcmp(data+pos, buffer, got));
+    }
+}
+
 static uint64_t captured, capture_reads, capture_dirents;
 static struct rusage capture_usage;
 static int captured_inventory(void *context) {
@@ -249,6 +283,15 @@ int main(int argc, char **argv) {
     int sequential = !strcmp(op, "sequential"), sparse = !strcmp(op, "sparse");
     int mismatch = 0;
     static uint8_t first[CHUNK], middle[CHUNK], last[CHUNK];
+    int fork_edit = !strcmp(op, "fork_edit"), fork_replace = !strcmp(op, "fork_replace");
+    int fork_set = fork_edit || fork_replace || !strcmp(op, "fork_resave");
+    sfs_pin pin;
+    if (!strcmp(op, "seed-fork")) {
+        db = fork_value(argv[4]);
+        seed_fork(argv[1], db);
+        free(db);
+        return 0;
+    }
     int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");
     if (!strcmp(op, "seed")) {
         db = load(argv[4], &size);
@@ -256,7 +299,12 @@ int main(int argc, char **argv) {
         free(db);
         return 0;
     }
-    if (change) db = load(argv[5], &size);
+    if (fork_set) {
+        db = fork_value(argv[4]);
+        size = FORK_BYTES;
+        if (fork_edit) db[size-2] ^= 1;
+        if (fork_replace) for (size_t i = 0; i < size; ++i) db[i] ^= 0xff;
+    } else if (change) db = load(argv[5], &size);
     else if (sequential) db = load(argv[4], &size);
     else {
         struct stat st;
@@ -268,12 +316,17 @@ int main(int argc, char **argv) {
         CHECK(f && fread(first, 1, BLOCK, f) == BLOCK && fclose(f) == 0);
         memcpy(last + CHUNK - BLOCK, first, BLOCK);
     }
-    CHECK(size % BLOCK == 0);
+    CHECK(fork_set || size % BLOCK == 0);
     OK(sfs_image_open(argv[1], "image", &image, &result));
     int tree = !strcmp(op, "tree");
     if (tree) manifest(argv[3], 0);
     const char *name = sparse ? "disk.sparse" : !strcmp(op, "export") ? "export.sqlite" : "workload.sqlite";
+    if (fork_set) name = "document";
     sfs_inode id = tree ? 0 : lookup(1, name);
+    if (fork_set) {
+        OK(sfs_image_pin_configure(image, 4, UINT64_C(65536), &result));
+        OK(sfs_image_pin_acquire(image, id, &pin, &result));
+    }
     struct stat before, after;
     struct rusage start, stop;
     char path[4096];
@@ -283,7 +336,12 @@ int main(int argc, char **argv) {
     uint64_t units = 0;
     CHECK(getrusage(RUSAGE_SELF, &start) == 0);
     uint64_t t = now();
-    if (change) {
+    if (fork_set) {
+        OK(sfs_image_begin(image, &result));
+        OK(sfs_image_pin_set_xattr(image, pin, fork_name, FORK_NAME_SIZE, db, size, &result));
+        OK(sfs_image_commit(image, &result));
+        units = size;
+    } else if (change) {
         OK(sfs_image_begin(image, &result));
         put(id, db, size);
         OK(sfs_image_commit(image, &result));
@@ -314,6 +372,7 @@ int main(int argc, char **argv) {
     uint64_t ns = now() - t;
     CHECK(getrusage(RUSAGE_SELF, &stop) == 0 && stat(path, &after) == 0);
     uint64_t rd = bytes_in, wr = bytes_out, nr = reads, nw = writes;
+    if (fork_set) OK(sfs_image_pin_release(image, pin, &result));
     OK(sfs_image_close(image, &result));
     if (mismatch) {
         fprintf(stderr, "%s read oracle mismatch\n", op);
@@ -324,6 +383,16 @@ int main(int argc, char **argv) {
     /* Verify the persisted result in a fresh handle, outside the measured interval. */
     OK(sfs_image_open(argv[1], "image", &image, &result));
     if (tree) scan();
+    else if (fork_set) {
+        CHECK(lookup(1, name) == id && result.generation == 4);
+        compare_fork(id, 0, db);
+        free(db);
+        db = fork_value(argv[4]);
+        sfs_view snap;
+        OK(sfs_image_snapshot_view(image, "original", 8, &snap, &result));
+        compare_fork(id, snap, db);
+        verify();
+    }
     else if (sparse) {
         db = load(argv[4], &size);
         uint8_t expected[CHUNK] = {0};

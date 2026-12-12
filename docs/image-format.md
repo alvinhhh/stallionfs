@@ -490,6 +490,18 @@ changing ctime. Attribute and owner roots remain private until one final namespa
 contains both. At most one pending-primary arena and one work arena coexist;
 the prefix builder is separately bounded. Existing arena caps are unchanged.
 
+For an in-memory replacement of the same length at or above 64 KiB, a
+bounded comparison can reuse the old extent tree. It checks complete dense
+coverage, RAW digests, visible tails and every retained byte. An unchanged
+value still rewrites the attribute path and updates the owner's change time.
+For K changed cells and checked extent height H, a replacement can copy only
+the affected paths when K is at most 8, K×H is at most 16 and K×(H+1) is
+less than N. In that case K×(H+1) replaces N+Pe(N) in the reservation.
+An unchanged value uses zero for this term. The comparison stops at the
+first excess change and falls back to the dense builder. Different lengths
+and streaming inputs always use the dense builder. No attributes or old
+values are cached across operations.
+
 Removing an inode first counts K owned attributes without a list, probes the
 ordinary metadata removal, and reserves `Lold + K*(3*Ha+3) + R`, where R is the
 existing metadata-removal bound including namespace and commit root. Each

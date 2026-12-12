@@ -20,7 +20,8 @@ BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
 IMPORT_CASES = ('checkout', 'mixed', 'wide', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
-MUTATIONS = frozenset(('export', 'resave', 'update'))
+FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
+MUTATIONS = frozenset(('export', 'resave', 'update', *FORK_CASES))
 
 
 def run(*args, cwd=None):
@@ -238,6 +239,11 @@ def work_bounds(case, reference, candidate, corpus):
         limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case == 'update':
         limits['growth'] = reference['growth'] // 4
+    elif case in FORK_CASES:
+        # Dense comparison can visit old leaves plus a bounded probe on fallback.
+        limits['read_bytes'] += 128 * 1024
+        if case != 'fork_replace':
+            limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case in IMPORT_CASES:
         # Each source pass enumerates each name and both dot entries per directory.
         directories = {'wide': 1, 'resource_fork': 1, 'sparse_import': 1, 'allocated': 1,
@@ -284,6 +290,10 @@ def compare(reference, scratch, repeats, suite):
     report['corpus'] = corpus(reference, tree, db, revised)
     print('Corpus', report['corpus'], flush=True)
     seed = scratch / 'seed'
+    fork_seed = scratch / 'fork-seed'
+    if suite in ('all', 'attributes'):
+        fork_seed.mkdir(mode=0o700)
+        run(scratch / 'reference', fork_seed, 'seed-fork', tree, db, db)
     if suite in ('all', 'image'):
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
@@ -300,7 +310,8 @@ def compare(reference, scratch, repeats, suite):
                         raise ValueError(f'{role} did not reject incorrect {kind} data')
     cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
              'storage': ('vendored', 'allocated'),
-             'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
+             'image': CASES, 'resource': ('resource_fork',), 'attributes': FORK_CASES,
+             'all': (*CASES, *FORK_CASES, *IMPORT_CASES)}
     for case in cases[suite]:
         pairs = []
         print('Measuring', case, flush=True)
@@ -313,7 +324,7 @@ def compare(reference, scratch, repeats, suite):
                         row = workspace(scratch / role, Path(tmp), case, reference, db)
                     else:
                         dest = Path(tmp) / 'image'
-                        shutil.copyfile(seed / 'image', dest)
+                        shutil.copyfile((fork_seed if case in FORK_CASES else seed) / 'image', dest)
                         dest.chmod(0o600)
                         row = json.loads(run(scratch / role, tmp, case, tree, db, revised if case == 'update' else db))
                     if row['wall_ns'] <= 0 or row['units'] <= 0 or row['peak_rss'] <= 0:
@@ -338,7 +349,8 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
-    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource', 'storage'), default='all')
+    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource', 'storage',
+                                            'attributes'), default='all')
     args = parser.parse_args()
     if sys.platform != 'darwin' or os.geteuid() == 0:
         parser.error('run as an ordinary macOS user')
