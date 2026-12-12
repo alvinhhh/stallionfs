@@ -489,9 +489,20 @@ class Compatibility(unittest.TestCase):
         self.assertEqual(value['observer'],
                          dict(sha256=hashlib.sha256(observer).hexdigest(), size=o.OBSERVER_LIMIT))
         self.assertEqual(data, (json.dumps(value, sort_keys=True, indent=2, allow_nan=False)+'\n').encode())
+        oversized = observer + b'\xff'
         with self.assertRaises(o.Refusal) as refused:
-            self.create_compatibility(observer + b'\xff')
+            self.create_compatibility(oversized)
         self.assertEqual(refused.exception.code, 'compatibility-observer-size')
+        oversized_resource = self.encode(dict(value, observer=dict(
+            sha256=hashlib.sha256(oversized).hexdigest(), size=len(oversized))))
+        with self.assertRaises(o.Refusal):
+            o.validate_compatibility(oversized_resource, oversized, self.build)
+
+        tampered = b'\xfe' + observer[1:]
+        self.assertEqual(len(tampered), len(observer))
+        self.assertNotEqual(tampered, observer)
+        with self.assertRaises(o.Refusal):
+            o.validate_compatibility(data, tampered, self.build)
 
     def test_empty_support_refuses_and_synthetic_exact_tuple_is_only_structural(self):
         self.assertEqual(o.validate_compatibility(self.data, self.observer, self.build), self.value)

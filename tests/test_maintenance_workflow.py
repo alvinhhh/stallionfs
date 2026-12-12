@@ -21,6 +21,7 @@ o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
 INSTALLED_VALIDATORS = o.installed_validators
 ACQUIRE_ATTACHMENTS = o.acquire_attachments
 ACQUIRE_NATIVE = o.acquire_native
+INERT_PREDECESSOR_OBSERVER = b'# inert predecessor observer\n'
 package_spec = importlib.util.spec_from_file_location(
     'maintenance_workflow_packager', SOURCE/'tools/package_fskit.py')
 package = importlib.util.module_from_spec(package_spec)
@@ -189,7 +190,7 @@ class Upgrade(unittest.TestCase):
         self.controller.write_bytes((SOURCE/'filesystem/fskit/maintenance_observer.py').read_bytes())
         self.controller.chmod(0o600)
         self.old_path = self.base/'Old.app'; self.candidate_path = self.base/'Candidate.app'
-        old = self.release(self.old_path, 'a', self.controller.read_bytes()+b'\n# inert predecessor\n')
+        old = self.release(self.old_path, 'a', INERT_PREDECESSOR_OBSERVER)
         declaration = dict(predecessor_artifact_id=old['artifact']['id'],
                            predecessor_descriptor_sha256=old['artifact']['descriptor_sha256'])
         candidate = self.release(self.candidate_path, 'b', self.controller.read_bytes(), [declaration])
@@ -452,7 +453,11 @@ class Upgrade(unittest.TestCase):
             o.upgrade_pair(wrong, data, self.controller.read_bytes())
 
     def test_controller_or_candidate_tamper_refuses_before_native_or_store_reads(self):
-        self.controller.write_bytes(self.controller.read_bytes()+b'changed')
+        original = self.controller.read_bytes()
+        tampered = bytes([original[0] ^ 1]) + original[1:]
+        self.assertEqual(len(tampered), len(original))
+        self.assertNotEqual(tampered, original)
+        self.controller.write_bytes(tampered)
         with patch.object(o,'observe',side_effect=AssertionError('store read before admission')):
             with self.assertRaisesRegex(o.Refusal, 'controller-digest'): self.invoke('prepare')
         self.native.assert_not_called(); self.runtime.assert_not_called()
@@ -1814,7 +1819,7 @@ class PopulatedUpgrade(Upgrade):
         self.old_path = self.base/'StagedOld.app'
         self.candidate_path = self.base/'StagedCandidate.app'
         controller = self.controller.read_bytes()
-        old = self.release(self.old_path, 'a', controller+b'\n# inert predecessor\n',
+        old = self.release(self.old_path, 'a', INERT_PREDECESSOR_OBSERVER,
                            extension_info=self.extension_info('1', '26.0'),
                            git_input_inventory=self.qualified_git_input, git_executable=b'inert old git')
         self.session['old'] = old

@@ -1035,16 +1035,25 @@ class RuntimeAssembly(unittest.TestCase):
         self.inputs()
         original = package._runtime_read
         source = SOURCE / 'filesystem/fskit/maintenance_observer.py'
+        source_bytes = source.read_bytes()
+        tampered = bytes([source_bytes[0] ^ 1]) + source_bytes[1:]
+        self.assertEqual(len(tampered), len(source_bytes))
+        self.assertNotEqual(tampered, source_bytes)
+        changed_source = put(self.root / 'changed-observer.py', tampered)
         for change in ('missing', 'changed'):
             self.app = self.root / (change + '.app')
             self.manifest = self.root / (change + '.json')
             def read(path, expected=None, **limits):
                 if Path(path) == source:
-                    if change == 'missing': raise FileNotFoundError('missing observer')
-                    if expected is not None: return original(path, '0'*64)
+                    if change == 'missing':
+                        raise FileNotFoundError('missing observer')
+                    if expected is not None:
+                        self.assertEqual(expected, digest(source_bytes))
+                        path = changed_source
                 return original(path, expected, **limits)
-            with self.subTest(change=change), patch.object(package, '_runtime_read', side_effect=read), \
-                    self.assertRaises((ValueError, OSError)):
+            error = (self.assertRaises((ValueError, OSError)) if change == 'missing'
+                     else self.assertRaisesRegex(ValueError, 'Input digest mismatch'))
+            with self.subTest(change=change), patch.object(package, '_runtime_read', side_effect=read), error:
                 self.assemble()
             if change == 'missing':
                 self.assertFalse(self.app.exists()); self.assertFalse(self.manifest.exists())
