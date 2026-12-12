@@ -257,12 +257,19 @@ the trace and compares the hash against a replay from the database. Sequential
 and sparse reads compare the actual buffers on every pass.
 
 Save times include begin, mutation and commit. The harness checks generation,
-the three completed durability barriers, expected timestamps, contents after
-reopening and the old snapshot. Imports include inventory, production checks,
-publication, close and reopen. A separate process built from the **reference**
-reader then checks the resulting image against the source, including directory
-membership, bytes, metadata, attribute values, links and block placement.
-The sparse check derives data positions from the host file independently.
+both completed durability barriers, expected timestamps, contents after
+reopening and the old snapshot. The commit receipt uses bit 1 for the record
+barrier and bit 2 for the publication barrier. The combined value 3 means
+both succeeded. The core also reads back the published slot.
+
+Imports include inventory, production checks, publication, close and reopen.
+For ordinary imports a separate process built from the **reference** reader
+checks directory membership, bytes, metadata, attributes, links and block
+placement against the source. Sparse imports use a different independent
+check. It compares the two expected files' types, lengths, mapped blocks,
+allocation, payloads and selected holes using source-derived data positions.
+It relies on the importer's own comparison for exact directory membership,
+ownership, permissions, timestamps and extended attributes.
 Negative controls exercise wrong bytes in warmed reads, skipped saves that
 still commit and valid images with wrong sparse contents or mappings.
 
@@ -310,6 +317,22 @@ and UndefinedBehaviorSanitizer. The Xcode 27 job also exercised direct Swift
 callbacks with the real image core. The capacity tests write distinct data in every 4 KiB block, so
 sharing a repeated block cannot defeat the intended disk-full condition.
 
+## Additional checks after the published runs
+
+The recorded lookup runs checked name, parent, type, size and the returned
+inode's metadata. The current runner also checks that inode against the
+reference seed's allocation order. This catches substitution of an otherwise
+similar file.
+
+The recorded verification runs required full reachable coverage and reported
+database size as the work unit. Both revisions read 9,585,920 bytes per
+verification in the retained samples. Subsequent runs count the database
+pages and the two allocated sparse endpoints as RAW payload bytes. They
+require at least that much positional input from each side and limit full
+verification to exactly that many RAW cells. Before timing, both readers
+must exhaust a budget one cell short and reject a separate copy with a
+changed byte in the SQLite header page.
+
 ## Reproduce
 
 Use **Checks** with mode `image-workloads`, the full selected commit in
@@ -328,7 +351,10 @@ python3 -I -B tests/perf/image_workloads.py \
 ```
 
 To check a retained JSON or XZ report without running a benchmark, use the
-matching harness and the candidate commit recorded for that run.
+matching harness and the candidate commit recorded for that run. For the
+three retained reports below, run this command from a checkout of
+`f9152ab4f51cc777667e8e9f620e9563c77c4efb` with an absolute report path.
+The updated harness has a different digest and work-unit definition.
 
 ```sh
 python3 -I -B tests/perf/image_workloads.py \

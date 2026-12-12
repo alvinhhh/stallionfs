@@ -7,7 +7,7 @@ TESTS = Path(__file__).resolve().parents[1]
 # Full suites use class counts so a missing method or a discovery error
 # cannot turn a green run into evidence for a smaller selection.
 FULL = {
-    'reports': ('test_perf_image_workloads', {'PairedImageResults': 7}),
+    'reports': ('test_perf_image_workloads', {'PairedImageResults': 8}),
     'image': ('test_image', {'ImageCore': 53, 'ImageDiagnostics': 3}),
 }
 FOCUSED = {

@@ -373,7 +373,12 @@ def work_bounds(case, reference, candidate, corpus):
     """Per-pair structural limits, independent of timing noise."""
     limits = {'read_bytes': reference['read_bytes'], 'write_bytes': reference['write_bytes'],
               'growth': reference['growth']}
-    if case == 'sequential':
+    if case == 'verify':
+        # Metadata and auxiliary reads add to the seeded RAW payload.
+        payload = corpus['database_bytes'] + 2 * 4096
+        if any(row['read_bytes'] < payload for row in (reference, candidate)):
+            raise ValueError('verify omitted seeded data')
+    elif case == 'sequential':
         limits['reads'] = reference['reads'] // 4
     elif case == 'resave':
         limits.update(growth=8 * 4096, write_bytes=9 * 4096, reads=reference['reads'] // 4)
@@ -458,6 +463,7 @@ def check_row(name, row, corpus):
     units = {
         'tree': 20 * entries, 'browse': 20 * (entries + 3), 'random': 8192 * 4096,
         'sequential': 8 * db, 'sparse': 4 * (64 << 20), 'initialize': (32 << 20) + 29,
+        'verify': db + 2 * 4096,
         'checkout': entries + 1, 'mixed': entries + 4, 'wide': 2049, 'boundary': 258, 'linked': 385,
         'vendored': 385, 'allocated': 2, 'resource_fork': 2, 'tags': 9, 'sparse_import': 3,
         **dict.fromkeys(FORK_CASES, (1 << 20) - 23),
@@ -619,6 +625,22 @@ def compare(reference, scratch, repeats, suite):
                     expected = f'{kind} read oracle mismatch\n'.encode()
                     if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
                         raise ValueError(f'{role} did not reject incorrect {kind} data')
+                # Use only this role's disposable copy. The first matching data
+                # cell is the SQLite header page, written before the sparse file.
+                run(scratch / role, tmp, 'verify-short', tree, db, db)
+                with db.open('rb') as source, image.open('r+b') as target:
+                    page = source.read(4096)
+                    if len(page) != 4096 or not page.startswith(b'SQLite format 3\0'):
+                        raise ValueError('missing SQLite header page')
+                    while True:
+                        cell = target.read(4096)
+                        if len(cell) != 4096:
+                            raise ValueError('no seeded database cell')
+                        if cell == page:
+                            target.seek(-1, os.SEEK_CUR)
+                            target.write(bytes([cell[-1] ^ 1]))
+                            break
+                run(scratch / role, tmp, 'verify-damaged', tree, db, db)
     for kind, original in (('resave', seed), ('fork_resave', fork_seed)):
         if not original.is_dir():
             continue

@@ -65,6 +65,22 @@ class PairedImageResults(unittest.TestCase):
             with self.subTest(metric=metric), self.assertRaises(ValueError):
                 self.check()
 
+    def test_verify_accounts_for_all_seed_data_even_with_matching_totals(self):
+        corpus = self.result['corpus']
+        db = corpus['database_bytes']
+        payload = db + 2 * 4096
+        good = dict(wall_ns=10000, cpu_us=9, units=payload, peak_rss=3000000,
+                    allocated_delta=0, growth=0, reads=payload // 4096, writes=0,
+                    read_bytes=payload, write_bytes=0)
+        bench['check_row']('verify', good, corpus)
+        bench['work_bounds']('verify', good, good, corpus)
+        with self.assertRaisesRegex(ValueError, 'invalid sample'):
+            bench['check_row']('verify', dict(good, units=db), corpus)
+        short = dict(good, read_bytes=payload - 1)
+        for a, b in ((short, short), (good, short), (short, good)):
+            with self.assertRaisesRegex(ValueError, 'omitted seeded data'):
+                bench['work_bounds']('verify', a, b, corpus)
+
     def test_recomputed_results_still_require_exact_attribute_passes(self):
         report = dict(self.result, suite='resource', cases={})
         fork = (64 << 20) + 23

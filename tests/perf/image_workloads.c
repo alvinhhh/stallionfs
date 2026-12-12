@@ -170,10 +170,13 @@ static uint64_t random_trace(sfs_inode id, size_t size, const uint8_t *oracle,
     CC_SHA256_Final(digest, &hash);
     return 8192 * BLOCK;
 }
-static void verify(void) {
-    const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+static enum sfs_status verify_with_limit(uint64_t cells) {
+    const sfs_verify_budget budget = {cells, UINT64_MAX, UINT64_MAX, UINT64_MAX,
                                       UINT64_MAX, UINT64_MAX, NULL, NULL};
-    OK(sfs_image_verify(image, &budget, &result));
+    return sfs_image_verify(image, &budget, &result);
+}
+static void verify(void) {
+    OK(verify_with_limit(UINT64_MAX));
     CHECK(result.coverage == SFS_COVERAGE_FULL_REACHABLE);
 }
 
@@ -203,7 +206,9 @@ static void manifest(const char *path, int create) {
 static void scan(void) {
     for (unsigned i = 1; i <= entries; ++i) {
         item *it = &files[i];
-        it->id = lookup(files[it->parent].id, it->name);
+        /* The reference seed allocates one inode per manifest row after root. */
+        it->id = i + 1;
+        CHECK(lookup(files[it->parent].id, it->name) == it->id);
         sfs_metadata_entry stat;
         OK(sfs_image_stat_metadata(image, 0, it->id, &stat, &result));
         CHECK(stat.entry.inode == it->id && stat.entry.size == it->length);
@@ -519,6 +524,21 @@ int main(int argc, char **argv) {
     }
     CHECK(fork_set || initialize || size % BLOCK == 0);
     OK(sfs_image_open(argv[1], "image", &image, &result));
+    /* The reference wrote each SQLite page and both sparse endpoints once.
+     * Resizing the other files created no data cells. The snapshot shares them. */
+    uint64_t seed_cells = size / BLOCK + 2;
+    if (!strcmp(op, "verify-short") || !strcmp(op, "verify-damaged")) {
+        if (!strcmp(op, "verify-short")) {
+            CHECK(verify_with_limit(seed_cells - 1) == SFS_INCOMPLETE);
+            CHECK(result.incomplete_reason == SFS_INCOMPLETE_RAW);
+        } else {
+            CHECK(verify_with_limit(seed_cells) == SFS_CORRUPT);
+            CHECK(result.poisoned);
+        }
+        CHECK(result.coverage != SFS_COVERAGE_FULL_REACHABLE);
+        OK(sfs_image_close(image, &result));
+        return 0;
+    }
     int tree = !strcmp(op, "tree"), browse = !strcmp(op, "browse");
     if (tree || browse) manifest(argv[3], 0);
     if (browse) prepare_listing(size);
@@ -570,8 +590,9 @@ int main(int argc, char **argv) {
             }
     } else {
         CHECK(!strcmp(op, "verify"));
-        verify();
-        units = size;
+        OK(verify_with_limit(seed_cells));
+        CHECK(result.coverage == SFS_COVERAGE_FULL_REACHABLE);
+        units = seed_cells * BLOCK;
     }
     uint64_t ns = now() - t;
     CHECK(getrusage(RUSAGE_SELF, &stop) == 0 && stat(path, &after) == 0);
