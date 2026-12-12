@@ -312,8 +312,10 @@ or qualify an existing installed artifact.
 
 Release qualification must bind the final signed artifact to the reviewed
 both-flags build and exercise two complete create/run/write/fsync/unmount/remount
-read cycles through the installed module. Retain package identity, public
-inventory and command/current-image observations. Source, fake-controller and
+read cycles through the installed module. Follow the
+[installed persistence procedure](fskit-maintenance.md#installed-native-image-persistence-qualification).
+Retain package identity, public inventory and command/current-image
+observations. Source, fake-controller and
 direct callback tests do not establish mounted persistence or distribution
 eligibility. The production signing/profile, installation, enablement and mounted
 qualification gates remain open until that intended artifact passes them.

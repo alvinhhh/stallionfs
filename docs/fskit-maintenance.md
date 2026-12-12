@@ -303,6 +303,172 @@ Current host observation includes persistent live process paths that remain
 unavailable. The implemented refusal stays in place; neither native counts nor
 synthetic tests establish normal-host maintenance clearance.
 
+## Installed native-image persistence qualification
+
+Use a dedicated disposable qualification Mac and synthetic data only. Admit the
+final signed production `contextual-writes` artifact against the authenticated
+release mapping for the reviewed both-flags build. Use the
+[delivery checks](#delivery-and-independent-admission) and
+[exact installed layout checks](#exact-installed-layout-before-any-runtime-launch).
+The operator installs the exact app at `/Applications/StallionFS.app` and approves
+its File System Extension in System Settings. Keep other users, automounts,
+and unrelated writers out of the trial.
+
+Set `umask 077` in the qualification shell before the first command and again
+after reboot. The probe requires new files to have mode `0600`.
+After static admission, record the boot UUID (`/usr/sbin/sysctl -n kern.bootsessionuuid`)
+and run `/Applications/StallionFS.app/Contents/MacOS/StallionFS --discover-json`.
+Require `ok: true`, protocol 1, and exactly one row for
+`com.alvinhhh.stallionfs.module` at
+`/Applications/StallionFS.app/Contents/Extensions/StallionFS.appex`. It must be
+enabled and the only enabled `short_name: "stallionfs"` row. Match its version,
+minimum OS, signing identifier and team to the admitted module, with
+`signature_status: 0` and `access_policy: "contextual-writes"`. Retain the full
+inventory and the release identity.
+
+Set `STORE` to a fresh, empty, owner-only (0700) physical absolute directory on
+local APFS. Use a separate owner-only (0700) evidence directory. Set `FIXTURE`
+to the physical root of a clean, standalone synthetic Git checkout with no
+remote, and pin its full commit as `COMMIT`. Keep all three directories disjoint.
+The fixture must omit the probe files. Set `PROBE` to the physical absolute path
+of the separately reviewed `fskit_persistence_probe.py` in its pinned checkout.
+Retain and verify the probe's source pin and SHA-256 before use.
+
+Capture each command's exact argument vector, stdout, stderr and exit status in
+separate, fresh evidence files. Run the commands one at a time and check each
+result before proceeding. Keep the store and original records, including
+discovery and native operation receipts. Any error, incomplete result, changed
+identity or missing or reused proof stops the qualification. Preserve partial
+evidence. If a compound operation reports an operation ID (`OP`), capture
+`"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json snapshots "$ID" --operation "$OP"`
+for status. Never replay a mutation or retry past a failed phase.
+
+```sh
+RUNTIME=/Applications/StallionFS.app/Contents/Resources/Runtime
+"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json cleanup --disable
+"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json prepare "$FIXTURE" --ref "$COMMIT" --key persistence-qualification
+```
+
+Require cleanup `enabled: false` throughout, including after enrollment. Match
+the prepare result's `source`, `commit` and `key` to the pins and use its fresh
+`id` as `SEED`. Run exactly two creates with different names, checking each
+before continuing.
+
+```sh
+"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json create "$SEED" --backend native-image --capacity-gib 8 --name persistence-1
+"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json create "$SEED" --backend native-image --capacity-gib 8 --name persistence-2
+```
+
+Require distinct workspace IDs and distinct `native_image.uuid` values. For each,
+retain the create result and `$STORE/workspaces/$ID/native-binding.json`.
+Record the binding's `stable` fields (`volume_uuid`, `collection`, `object` and
+`file`), the image UUID and the physical store location. Compare the current
+guard's backing identity with the device and inode of
+`$STORE/workspaces/$ID/image.sfs`. Require confirmed installation, the expected
+prepared commit and mounted repository `$STORE/workspaces/$ID/volume/repo`.
+Retain `$STORE/workspaces/$ID/native-install.json` with
+`first_use.accepted: true` and `first_use.write_probe.complete: true`. Match
+`first_use.operation` to the create result's completed `native_operation.id`
+and retain that operation's discovery and observed mount. Create already
+mounted the workspace.
+
+For each mounted interval, run
+`"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json mount "$ID"` to reobserve the
+accepted current mount. Match the observation to the mount evidence from the
+create, fresh mount, or verified compound remount for that interval.
+Reobserving an already-mounted workspace returns `.mount` without a new
+`native_operation`. Capture the complete `.mount` object, with every field
+intact, as `MOUNT_JSON`. Supersede it at every unmount or compound remount.
+Keep the full source response alongside the extracted JSON. Generate a fresh
+random `TRIAL` for each workspace and use it throughout that workspace's
+phases. Keep the `ID` and `TRIAL` pins outside the store, each as 32 lowercase
+hexadecimal digits.
+
+```sh
+"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json run "$ID" -- \
+  "$RUNTIME/CPython/bin/python3.13" -I -B -S "$PROBE" "$STORE" "$ID" "$TRIAL" "$PHASE" "$MOUNT_JSON"
+```
+
+Set `PHASE` to the named step and use the corresponding workspace and trial.
+Pass `MOUNT_JSON` as one argument. Require wrapper exit zero and wrapper stdout
+JSON with the pinned `workspace` and `returncode: 0`. Require exactly one child
+JSON record tagged `stallionfs-persistence-probe-v1` on wrapper stderr. Check
+its workspace, trial, phase, repository and full mount row against the current
+pins. The row must describe the expected `volume` path, `stallionfs` type,
+operator UID and a writable mount with ownership enforced. The probe checks the
+opened repository and mounted descriptor, creates exclusively, writes, fsyncs
+and closes, then opens and reads back the expected files. For
+`.stallionfs-persistence-a` and `.stallionfs-persistence-b`, the expected bytes
+are the ASCII line `stallionfs-persistence-v1 ID TRIAL A` or
+`stallionfs-persistence-v1 ID TRIAL B`, substituting the pins and appending one
+LF. Compute the expected SHA-256 independently from those 94 bytes and compare
+the reported file name, length and digest for every expected file.
+`create-a` and `verify-a` require A and report B absent after an `ENOENT` check.
+`create-b` and `verify-b` require both files and an empty absence list.
+
+1. Run `create-a`, normally unmount, mount afresh, and run `verify-a` for each
+   of the two workspaces. Before every normal unmount, stop writers and
+   release volume handles and working directories. Use
+   `"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json unmount "$ID"`.
+   Require `unmounted` to match the ID, `already_absent: false`, a complete
+   `native_operation` with `before_mount` matching the accepted row, a
+   successful ordinary unmount helper, and `observed_mount: null`. Require
+   `current_guard` to match the backing device, inode and UUID, with
+   `core_consumed: true`, `status: 0` and `parent_close_errno: 0`.
+   Corroborate absence with
+   `"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json volumes` showing no row at or
+   below the target. A fresh mount must report a new completed
+   `native_operation`, a matching current backing guard and discovery,
+   and the usable repository and observed mount for this interval. Capture
+   the new `MOUNT_JSON` before running the probe.
+2. With the first workspace mounted after `verify-a`, stop and flush all
+   writers and release volume handles before each `--quiescent` command.
+   Enroll just this workspace and take snapshot A.
+
+   ```sh
+   "$RUNTIME/CLI/bin/sfs" --root "$STORE" --json enroll "$ID"
+   "$RUNTIME/CLI/bin/sfs" --root "$STORE" --json snapshot "$ID" --name A --quiescent
+   ```
+
+   Require `enrolled: true` and the snapshot result's `id` and `name` to be
+   `A`. For snapshot and rollback, require `mutation: "committed"`,
+   `mount: "verified"`, and a complete `native_operation` in phase
+   `final-verified`. Retain the committed image
+   result and verified remount evidence, including
+   `native_operation.final_evidence.observation`. Capture the current mount
+   row and run `create-b`. Unmount normally, mount again and capture the
+   fresh mount row as in step 1.
+   Run `verify-b` to confirm both files survived before rollback.
+
+   ```sh
+   "$RUNTIME/CLI/bin/sfs" --root "$STORE" --json rollback "$ID" A --quiescent
+   ```
+
+   Require the same committed and verified-mount evidence for rollback and
+   check that its `snapshot` is `A`.
+   Capture the current mount row, then run `verify-a` again to require A's
+   exact bytes and B's `ENOENT`. Unmount normally and capture
+   `"$RUNTIME/CLI/bin/sfs" --root "$STORE" --json snapshots "$ID"`.
+   Require a unique catalog row with `id` and `name` matching the returned
+   `recovery` and `view` matching `native_image_result.recovery_view`. This
+   proves recovery catalog membership only. Retained B bytes require separate
+   evidence.
+3. For the separate cross-boot phase, use the second workspace and normally
+   unmount it as in step 1. Record the current boot UUID before the operator
+   reboots the Mac. After reboot, require a different boot UUID, re-admit the
+   same exact app and require the same qualified discovery identity. Verify
+   the store location, workspace ID, image UUID and all four `stable` fields
+   against the pre-boot records. Confirm absence before mounting and require
+   a fresh verified mount as in step 1. Match its guard to the backing file's
+   current device and inode. Retain both boots' device numbers. The hosting
+   volume can have a different device number after restart.
+   Run `verify-a` with the original workspace ID and trial token and the
+   new mount row. Keep these records with both boot UUIDs.
+
+The resulting evidence covers the synthetic files and observed lifecycle.
+Rename, activation, removal/restoration and recovery qualification still
+follow their existing gates.
+
 ## Cross-version upgrade controller
 
 `observer.py upgrade` retains a cross-version transaction and issues one manual
