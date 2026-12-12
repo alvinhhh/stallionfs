@@ -1815,7 +1815,9 @@ class DiagnosticTests(unittest.TestCase):
         self.enterContext(patch.object(space.images, '_device_identity', return_value=(2, 100, 20, 0o60600)))
         # These legacy observers use projected mappings; full graph mount refusal
         # and native node identity are exercised by test_image_detach.
-        self.enterContext(patch.object(space.images, '_no_graph_mounts'))
+        self.graph_mounts_patch = patch.object(space.images, '_no_graph_mounts')
+        self.graph_mounts_patch.start()
+        self.addCleanup(self.graph_mounts_patch.stop)
         self.temporary = tempfile.TemporaryDirectory(prefix='image-diagnostic-mock-')
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
@@ -2654,6 +2656,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes()), legacy)
 
     def test_real_detach_observes_before_validation_and_refuses_changed_owned_backing(self):
+        self.graph_mounts_patch.stop()
         cases = ('stable', 'observer_error', 'observer_timeout', 'exhausted', 'missing',
                  'replaced', 'symlink', 'private', 'error_replaced', 'disappeared',
                  'reused', 'owner', 'mountpoint', 'between_device', 'between_backing')
@@ -2717,7 +2720,8 @@ class DiagnosticTests(unittest.TestCase):
                     raise primary
 
                 with patch.object(space.images, 'mounted', side_effect=mounted), \
-                        patch.object(space.images.os.path, 'ismount', return_value=True), \
+                        patch('stallionfs._scan.mounts', return_value=[]) as mounts, \
+                        patch.object(space.images.os.path, 'ismount', return_value=True) as ismount, \
                         patch.object(space.images, '_command', side_effect=command) as eject:
                     collector = diagnostics.install(space.images, base / 'diagnostics')
                     self.addCleanup(collector.close)
@@ -2737,6 +2741,11 @@ class DiagnosticTests(unittest.TestCase):
                     if refused:
                         self.assertIn('Owned backing identity changed', str(caught.exception))
                         self.assertEqual(validation_calls, [])
+                    elif change == 'disappeared':
+                        self.assertEqual(order, ['before', 'validation'])
+                        mounts.assert_called_once_with()
+                        ismount.assert_called_once_with(point)
+                        self.assertIn('expected mountpoint is still mounted', str(caught.exception))
                     else:
                         self.assertGreaterEqual(len(validation_calls), 1)
                     commanded = change in ('stable', 'observer_error', 'observer_timeout', 'exhausted')
