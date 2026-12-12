@@ -760,7 +760,7 @@ class Lifecycle:
                 if (str(stage) != record['stage'] or '..' in stage.parts
                         or stage.parent != self.root / 'staging'
                         or record['candidate'] != str(candidate)
-                        or record['final'] != str(final) or os.path.lexists(final)):
+                        or record['final'] != str(final) or entry_exists(final)):
                     raise core.StallionError('Native creation locations are uncertain')
                 core.private_directory(stage)
                 core.private_directory(candidate)
@@ -801,14 +801,14 @@ class Lifecycle:
                             raise core.StallionError(f'Metadata ID mismatch: {path}')
                         self._restore_evidence(value, path, metadata)
                     self._reconcile(value, retention_locked=True)
-                if not os.path.lexists(path):
+                if not entry_exists(path):
                     raise core.StallionError('Retained object not found: ' + value)
                 core.private_directory(path)
                 self._guard_native_tree(path)
                 self._check_purge_journals()
                 self._no_mounts(path)
                 image = path / 'workspace.sparseimage'
-                if os.path.lexists(image):
+                if entry_exists(image):
                     from . import images
                     if images.mounted(image) is not None:
                         raise core.StallionError('Retained image is still attached')

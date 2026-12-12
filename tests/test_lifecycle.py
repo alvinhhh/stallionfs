@@ -210,6 +210,41 @@ with (patch.object(core.json, 'dump', interrupt_dump),
                     self.assertEqual((lifecycle.identity(current), current.read_bytes()),
                                      (record['candidate'], b'snapshot clone'))
 
+    def test_purge_preserves_recovered_image_on_inconclusive_lookup(self):
+        from stallionfs import images
+        store, journal, retained, current, old, record = self.pending_exchange('image')
+        Store(store.root).enroll(record['workspace'])
+        self.assertFalse(journal.exists())
+        finalized = retained.read_bytes(), lifecycle.identity(retained)
+        self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+
+        # Only the image lookup fails. The enclosing slot remains movable.
+        probes = [(retained / old.name, errno.ENOTDIR)]
+        if os.geteuid() != 0:
+            denied = store.root.parent / 'denied-probe'
+            denied.mkdir(mode=0o700)
+            (denied / old.name).touch()
+            self.addCleanup(denied.chmod, 0o700)
+            denied.chmod(0)
+            probes.append((denied / old.name, errno.EACCES))
+        fspath = Path.__fspath__
+
+        for probe, expected in probes:
+            def lookup(path):
+                return fspath(probe if path == old else path)
+
+            with (self.subTest(error=expected), patch.object(Path, '__fspath__', lookup),
+                  patch.object(_scan, 'mounts', return_value=[]),
+                  patch.object(images, 'mounted') as mounted):
+                for yes in (False, True):
+                    with self.assertRaises(OSError) as refused:
+                        Store(store.root).purge('recovery', record['recovery'], yes=yes)
+                    self.assertEqual(refused.exception.errno, expected)
+                mounted.assert_not_called()
+            self.assertEqual((retained.read_bytes(), lifecycle.identity(retained)), finalized)
+            self.assert_exchanged_payloads(current, old, record)
+            self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
     def test_restored_protection_blocks_cleanup_gc_and_purge_until_synced(self):
         store, workspace, repo = self.workspace_fixture('folder')
         active = repo.parent
