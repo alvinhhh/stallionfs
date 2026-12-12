@@ -145,6 +145,13 @@ def _owned_signals(record):
                 pass
 
 
+def _open_helper_log(path):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+    return open(path, 'xb', opener=opener)
+
+
 def execute_owned(argv, record, persist, directory, *, deadline=DEADLINE, cwd=None, env=None, output_limit=None):
     """Own exactly one helper until reaped, including timeout/interruption.
 
@@ -160,8 +167,8 @@ def execute_owned(argv, record, persist, directory, *, deadline=DEADLINE, cwd=No
     try:
         with _owned_signals(record) as interrupted:
             try:
-                stdout = stdout_path.open('xb'); streams.append(stdout)
-                stderr = stderr_path.open('xb'); streams.append(stderr)
+                stdout = _open_helper_log(stdout_path); streams.append(stdout)
+                stderr = _open_helper_log(stderr_path); streams.append(stderr)
                 if output_limit is not None:
                     for stream in streams:
                         os.fchmod(stream.fileno(), 0o600)

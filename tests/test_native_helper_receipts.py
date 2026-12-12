@@ -1,19 +1,81 @@
-"""Protocol-2 helper authority on tiny stores and inert owned subprocesses."""
+"""Native helper logs and protocol-2 helper authority on tiny stores."""
 import contextlib
 import errno
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from stallionfs import core, _native, _native_create_request as request
 from stallionfs import _native_create_recovery as recovery, _native_creation_purge as purge
 from stallionfs import _native_create_git as git
 from stallionfs._bundle import GIT_CONTRACT, PUBLISHER_TEAM
+
+
+class OrdinaryHelperLogs(unittest.TestCase):
+    def test_both_logs_are_private_before_launch(self):
+        def launch(argv, *, stdout, stderr, **options):
+            for name, stream in (('stdout', stdout), ('stderr', stderr)):
+                self.assertEqual(stat.S_IMODE(os.fstat(stream.fileno()).st_mode), 0o600)
+                stream.write(name.encode('ascii'))
+            child = Mock(pid=123, returncode=0)
+            child.poll.return_value = 0
+            return child
+
+        for mask in (0o022, 0o002):
+            with self.subTest(umask=oct(mask)), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                record = {}
+                with patch.object(subprocess, 'Popen', side_effect=launch) as popen:
+                    previous = os.umask(mask)
+                    try:
+                        _native.execute_owned(['inert'], record, lambda: None, path)
+                    finally:
+                        os.umask(previous)
+                popen.assert_called_once()
+                self.assertEqual(record['outcome'], 'success')
+                for name in ('stdout', 'stderr'):
+                    self.assertEqual((path / name).read_bytes(), name.encode('ascii'))
+
+    def test_existing_log_refuses_launch_and_preserves_contents(self):
+        for name in ('stdout', 'stderr'):
+            for symlink in (False, True):
+                with self.subTest(stream=name, symlink=symlink), tempfile.TemporaryDirectory() as directory:
+                    path = Path(directory)
+                    occupied = path / name
+                    saved = path / 'saved' if symlink else occupied
+                    saved.write_bytes(b'existing')
+                    if symlink:
+                        occupied.symlink_to(saved)
+                    acquired = []
+                    real_open = _native._open_helper_log
+
+                    def opened(log):
+                        stream = real_open(log)
+                        acquired.append(stream)
+                        return stream
+
+                    record = {}
+                    with patch.object(subprocess, 'Popen') as popen, \
+                            patch.object(_native, '_open_helper_log', side_effect=opened):
+                        with self.assertRaises(FileExistsError) as caught:
+                            _native.execute_owned(['inert'], record, lambda: None, path)
+                    popen.assert_not_called()
+                    self.assertIs(caught.exception.native_os_result, record)
+                    self.assertEqual(record['outcome'], 'not-launched')
+                    self.assertIsNone(record['pid'])
+                    self.assertFalse(record['child_pending'])
+                    self.assertFalse(record['reaped'])
+                    self.assertEqual(len(acquired), int(name == 'stderr'))
+                    self.assertTrue(all(stream.closed for stream in acquired))
+                    self.assertEqual(saved.read_bytes(), b'existing')
+                    if symlink:
+                        self.assertEqual(occupied.readlink(), saved)
 
 
 class HelperReceipts(unittest.TestCase):
@@ -83,7 +145,7 @@ class HelperReceipts(unittest.TestCase):
     def test_real_helper_failures_cannot_authorize_purge_or_replacement(self):
         for boundary in ('timeout', 'overflow', 'write', 'fsync', 'close', 'receipt'):
             with self.subTest(boundary=boundary), self.operation() as op:
-                real_execute, real_open, real_fsync = _native.execute_owned, Path.open, os.fsync
+                real_execute, real_open, real_fsync = _native.execute_owned, _native._open_helper_log, os.fsync
                 real_persist = op.persist
                 log_fds = set()
                 injected = []
@@ -99,9 +161,9 @@ class HelperReceipts(unittest.TestCase):
                         self.stream.close()
                         if boundary == 'close':
                             injected.append('close'); raise OSError(errno.EIO, 'consumed log close')
-                def opened(path, *args, **kwargs):
-                    stream = real_open(path, *args, **kwargs)
-                    if path.name == 'stdout' and args and args[0] == 'xb':
+                def opened(path):
+                    stream = real_open(path)
+                    if path.name == 'stdout':
                         log_fds.add(stream.fileno())
                         return Log(stream)
                     return stream
@@ -117,7 +179,7 @@ class HelperReceipts(unittest.TestCase):
                     kwargs.update(output_limit=128, deadline=.2 if boundary == 'timeout' else 5)
                     return real_execute(*args, **kwargs)
                 script = 'import time; time.sleep(5)' if boundary == 'timeout' else 'print("x" * 1024)' if boundary == 'overflow' else 'print("inert")'
-                with patch.object(Path, 'open', opened), patch.object(os, 'fsync', fsync), \
+                with patch.object(_native, '_open_helper_log', opened), patch.object(os, 'fsync', fsync), \
                         patch.object(op, 'persist', persist), patch.object(_native, 'execute_owned', execute):
                     with self.assertRaises((OSError, ValueError, subprocess.TimeoutExpired)):
                         op.command('verify-package', [sys.executable, '-c', script])

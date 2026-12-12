@@ -1011,7 +1011,7 @@ class Workspaces(unittest.TestCase):
                 if self.returncode is None: raise primary
                 return self.returncode
             def terminate(self): self.returncode = -15
-        with patch('pathlib.Path.open', return_value=Stream()), \
+        with patch.object(_native, '_open_helper_log', return_value=Stream()), \
              patch('stallionfs._native.subprocess.Popen', return_value=Child()):
             with self.assertRaises(KeyboardInterrupt) as caught:
                 _native.execute_owned(['helper'], record, lambda: None, directory)
