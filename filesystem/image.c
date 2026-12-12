@@ -56,11 +56,19 @@ typedef struct {
     reference ref; uint8_t *bytes;
     uint64_t checked_next, checked_eof, checked_end;
 } cache_entry;
+/* Grow the slot table with the actual working set. Its first buffer
+ * shares the group allocation, so each new page still needs one allocation. */
+#define CACHE_GROUP 40u
+_Static_assert(CACHE_COUNT % CACHE_GROUP == 0, "complete metadata groups");
+typedef struct {
+    cache_entry entries[CACHE_GROUP];
+    uint8_t first[CELL];
+} cache_group;
 typedef struct {
     page_index index;
-    cache_entry entries[CACHE_COUNT];
     unsigned allocated;
     node recent[4];
+    cache_group *groups[CACHE_COUNT / CACHE_GROUP];
 } cache;
 typedef struct arena arena;
 typedef struct tree tree;
@@ -115,7 +123,9 @@ _Static_assert(PAGE_HEAD + 9u * 352u <= CELL && PAGE_HEAD + 9u * 328u <= CELL, "
 _Static_assert(sizeof(state) == sizeof(namespace) + 8 + SFS_SNAPSHOT_MAX * sizeof(snapshot) + sizeof(reference), "namespace state accounting");
 _Static_assert(sizeof(context) == 568, "context format uses existing alignment space");
 _Static_assert((time_t)-1 < 0 && sizeof(time_t) <= sizeof(int64_t), "signed representable clock seconds");
-_Static_assert(sizeof(cache) + CACHE_COUNT * CELL <= 4u * 1024u * 1024u, "metadata cache bound");
+_Static_assert(sizeof(cache) + (CACHE_COUNT / CACHE_GROUP) *
+               (sizeof(cache_group) + (CACHE_GROUP - 1) * CELL) <= 4u * 1024u * 1024u,
+               "metadata cache bound");
 _Static_assert(sizeof(auxiliary) + CACHE_COUNT * CELL <= 4u * 1024u * 1024u, "auxiliary cache bound");
 static uint16_t get16(const uint8_t *p) { return (uint16_t)(p[0] | (uint16_t)p[1] << 8); }
 static uint32_t get32(const uint8_t *p) { return (uint32_t)p[0] | (uint32_t)p[1] << 8 | (uint32_t)p[2] << 16 | (uint32_t)p[3] << 24; }
@@ -186,7 +196,37 @@ static void pins_promote(sfs_image *h);
 static void pins_free(sfs_image *h);
 static enum sfs_status mutation_start(sfs_image *, sfs_result *);
 static enum sfs_status mutation_failure(sfs_image *, enum sfs_status, enum sfs_phase, int, int, sfs_result *);
-static void cache_clear(sfs_image *h) { if (!h->cache) return; for (unsigned i = 0; i < h->cache->allocated; ++i) free(h->cache->entries[i].bytes); free(h->cache); h->cache = NULL; }
+static cache_entry *cache_slot(cache *c, uint16_t id) {
+    unsigned i = id - 1;
+    return &c->groups[i / CACHE_GROUP]->entries[i % CACHE_GROUP];
+}
+static int cache_grow(cache *c) {
+    unsigned group = c->allocated / CACHE_GROUP, slot = c->allocated % CACHE_GROUP;
+    if (!slot) {
+        cache_group *g = calloc(1, sizeof(*g));
+        if (!g) return -1;
+        g->entries[0].bytes = g->first;
+        c->groups[group] = g;
+    } else {
+        cache_entry *v = &c->groups[group]->entries[slot];
+        v->bytes = malloc(CELL);
+        if (!v->bytes) return -1;
+    }
+    c->allocated++;
+    return 0;
+}
+static void cache_clear(sfs_image *h) {
+    cache *c = h->cache;
+    if (!c) return;
+    while (c->allocated) {
+        unsigned i = --c->allocated;
+        cache_group *g = c->groups[i / CACHE_GROUP];
+        if (i % CACHE_GROUP) free(g->entries[i % CACHE_GROUP].bytes);
+        else free(g);
+    }
+    free(c);
+    h->cache = NULL;
+}
 /* Invalidate content so commit keeps its existing rereads and checks. */
 static void cache_invalidate(sfs_image *h) {
     if (!h->cache) return;
@@ -442,7 +482,7 @@ static enum sfs_status metadata(reader *r, const reference *ref, unsigned type, 
     cache *c = r->h->cache;
     unsigned bucket = page_bucket(ref->offset / CELL);
     for (uint16_t id = c->index.head[bucket]; id; id = c->index.links[id].chain) {
-        cache_entry *v = &c->entries[id - 1];
+        cache_entry *v = cache_slot(c, id);
         if (!same_ref(&v->ref, ref)) continue;
         if (memcmp(v->bytes, record_magic(r->a.minor), 8)) return SFS_CORRUPT;
         page_recent(&c->index, id); *out = v->bytes; return SFS_OK;
@@ -450,8 +490,8 @@ static enum sfs_status metadata(reader *r, const reference *ref, unsigned type, 
     e = charge(r, SFS_INCOMPLETE_METADATA_READ, CELL); if (e) return e;
     e = charge(r, SFS_INCOMPLETE_METADATA_HASH, CELL); if (e) return e;
     uint16_t id = page_victim(&c->index);
-    cache_entry *v = &c->entries[id - 1];
-    if (id > c->allocated) { v->bytes = malloc(CELL); if (!v->bytes) return SFS_NOMEM; c->allocated++; }
+    if (id > c->allocated && cache_grow(c)) return SFS_NOMEM;
+    cache_entry *v = cache_slot(c, id);
     page_reserve(&c->index, id, v->ref.offset / CELL);
     v->checked_end = 0;
     if (read_exact(r->h->fd, v->bytes, CELL, ref->offset)) return io_failure(r, SFS_PHASE_READ);
@@ -539,7 +579,7 @@ static enum sfs_status check_page(reader *r, const reference *ref, context c, co
     cache_entry *proof = NULL;
     if (!r->budget && !r->aux) {
         cache *pages = r->h->cache;
-        proof = &pages->entries[pages->index.newest - 1];
+        proof = cache_slot(pages, pages->index.newest);
         if (proof->checked_end == r->a.end && proof->checked_next == c.next_inode && proof->checked_eof == c.eof) return SFS_OK;
     }
     /* Padding and row order depend only on these immutable bytes. */

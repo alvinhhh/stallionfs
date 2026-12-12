@@ -5211,6 +5211,29 @@ static void cache_commit_growth(void) {
     assert(cache_owned_allocations() == 1); calls = allocation_calls;
     cache_release(h); assert(cache_frees == 1 && allocated == handle && allocation_calls == calls);
     cache_release(h); assert(!cache_frees); fail_allocation = 0;
+
+    /* Small working sets use one short slot table, not all 1,000 slots.
+     * Fault the second group at its boundary and retry the interrupted read. */
+    OK(cache_extent_probe(h, 0, &r));
+    owned = cache_owned_allocations();
+    assert(owned > 1 && owned < 41);
+    assert(allocated <= handle + (owned - 1) * CELL + 16u * 1024u);
+    fail_allocation = allocation_calls + 42 - owned;
+    failed = 1050;
+    for (unsigned i = 1; i < 1050; ++i) {
+        enum sfs_status e = cache_extent_probe(h, i, &r);
+        if (e) {
+            assert(e == SFS_NOMEM && !r.poisoned && r.system_errno == ENOMEM);
+            failed = i;
+            break;
+        }
+    }
+    assert(failed < 1050 && cache_owned_allocations() == 41);
+    fail_allocation = 0;
+    OK(cache_extent_probe(h, failed, &r));
+    assert(cache_owned_allocations() >= 42);
+    calls = allocation_calls;
+    cache_release(h); assert(allocated == handle && allocation_calls == calls);
     close_image(h); assert(!allocated); retain(3701);
 }
 static void cache_commit_integrity(void) {

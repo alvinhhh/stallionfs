@@ -824,7 +824,10 @@ allocated live pages, prepares at most 17 zero-initialized raw merges, applies
 changes tentatively, and counts exact dirty pages. Clean pages are detached before
 retaining the next batch. The 10 MiB ceiling is not a default resident footprint.
 Metadata and auxiliary read caches are separately bounded by 4 MiB each.
-Each uses a fixed bucket table and an exact least-recently-used list. An offset
+The metadata cache adds its entry records in groups of 40 as the working
+set grows. The first page and the group's records share an allocation.
+A failed allocation leaves the previous pages searchable and can be retried.
+Each cache uses a fixed bucket table and an exact least-recently-used list. An offset
 selects a bucket. A metadata hit still requires the complete typed reference
 and matching format. Eviction unlinks a slot before any replacement read, so a
 failed fill cannot expose partial bytes. For ordinary reads the immutable page
