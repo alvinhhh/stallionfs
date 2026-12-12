@@ -1,5 +1,12 @@
 # Internal performance checks
 
+## Native images
+
+[Workloads, results and reproduction steps](image-workloads.md) for the offline
+image core and native importer. The [runner](image_workloads.py) builds the
+reference and candidate with the same instrumentation. It can also verify
+saved reports without compiling or running either implementation.
+
 ## Fixed CLI native-reference collectors
 
 `cli.py --native-move`, `--native-scan` and `--native-volumes` accept the same
