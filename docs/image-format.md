@@ -833,6 +833,16 @@ size or owner, and image end. Incoming edge bounds, fences, map, height,
 occupancy and generation are checked on every visit. Budgeted traversal
 retains per-row checks and charges.
 
+For ordinary live 0.6 reads, the metadata cache also holds up to four
+canonical inode records. A verified single-name lookup can supply the
+following stat or read. A hard link lookup still checks the queried name
+and reverse membership and never caches that alias as the representative.
+Reuse requires the same live namespace reference and generation, no
+transaction, no verification budget and a cache that has never filled
+since its last reset. Commit, cache clearing and fresh verification drop
+the records. They fit inside the existing 4 MiB metadata cap. Each call
+still checks the backing descriptor and authenticates any data it reads.
+
 Range reads seek the first applicable extent once and follow the checked
 cursor. Each gap up to the next mapping or requested end produces zero bytes.
 Within one checked leaf, up to eight logically and physically consecutive

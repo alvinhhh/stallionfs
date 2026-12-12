@@ -98,6 +98,52 @@ static sfs_pin detached(sfs_image *h, const char *name, sfs_inode *id) {
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_unlink_expected(h, 1, name, strlen(name), *id, &receipt)); commit(h);
     return pin;
 }
+static void recent_metadata(void) {
+    char name[48]; sfs_image *h = fresh(6, name, 4);
+    OK(sfs_image_begin(h, &receipt));
+    sfs_inode id = add(h, 1, "old", SFS_FILE);
+    OK(sfs_image_write(h, id, 0, "old", 3, &receipt));
+    commit(h);
+    sfs_view snapshot;
+    OK(sfs_image_begin(h, &receipt)); OK(sfs_image_snapshot(h, "snap", 4, &snapshot, &receipt)); commit(h);
+    sfs_entry entry;
+    OK(sfs_image_lookup(h, 0, 1, "old", 3, &entry, &receipt));
+    reader rd = current_reader(h, 0);
+    node *slot = recent_node(&rd, &h->live.ns, id);
+    assert(slot && slot->e.inode == id && slot->e.size == 3);
+    sfs_pin pin; OK(sfs_image_pin_acquire(h, id, &pin, &receipt));
+    sfs_pin_stat st; OK(sfs_image_pin_stat(h, pin, &st, &receipt));
+    assert(st.linked && st.metadata.entry.size == 3);
+    /* A warmed ordinary read cannot pay a later traversal's checks. */
+    sfs_verify_budget budget = {.metadata_read_bytes=UINT64_MAX, .metadata_hash_bytes=UINT64_MAX};
+    rd.budget = &budget;
+    node seen;
+    assert(!recent_node(&rd, &h->live.ns, id));
+    assert(node_get(&rd, &h->live.ns, id, 1, &seen) == SFS_INCOMPLETE && rd.incomplete == SFS_INCOMPLETE_CHECKS);
+    rd = current_reader(h, 0);
+    uint16_t used = h->cache->index.used;
+    h->cache->index.used = CACHE_COUNT;
+    assert(!recent_node(&rd, &h->live.ns, id));
+    h->cache->index.used = used;
+    OK(sfs_image_begin(h, &receipt));
+    assert(!recent_node(&rd, &h->live.ns, id));
+    OK(sfs_image_pin_write(h, pin, 0, "updated", 7, &receipt));
+    OK(sfs_image_link(h, id, 1, "alias", 5, &receipt)); commit(h);
+    assert(!recent_node(&rd, &h->live.ns, id));
+    OK(sfs_image_lookup(h, 0, 1, "old", 3, &entry, &receipt));
+    assert(entry.size == 7 && entry.name_length == 3 && !memcmp(entry.name, "old", 3));
+    OK(sfs_image_pin_stat(h, pin, &st, &receipt));
+    assert(st.metadata.link_count == 2 && st.metadata.entry.size == 7);
+    assert(st.metadata.entry.name_length == 5 && !memcmp(st.metadata.entry.name, "alias", 5));
+    OK(sfs_image_stat(h, snapshot, id, &entry, &receipt));
+    assert(entry.size == 3 && entry.name_length == 3 && !memcmp(entry.name, "old", 3));
+    OK(sfs_image_stat(h, 0, id, &entry, &receipt));
+    assert(entry.size == 7 && entry.name_length == 5);
+    OK(sfs_image_pin_release(h, pin, &receipt));
+    sfs_image_clear_read_cache(h);
+    assert(!h->cache);
+    verify(h); OK(sfs_image_close(h, &receipt));
+}
 static void contents_aliases_snapshots(void) {
     char name[48]; sfs_image *h = fresh(6, name, 8); sfs_inode id;
     OK(sfs_image_begin(h, &receipt)); id = add(h, 1, "file", SFS_FILE);
@@ -736,6 +782,7 @@ static void transaction_metadata_failures(void) {
 int main(int argc, char **argv) {
     assert(argc == 2 && argv[1][0] == '/'); parent = argv[1]; umask(077);
     assert(mkdir(parent, 0700) == 0);
+    recent_metadata();
     contents_aliases_snapshots(); replacement_and_types(); reservations_and_limits();
     continued_fills();
     pin_publication_bounds();

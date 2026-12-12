@@ -56,7 +56,12 @@ typedef struct {
     reference ref; uint8_t *bytes;
     uint64_t checked_next, checked_eof, checked_end;
 } cache_entry;
-typedef struct { page_index index; cache_entry entries[CACHE_COUNT]; unsigned allocated; } cache;
+typedef struct {
+    page_index index;
+    cache_entry entries[CACHE_COUNT];
+    unsigned allocated;
+    node recent[4];
+} cache;
 typedef struct arena arena;
 typedef struct tree tree;
 typedef struct batch batch;
@@ -183,7 +188,11 @@ static enum sfs_status mutation_start(sfs_image *, sfs_result *);
 static enum sfs_status mutation_failure(sfs_image *, enum sfs_status, enum sfs_phase, int, int, sfs_result *);
 static void cache_clear(sfs_image *h) { if (!h->cache) return; for (unsigned i = 0; i < h->cache->allocated; ++i) free(h->cache->entries[i].bytes); free(h->cache); h->cache = NULL; }
 /* Invalidate content so commit keeps its existing rereads and checks. */
-static void cache_invalidate(sfs_image *h) { if (h->cache) memset(&h->cache->index, 0, sizeof(page_index)); }
+static void cache_invalidate(sfs_image *h) {
+    if (!h->cache) return;
+    memset(&h->cache->index, 0, sizeof(page_index));
+    memset(h->cache->recent, 0, sizeof(h->cache->recent));
+}
 void sfs_image_clear_read_cache(sfs_image *h) { if (h) cache_clear(h); }
 static enum sfs_status result(sfs_image *h, enum sfs_status status, enum sfs_phase phase, int error, sfs_result *r) {
     if (r) { memset(r, 0, sizeof(*r)); r->status = status; r->phase = phase; r->system_errno = error;
@@ -779,11 +788,29 @@ static enum sfs_status canonical_name(reader *r, const namespace *ns, const node
     key first = row_key(row, MAP_BACKREF, 0);
     return keycmp(&first, &k) ? SFS_CORRUPT : SFS_OK;
 }
+/* Lookup, enumeration, stat and read commonly revisit the same directory
+ * and child. Reuse only canonical nodes from this live immutable namespace
+ * while all supporting pages are still resident. A full cache can evict
+ * a dependency, so stop using these slots until the next cache reset. */
+static node *recent_node(reader *r, const namespace *ns, sfs_inode id) {
+    sfs_image *h = r->h;
+    if (id <= 1 || !h->cache || h->cache->index.used == CACHE_COUNT ||
+        h->transaction || r->budget || r->aux || !h->selected ||
+        (h->policy != ORDINARY_WRITABLE && h->policy != ORDINARY_READONLY) ||
+        r->a.generation != h->current.generation || r->a.minor != 6 ||
+        !same_ref(&ns->ref, &h->live.ns.ref)) return NULL;
+    return &h->cache->recent[id % 4];
+}
 static enum sfs_status node_get(reader *r, const namespace *ns, sfs_inode id, int canonical, node *out) {
     if (id == 1) { memset(out, 0, sizeof(*out)); out->e.inode = out->e.parent = 1; out->e.kind = SFS_DIRECTORY; out->attributes = ns->attributes; out->nlink = 1; return SFS_OK; }
+    node *slot = recent_node(r, ns, id);
+    if (slot && slot->e.inode == id) { *out = *slot; return SFS_OK; }
     key k = number_key(id); uint8_t row[MAX_ROW]; int found; enum sfs_status e = index_get(r, ns->inodes, MAP_INODE, ns->next_inode, ns->name_count, &k, row, &found); if (e) return e; if (!found) return SFS_NOT_FOUND;
     decode_node(row, out, r->a.minor);
-    return canonical ? canonical_name(r, ns, out) : SFS_OK;
+    if (!canonical) return SFS_OK;
+    e = canonical_name(r, ns, out);
+    if (!e && slot) *slot = *out;
+    return e;
 }
 /* The caller has checked the parent directory and holds the exact forward
  * name row from that namespace. Its sole owner must point straight back.
@@ -794,6 +821,8 @@ static enum sfs_status named_node(reader *r, const namespace *ns, const uint8_t 
     if (out->nlink == 1) {
         if (out->reverse.type || out->e.parent != get64(row) || out->e.name_length != get32(row+8) ||
             memcmp(out->e.name, row+12, out->e.name_length)) return SFS_CORRUPT;
+        node *slot = recent_node(r, ns, out->e.inode);
+        if (slot) *slot = *out;
     } else {
         e = canonical_name(r, ns, out);
         if (e) return e;
