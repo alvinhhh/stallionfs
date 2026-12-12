@@ -1,0 +1,249 @@
+/* Paired offline image workloads. Only image.c is built with the I/O shims. */
+#include "image.h"
+#include <inttypes.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/resource.h>
+#include <sys/stat.h>
+#include <time.h>
+#include <unistd.h>
+
+#define BLOCK 4096u
+#define CHUNK 65536u
+#define SPAN (64u * 1024 * 1024)
+#define MAX_FILES 4096u
+#define CHECK(expr) do { if (!(expr)) { fprintf(stderr, "line %d: %s\n", __LINE__, #expr); exit(1); } } while (0)
+#define OK(expr) do { enum sfs_status code = (expr); if (code != SFS_OK) { \
+    fprintf(stderr, "line %d: %s: status=%d phase=%d errno=%d\n", __LINE__, #expr, code, result.phase, result.system_errno); exit(1); } } while (0)
+
+static sfs_result result;
+static sfs_image *image;
+static uint64_t reads, writes, bytes_in, bytes_out;
+static uint8_t buffer[CHUNK];
+static const sfs_metadata_initial dir_mode = {.mode = 0040755}, file_mode = {.mode = 0100644};
+
+ssize_t workload_pread(int fd, void *p, size_t n, off_t off) {
+    ssize_t rc = pread(fd, p, n, off);
+    ++reads;
+    if (rc > 0) bytes_in += (uint64_t)rc;
+    return rc;
+}
+ssize_t workload_pwrite(int fd, const void *p, size_t n, off_t off) {
+    ssize_t rc = pwrite(fd, p, n, off);
+    ++writes;
+    if (rc > 0) bytes_out += (uint64_t)rc;
+    return rc;
+}
+
+static uint64_t now(void) {
+    struct timespec t;
+    CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
+    return (uint64_t)t.tv_sec * 1000000000 + t.tv_nsec;
+}
+static uint64_t cpu(const struct rusage *r) {
+    return (r->ru_utime.tv_sec + r->ru_stime.tv_sec) * UINT64_C(1000000)
+           + r->ru_utime.tv_usec + r->ru_stime.tv_usec;
+}
+static sfs_inode add(sfs_inode parent, const char *name, int directory) {
+    sfs_inode id;
+    OK(sfs_image_add_metadata(image, parent, name, strlen(name), directory ? SFS_DIRECTORY : SFS_FILE,
+                              directory ? &dir_mode : &file_mode, &id, &result));
+    return id;
+}
+static sfs_inode lookup(sfs_inode parent, const char *name) {
+    sfs_entry entry;
+    OK(sfs_image_lookup(image, 0, parent, name, strlen(name), &entry, &result));
+    return entry.inode;
+}
+static void put(sfs_inode id, const uint8_t *data, size_t length) {
+    for (size_t pos = 0; pos < length; pos += CHUNK)
+        OK(sfs_image_write(image, id, pos, data + pos, length - pos < CHUNK ? length - pos : CHUNK, &result));
+}
+static void get(sfs_inode id, sfs_view view, size_t pos, size_t n) {
+    size_t count;
+    CHECK(n <= sizeof(buffer));
+    OK(sfs_image_read(image, view, id, pos, buffer, n, &count, &result));
+    CHECK(count == n);
+}
+static void compare(sfs_inode id, sfs_view view, const uint8_t *data, size_t size) {
+    sfs_entry e;
+    OK(sfs_image_stat(image, view, id, &e, &result));
+    CHECK(e.size == size);
+    for (size_t pos = 0; pos < size; pos += CHUNK) {
+        size_t n = size - pos < CHUNK ? size - pos : CHUNK;
+        get(id, view, pos, n);
+        CHECK(!memcmp(buffer, data + pos, n));
+    }
+}
+static void verify(void) {
+    const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                      UINT64_MAX, UINT64_MAX, NULL, NULL};
+    OK(sfs_image_verify(image, &budget, &result));
+    CHECK(result.coverage == SFS_COVERAGE_FULL_REACHABLE);
+}
+
+typedef struct { unsigned parent, directory, length; char name[256]; sfs_inode id; } item;
+static item files[MAX_FILES];
+static unsigned entries;
+static void manifest(const char *path, int create) {
+    FILE *f = fopen(path, "rb");
+    CHECK(f);
+    files[0].id = SFS_ROOT_INODE;
+    while (1) {
+        CHECK(entries + 1 < MAX_FILES);
+        item *it = &files[entries + 1];
+        int rc = fscanf(f, "%u %u %u %255[^\n]", &it->parent, &it->directory, &it->length, it->name);
+        if (rc == EOF) break;
+        CHECK(rc == 4 && it->parent <= entries && it->directory <= 1);
+        CHECK(fgetc(f) == '\n');
+        sfs_inode parent = files[it->parent].id;
+        if (create) {
+            it->id = add(parent, it->name, it->directory);
+            if (it->length) OK(sfs_image_resize(image, it->id, it->length, &result));
+        }
+        ++entries;
+    }
+    CHECK(entries && feof(f) && !ferror(f) && fclose(f) == 0);
+}
+static void scan(void) {
+    for (unsigned i = 1; i <= entries; ++i) {
+        item *it = &files[i];
+        it->id = lookup(files[it->parent].id, it->name);
+        sfs_metadata_entry stat;
+        OK(sfs_image_stat_metadata(image, 0, it->id, &stat, &result));
+        CHECK(stat.entry.inode == it->id && stat.entry.size == it->length);
+        CHECK(stat.entry.kind == (it->directory ? SFS_DIRECTORY : SFS_FILE));
+    }
+}
+static uint8_t *load(const char *path, size_t *size) {
+    struct stat st;
+    CHECK(stat(path, &st) == 0 && st.st_size >= BLOCK && st.st_size <= 64 * 1024 * 1024);
+    *size = (size_t)st.st_size;
+    uint8_t *data = malloc(*size);
+    FILE *f = fopen(path, "rb");
+    CHECK(data && f && fread(data, 1, *size, f) == *size && fclose(f) == 0);
+    return data;
+}
+
+static void seed(const char *directory, const char *paths, const uint8_t *db, size_t size) {
+    OK(sfs_image_create_metadata_version(directory, "image", UINT64_C(1) << 30, 6, &dir_mode, &image, &result));
+    OK(sfs_image_begin(image, &result));
+    manifest(paths, 1);
+    sfs_inode data = add(1, "workload.sqlite", 0);
+    put(data, db, size);
+    add(1, "export.sqlite", 0);
+    sfs_inode sparse = add(1, "disk.sparse", 0);
+    OK(sfs_image_resize(image, sparse, SPAN, &result));
+    OK(sfs_image_write(image, sparse, 0, db, BLOCK, &result));
+    OK(sfs_image_write(image, sparse, SPAN - BLOCK, db, BLOCK, &result));
+    OK(sfs_image_commit(image, &result));
+    OK(sfs_image_begin(image, &result));
+    sfs_view snap;
+    OK(sfs_image_snapshot(image, "original", 8, &snap, &result));
+    OK(sfs_image_commit(image, &result));
+    verify();
+    OK(sfs_image_close(image, &result));
+}
+
+/* Directory, workload, tree manifest, original SQLite file, desired SQLite file. */
+int main(int argc, char **argv) {
+    CHECK(argc == 6);
+    const char *op = argv[2];
+    size_t size;
+    uint8_t *db = NULL;
+    int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");
+    if (!strcmp(op, "seed")) {
+        db = load(argv[4], &size);
+        seed(argv[1], argv[3], db, size);
+        free(db);
+        return 0;
+    }
+    if (change) db = load(argv[5], &size);
+    else {
+        struct stat st;
+        CHECK(stat(argv[4], &st) == 0 && st.st_size > 0);
+        size = (size_t)st.st_size;
+    }
+    CHECK(size % BLOCK == 0);
+    OK(sfs_image_open(argv[1], "image", &image, &result));
+    int tree = !strcmp(op, "tree"), sparse = !strcmp(op, "sparse");
+    if (tree) manifest(argv[3], 0);
+    const char *name = sparse ? "disk.sparse" : !strcmp(op, "export") ? "export.sqlite" : "workload.sqlite";
+    sfs_inode id = tree ? 0 : lookup(1, name);
+    struct stat before, after;
+    struct rusage start, stop;
+    char path[4096];
+    int length = snprintf(path, sizeof(path), "%s/image", argv[1]);
+    CHECK(length > 0 && (size_t)length < sizeof(path) && stat(path, &before) == 0);
+    reads = writes = bytes_in = bytes_out = 0;
+    uint64_t units = 0;
+    CHECK(getrusage(RUSAGE_SELF, &start) == 0);
+    uint64_t t = now();
+    if (change) {
+        OK(sfs_image_begin(image, &result));
+        put(id, db, size);
+        OK(sfs_image_commit(image, &result));
+        units = size;
+    } else if (tree) {
+        for (unsigned repeat = 0; repeat < 20; repeat++) scan();
+        units = 20 * entries;
+    } else if (!strcmp(op, "random")) {
+        uint32_t x = 1;
+        for (unsigned i = 0; i < 8192; ++i) {
+            x = 1664525u * x + 1013904223u;
+            get(id, 0, (x % (size / BLOCK)) * BLOCK, BLOCK);
+            units += BLOCK;
+        }
+    } else if (sparse || !strcmp(op, "sequential")) {
+        size_t end = sparse ? SPAN : size;
+        for (unsigned repeat = 0; repeat < (sparse ? 4u : 8u); ++repeat)
+            for (size_t pos = 0; pos < end; pos += CHUNK) {
+                size_t n = end - pos < CHUNK ? end - pos : CHUNK;
+                get(id, 0, pos, n);
+                units += n;
+            }
+    } else {
+        CHECK(!strcmp(op, "verify"));
+        verify();
+        units = size;
+    }
+    uint64_t ns = now() - t;
+    CHECK(getrusage(RUSAGE_SELF, &stop) == 0 && stat(path, &after) == 0);
+    uint64_t rd = bytes_in, wr = bytes_out, nr = reads, nw = writes;
+    OK(sfs_image_close(image, &result));
+
+    /* Verify the persisted result in a fresh handle, outside the measured interval. */
+    OK(sfs_image_open(argv[1], "image", &image, &result));
+    if (tree) scan();
+    else if (sparse) {
+        db = load(argv[4], &size);
+        uint8_t expected[CHUNK] = {0};
+        for (size_t pos = 0; pos < SPAN; pos += CHUNK) {
+            memset(expected, 0, CHUNK);
+            if (pos == 0) memcpy(expected, db, BLOCK);
+            if (pos == SPAN - CHUNK) memcpy(expected + CHUNK - BLOCK, db, BLOCK);
+            get(id, 0, pos, CHUNK);
+            CHECK(!memcmp(buffer, expected, CHUNK));
+        }
+    } else {
+        if (!db) db = load(argv[4], &size);
+        compare(id, 0, db, size);
+        if (change) {
+            free(db);
+            db = load(argv[4], &size);
+            sfs_view snap;
+            OK(sfs_image_snapshot_view(image, "original", 8, &snap, &result));
+            compare(lookup(1, "workload.sqlite"), snap, db, size);
+            verify();
+        }
+    }
+    free(db);
+    OK(sfs_image_close(image, &result));
+    printf("{\"wall_ns\":%" PRIu64 ",\"cpu_us\":%" PRIu64 ",\"peak_rss\":%ld,"
+           "\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"reads\":%" PRIu64 ",\"writes\":%" PRIu64
+           ",\"growth\":%lld,\"allocated_delta\":%lld,\"units\":%" PRIu64 "}\n",
+           ns, cpu(&stop) - cpu(&start), stop.ru_maxrss, rd, wr, nr, nw,
+           (long long)(after.st_size - before.st_size), (long long)(after.st_blocks - before.st_blocks) * 512, units);
+    return 0;
+}

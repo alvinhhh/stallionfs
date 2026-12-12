@@ -8,7 +8,7 @@ on:
       mode:
         description: Hosted action
         type: choice
-        options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan]
+        options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan, image-workloads]
         default: compare
       expected-source-sha:
         description: Reviewed full source SHA for manual qualification, image diagnostics, or native scans
@@ -22,6 +22,45 @@ on:
 permissions:
   contents: read
 jobs:
+  image-workloads:
+    name: Offline image workloads
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'image-workloads'
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Require the selected revision
+        env:
+          EXPECTED: ${{ inputs.expected-source-sha }}
+        run: test "$EXPECTED" = "$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: d78a8e63ef9e347796d05e1b2be8c4ace739189b
+          path: reference
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Measure paired workloads on one host
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          python -I -B candidate/tests/perf/image_workloads.py --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-workloads-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-workloads.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Check image correctness and workflow routing
+        if: always() && !cancelled()
+        working-directory: candidate
+        run: |
+          python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
+          python -I -B -m unittest discover -s tests -p test_image.py -v
+
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})
     if: github.event_name != 'workflow_dispatch'
