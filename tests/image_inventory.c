@@ -300,6 +300,13 @@ static void check_sorted_stream(void) {
             sfs_verify_budget budget = sfs_import_default_budget(r.physical_end, 773, 773, &saturated);
             assert(!saturated && sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
             assert(sfs_image_lookup(h, 0, 2, "e00003", 6, &e, &r) == SFS_OK && e.inode == 3);
+            for (unsigned i = 3; i <= 774; ++i) {
+                char key[16];
+                snprintf(key, sizeof(key), "e%05u!", i);
+                assert(sfs_image_lookup(h, 0, 2, key, 6, &e, &r) == SFS_OK && e.inode == i);
+                assert(sfs_image_lookup(h, 0, 2, key, 7, &e, &r) == SFS_NOT_FOUND);
+                assert(sfs_image_lookup(h, 0, 1, key, 6, &e, &r) == SFS_NOT_FOUND);
+            }
             uint8_t buf[4110]; size_t got;
             assert(sfs_image_read(h, 0, 3, 99 * CELL, buf, sizeof(buf), &got, &r) == SFS_OK && got == 4109);
             for (unsigned i = 0; i < got; ++i) assert(buf[i] == (i < CELL ? 0 : 4));

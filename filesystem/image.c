@@ -574,7 +574,25 @@ static enum sfs_status link_target(reader *r, const node *n, uint8_t *out) {
 typedef struct { reference ref; uint64_t before; context context; unsigned index; } cursor_frame;
 typedef struct { reader *reader; cursor_frame frames[MAX_HEIGHT]; unsigned depth, map; uint64_t next_inode, eof; } cursor;
 _Static_assert(sizeof(cursor) == 10272, "bounded reusable cursor");
-static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek) {
+static int bytes_compare(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    int cmp = memcmp(a, b, an < bn ? an : bn);
+    return cmp ? cmp : (an > bn) - (an < bn);
+}
+/* Compare keys directly in a checked row. Branch keys are big endian,
+ * leaf numbers are little endian, and names have no terminator on disk. */
+static int row_compare(const uint8_t *row, unsigned map, unsigned level, const key *seek) {
+    if (level) return bytes_compare(row+8, get32(row), seek->bytes, seek->length);
+    if (seek->length < 8) {
+        key actual = row_key(row, map, 0);
+        return keycmp(&actual, seek);
+    }
+    uint64_t n = map == MAP_SNAPSHOT ? get32(row) : get64(row);
+    uint64_t target = from_big(seek->bytes);
+    if (n != target) return n < target ? -1 : 1;
+    if (!variable_key(map)) return seek->length == 8 ? 0 : -1;
+    return bytes_compare(row+12, get32(row+8), seek->bytes+8, seek->length-8);
+}
+static enum sfs_status cursor_seek(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek, const uint8_t **match) {
     /* Frames are fully initialized as they enter the active prefix. */
     c->depth = 0; c->reader = r; c->map = map; c->next_inode = next; c->eof = eof;
     if (!root.type) return SFS_OK;
@@ -589,18 +607,24 @@ static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsign
         unsigned level = f->context.level, i = level ? 1u : 0u, limit = page_count(b);
         while (i < limit) {
             unsigned mid = i + (limit - i) / 2;
-            key k = row_key(row_at(b, map, mid, r->a.minor), map, level);
-            int cmp = keycmp(&k, seek);
+            int cmp = row_compare(row_at(b, map, mid, r->a.minor), map, level, seek);
             if (cmp < 0 || (level && !cmp)) i = mid + 1;
             else limit = mid;
         }
-        if (!level) { f->index = i; return SFS_OK; }
+        if (!level) {
+            f->index = i;
+            if (match && i < page_count(b)) *match = row_at(b, map, i, r->a.minor);
+            return SFS_OK;
+        }
         i--;
         if (c->depth == MAX_HEIGHT) return SFS_CORRUPT;
         reference child; if (!child_ref(row_at(b, map, i, r->a.minor), map, &child)) return SFS_CORRUPT;
         context ctx = child_context(b, i, f->context); f->index = i + 1;
         c->frames[c->depth++] = (cursor_frame){ .ref = child, .before = f->ref.offset, .context = ctx };
     }
+}
+static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek) {
+    return cursor_seek(c, r, root, map, next, eof, seek, NULL);
 }
 /* Borrow a checked leaf until the next metadata access on this handle. */
 static enum sfs_status cursor_window(cursor *c, const uint8_t **rows, unsigned *count) {
@@ -633,8 +657,23 @@ static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) 
     return SFS_OK;
 }
 static enum sfs_status index_get(reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *k, uint8_t out[MAX_ROW], int *found) {
-    cursor c; enum sfs_status e = cursor_start(&c, r, root, map, next, eof, k); if (e) return e;
-    e = cursor_next(&c, out, found); if (!e && *found) { key actual = row_key(out, map, 0); if (keycmp(&actual, k)) *found = 0; } return e;
+    cursor c;
+    const uint8_t *row = NULL;
+    enum sfs_status e = cursor_seek(&c, r, root, map, next, eof, k, &row);
+    if (e) return e;
+    if (row && !r->budget && !r->aux) {
+        *found = !row_compare(row, map, 0, k);
+        if (*found) {
+            unsigned bytes = stride(map, 0, r->a.minor);
+            memcpy(out, row, bytes); memset(out+bytes, 0, MAX_ROW-bytes);
+        }
+        return SFS_OK;
+    }
+    /* Preserve successor validation across leaf boundaries and every
+     * verification charge on budgeted paths. */
+    e = cursor_next(&c, out, found);
+    if (!e && *found && row_compare(out, map, 0, k)) *found = 0;
+    return e;
 }
 static enum sfs_status namespace_read(reader *r, reference ref, uint64_t before, namespace *ns) {
     const uint8_t *b; enum sfs_status e = metadata(r, &ref, NAMESPACE, before, &b); if (e) return e;
@@ -700,13 +739,42 @@ static enum sfs_status reverse_first(reader *r, const namespace *ns, const node 
     key k = page_min(b); int found; e = index_get(r, n->reverse, MAP_BACKREF, ns->next_inode, n->e.inode, &k, row, &found);
     return e ? e : found && get64(row + 267) == n->e.inode ? SFS_OK : SFS_CORRUPT;
 }
+static enum sfs_status canonical_name(reader *r, const namespace *ns, const node *n) {
+    key k = name_key(n->e.parent, n->e.name, n->e.name_length);
+    uint8_t row[MAX_ROW]; int found;
+    if (r->a.minor != 6) {
+        enum sfs_status e = index_get(r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, &k, row, &found);
+        return e ? e : found && get64(row+267) == n->e.inode ? SFS_OK : SFS_CORRUPT;
+    }
+    enum sfs_status e = name_member(r, ns, n, &k);
+    if (e || n->nlink == 1) return e;
+    e = reverse_first(r, ns, n, row);
+    if (e) return e;
+    key first = row_key(row, MAP_BACKREF, 0);
+    return keycmp(&first, &k) ? SFS_CORRUPT : SFS_OK;
+}
 static enum sfs_status node_get(reader *r, const namespace *ns, sfs_inode id, int canonical, node *out) {
     if (id == 1) { memset(out, 0, sizeof(*out)); out->e.inode = out->e.parent = 1; out->e.kind = SFS_DIRECTORY; out->attributes = ns->attributes; out->nlink = 1; return SFS_OK; }
     key k = number_key(id); uint8_t row[MAX_ROW]; int found; enum sfs_status e = index_get(r, ns->inodes, MAP_INODE, ns->next_inode, ns->name_count, &k, row, &found); if (e) return e; if (!found) return SFS_NOT_FOUND;
     decode_node(row, out, r->a.minor);
-    if (canonical) { k = name_key(out->e.parent, out->e.name, out->e.name_length);
-        if (r->a.minor == 6) { e = name_member(r, ns, out, &k); if (e) return e; if (out->nlink > 1) { e = reverse_first(r, ns, out, row); if (e) return e; key first = row_key(row, MAP_BACKREF, 0); if (keycmp(&first, &k)) return SFS_CORRUPT; } }
-        else { e = index_get(r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, &k, row, &found); if (e) return e; if (!found || get64(row + 267) != id) return SFS_CORRUPT; }
+    return canonical ? canonical_name(r, ns, out) : SFS_OK;
+}
+/* The caller has checked the parent directory and holds the exact forward
+ * name row from that namespace. Its sole owner must point straight back.
+ * Multiple links still require both the representative and reverse index. */
+static enum sfs_status named_node(reader *r, const namespace *ns, const uint8_t row[MAX_ROW], node *out) {
+    enum sfs_status e = node_get(r, ns, get64(row+267), 0, out);
+    if (e) return e == SFS_NOT_FOUND ? SFS_CORRUPT : e;
+    if (out->nlink == 1) {
+        if (out->reverse.type || out->e.parent != get64(row) || out->e.name_length != get32(row+8) ||
+            memcmp(out->e.name, row+12, out->e.name_length)) return SFS_CORRUPT;
+    } else {
+        e = canonical_name(r, ns, out);
+        if (e) return e;
+        key k = row_key(row, MAP_NAME, 0);
+        e = name_member(r, ns, out, &k);
+        if (e) return e;
+        entry_name(out, row);
     }
     return SFS_OK;
 }
@@ -1699,7 +1767,7 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
     reader r = current_reader(h, 0); namespace ns; e = selected_namespace(&r, view, &ns); if (!e) e = directory_check(&r, &ns, parent);
     uint8_t row[MAX_ROW]; int found; key k = name_key(parent, name, length); node n;
     if (!e) { e = index_get(&r, ns.names, MAP_NAME, ns.next_inode, UINT64_MAX, &k, row, &found); if (!e && !found) e = SFS_NOT_FOUND; }
-    if (!e) { e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT; if (!e) { e = r.a.minor == 6 ? name_member(&r, &ns, &n, &k) : (n.e.parent != parent || n.e.name_length != length || memcmp(n.e.name, name, length)) ? SFS_CORRUPT : SFS_OK; if (!e) { n.e.parent = parent; n.e.name_length = length; memset(n.e.name, 0, sizeof(n.e.name)); memcpy(n.e.name, name, length); } } }
+    if (!e) e = named_node(&r, &ns, row, &n);
     if (!e) *out = n.e; return touched_result(&r, e, result_out);
 }
 /* A leaf has already authenticated all row fields and bounds. Borrow its
@@ -3049,9 +3117,8 @@ static enum sfs_status position_cursor(reader *r, const namespace *ns, uint64_t 
     if (get64(row) != parent) return SFS_INVALID;
     /* Copy before indexed membership reads can reuse cache storage. */
     uint8_t saved[MAX_ROW]; memset(saved, 0, sizeof(saved)); memcpy(saved, row, stride(MAP_NAME, 0, r->a.minor));
-    node n; e = node_get(r, ns, get64(saved + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT;
-    if (!e) { key k = row_key(saved, MAP_NAME, 0); e = r->a.minor == 6 ? name_member(r, ns, &n, &k) : (n.e.parent != parent || n.e.name_length != get32(saved + 8) || memcmp(n.e.name, saved + 12, n.e.name_length)) ? SFS_CORRUPT : SFS_OK; }
-    return e;
+    node n;
+    return named_node(r, ns, saved, &n);
 }
 enum sfs_status sfs_image_resume_after_position(sfs_image *h, sfs_view view, uint64_t expected_generation, const uint8_t expected_root_digest[32], sfs_inode parent, uint64_t position, sfs_cookie *out, sfs_result *result_out) {
     enum sfs_status e = ready(h, 0, 0, result_out); if (e) return e;
@@ -3075,8 +3142,7 @@ enum sfs_status sfs_image_resume_after_name(sfs_image *h, sfs_view view, uint64_
     cursor *c = malloc(sizeof(*c)); if (!c) return touched_result(&r, SFS_NOMEM, result_out);
     key k = name_key(parent, previous_name, previous_length); e = cursor_start(c, &r, ns.names, MAP_NAME, ns.next_inode, UINT64_MAX, &k); if (!e) e = cursor_next(c, row, &found);
     if (!e) { key actual = found ? row_key(row, MAP_NAME, 0) : (key){0}; if (!found || keycmp(&actual, &k)) e = SFS_NOT_FOUND; }
-    if (!e) { e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT; }
-    if (!e) e = name_member(&r, &ns, &n, &k);
+    if (!e) e = named_node(&r, &ns, row, &n);
     if (!e) { sfs_cookie cookie; save_cookie(&cookie, &ns, parent, c); *out = cookie; } free(c); return touched_result(&r, e, result_out);
 }
 enum sfs_status sfs_image_resume_after(sfs_image *h, sfs_view view, uint64_t expected_generation,
@@ -3112,8 +3178,7 @@ static enum sfs_status next_entry(sfs_image *h, sfs_view view, sfs_inode parent,
     if (!e) e = cookie_cursor(&r, &ns, parent, cookie, &c); uint8_t row[MAX_ROW]; int exists = 0;
     if (!e) e = cursor_next(&c, row, &exists);
     if (!e && exists && get64(row) != parent) { c.depth = 0; exists = 0; }
-    if (!e && exists) { node n; e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT;
-        if (!e) { key k = row_key(row, MAP_NAME, 0); e = r.a.minor == 6 ? name_member(&r, &ns, &n, &k) : (n.e.parent != parent || n.e.name_length != get32(row + 8) || memcmp(n.e.name, row + 12, n.e.name_length)) ? SFS_CORRUPT : SFS_OK; if (!e) entry_name(&n, row); }
+    if (!e && exists) { node n; e = named_node(&r, &ns, row, &n);
         uint64_t encoded = 0; if (!e && position) e = cursor_position(&c, &encoded);
         if (!e) { *out = n.e; *found = 1; if (position) *position = encoded; }
     }

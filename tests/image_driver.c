@@ -267,6 +267,10 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
             if ((target & (1 << i)) && (uint64_t)at == offset) {
                 hit++; errno = i ? ENXIO : EIO; return -1;
             }
+            /* A read spanning the fault returns only its good prefix.
+             * The continuation at the exact fault offset fails above. */
+            if ((target & (1 << i)) && (uint64_t)at < offset && offset - (uint64_t)at < n)
+                n = (size_t)(offset - (uint64_t)at);
         }
     }
     if (is("read_eintr") && !hit++) { errno = EINTR; return -1; }
