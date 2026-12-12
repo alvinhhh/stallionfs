@@ -487,8 +487,10 @@ root. Set reserves once, before any old seal or append:
 `Lold + N + Pe(N) + Ba + I + 2`, where Ba=Ha for replacement or
 `3*min(Ha+1,16)+3` for insertion. A private structural probe rejects real height
 failure before sealing. Remove reserves `Lold + (3*Ha+3) + I + 2`.
-The final two cells are one namespace and one eventual commit root. These are
-conservative admission bounds, not minimum space requirements. All arithmetic is
+The final two cells cover one namespace and one eventual commit root.
+For an unlinked inode held by a live pin, replace I+2 with 1. The attribute
+tree still needs space, but only the commit root publishes on disk.
+These are conservative admission bounds, not minimum space requirements. All arithmetic is
 checked, and actual dirty pages/appended totals must fit. Probe arenas are freed
 before old batch flush; reconciliation retains primary data and mtime before
 changing ctime. Attribute and owner roots remain private until one final namespace
@@ -801,7 +803,9 @@ modification and change times on metadata formats without widening the pending
 extent span. It follows the same commit, abort and snapshot rules. An
 unlinked file held by a live pin has no namespace or inode path to publish.
 With no other pending writes, a timestamp-only update to that file requires
-just one append cell for the commit root.
+just one append cell for the commit root. The same holds for sparse growth by
+resize. Shrinking still reserves the retained extent index and any rewritten
+boundary cell.
 
 Two arenas are allocated lazily, each bounded by 5 MiB including at most 1024
 page bodies and bounded merge/path bookkeeping. A same-batch call clones only

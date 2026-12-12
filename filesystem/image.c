@@ -2005,6 +2005,11 @@ enum sfs_status sfs_image_pin_next_xattr(sfs_image *h, sfs_pin pin, uint64_t gen
 static enum sfs_status index_height(reader *r, reference ref, unsigned map, uint64_t next, uint64_t eof, unsigned *height) {
     *height = 0; if (!ref.type) return SFS_OK; const uint8_t *b; enum sfs_status e = root_page(r, &ref, map, next, eof, &b); if (!e) *height = page_level(b) + 1; return e;
 }
+/* Primary edits, resizes and attributes all need one commit root. Only
+ * linked targets also publish a namespace and a nonroot inode path. */
+static uint64_t publication_cells(mutation_target target, unsigned inode_height) {
+    return target.detached ? 1 : 2 + (target.id == SFS_ROOT_INODE ? 0 : inode_height);
+}
 static enum sfs_status batch_cost(reader *r, uint64_t *cost) {
     *cost = 0; if (!r->h->batch) return SFS_OK;
     if (r->h->batch->detached) { *cost = pending_cells(&r->h->batch->extent); return SFS_OK; }
@@ -2723,9 +2728,7 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     uint64_t next_high = overlay && h->batch->high > dirty_high ? h->batch->high : dirty_high;
     int rollover = h->batch && (!same || next_high - next_low >= 256);
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
-    /* A detached pin lives in memory. It needs the commit root but
-     * neither a namespace cell nor an inode path at batch close. */
-    uint64_t publish = target.detached ? 1 : hi + 2;
+    uint64_t publish = publication_cells(target, hi);
     if (rollover) {
         unsigned he; if (overlay) { e = tree_root(&ext); if (e) goto failed; he = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1; }
         else { e = index_height(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &he); if (e) goto failed; }
@@ -3237,7 +3240,8 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
     }
     uint64_t attr_bound = remove ? 3u * ha + 3u : found ? ha : 3u * (ha < MAX_HEIGHT ? ha + 1 : ha) + 3u;
     uint64_t inode_bound = id == 1 ? 0 : hi, total = old_cost, start;
-    if (!add64(total, count, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) || !add64(total, inode_bound, &total) || !add64(total, 2, &total) || !reserve_cells(h, total) || !aligned(h->eof, &start)) { e = SFS_LIMIT; goto failed; }
+    if (!add64(total, count, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) ||
+        !add64(total, publication_cells(target, hi), &total) || !reserve_cells(h, total) || !aligned(h->eof, &start)) { e = SFS_LIMIT; goto failed; }
     if (count && !delta.source.type) {
         builder = calloc(1, sizeof(*builder)); if (!builder) { e = SFS_NOMEM; goto failed; }
         builder->h = h; builder->map = MAP_EXTENT; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = count;
@@ -3370,7 +3374,8 @@ static enum sfs_status resize_target(sfs_image *h, mutation_target target, uint6
     if (metadata_capable(h->current.minor) && size < old_size && retained > n.attributes.extents) { e = SFS_CORRUPT; goto failed; }
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
     uint64_t old; e = batch_cost(&r, &old); if (e) goto failed;
-    uint64_t required = old + (size == old_size ? 1 : total + boundary + hi + 2); if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
+    uint64_t required = old + (size == old_size ? 1 : total + boundary + publication_cells(target, hi));
+    if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
     e = flush_batch(&r, &late); if (e) goto failed; if (size == old_size) { free(builder); return result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out); }
     e = target_get(&r, target, &n); if (e) goto failed;
     if (size < old_size) {

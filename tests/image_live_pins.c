@@ -264,6 +264,56 @@ static void reservations_and_limits(void) {
         sfs_diag_fault(0, 0); OK(sfs_image_close(h, &receipt));
     }
 }
+static void pin_publication_bounds(void) {
+    static uint8_t value[16 * CELL], recovered[sizeof(value)];
+    for (size_t i = 0; i < sizeof(value); ++i) value[i] = (uint8_t)(i * 19 + 7);
+    for (unsigned linked = 0; linked <= 1; ++linked) {
+        char name[48];
+        sfs_image *h = fresh(6, name, 4);
+        sfs_inode id;
+        sfs_pin pin = named_pin(h, "file", &id);
+        OK(sfs_image_begin(h, &receipt));
+        OK(sfs_image_pin_set_xattr(h, pin, "fork", 4, value, sizeof(value), &receipt));
+        commit(h);
+        if (!linked) {
+            OK(sfs_image_begin(h, &receipt));
+            OK(sfs_image_unlink_expected(h, 1, "file", 4, id, &receipt));
+            commit(h);
+        }
+        /* One attribute leaf for the unchanged value, no new extent
+         * pages for growth. Linked pins add one inode and one namespace. */
+        for (unsigned grow = 0; grow <= 1; ++grow) {
+            uint64_t start = h->eof, generation = h->current.generation;
+            uint64_t end = start + (2 - grow + 2 * linked) * CELL;
+            for (unsigned exact = 0; exact <= 1; ++exact) {
+                sfs_image_diagnostic_capacity(h, 0);
+                OK(sfs_image_begin(h, &receipt));
+                sfs_image_diagnostic_capacity(h, exact ? end : end - CELL);
+                enum sfs_status e = grow ? sfs_image_pin_resize(h, pin, CELL, &receipt)
+                    : sfs_image_pin_set_xattr(h, pin, "fork", 4, value, sizeof(value), &receipt);
+                if (!exact) {
+                    assert(e == SFS_LIMIT && receipt.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
+                    assert(!receipt.transaction_active && !receipt.poisoned && h->eof == start);
+                    assert(h->current.generation == generation);
+                    bytes(h, pin, "old", 3);
+                } else {
+                    assert(e == SFS_OK && h->eof == end - CELL);
+                    commit(h);
+                    assert(receipt.generation == generation + 1 && receipt.physical_end == end);
+                }
+            }
+        }
+        sfs_image_diagnostic_capacity(h, 0);
+        uint8_t expected[CELL] = {'o','l','d'};
+        bytes(h, pin, expected, sizeof(expected));
+        size_t count;
+        OK(sfs_image_pin_read_xattr(h, pin, "fork", 4, 0, recovered, sizeof(recovered), &count, &receipt));
+        assert(count == sizeof(value) && !memcmp(recovered, value, count));
+        verify(h);
+        OK(sfs_image_close(h, &receipt));
+    }
+}
+
 static void abort_capacity_and_faults(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode id; sfs_pin pin = detached(h, "file", &id);
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_write(h, pin, 8192, "new", 3, &receipt));
@@ -638,6 +688,7 @@ int main(int argc, char **argv) {
     assert(argc == 2 && argv[1][0] == '/'); parent = argv[1]; umask(077);
     assert(mkdir(parent, 0700) == 0);
     contents_aliases_snapshots(); replacement_and_types(); reservations_and_limits();
+    pin_publication_bounds();
     abort_capacity_and_faults(); detached_integrity();
     rollover_leaf_boundaries_and_target_switches();
     transaction_metadata_views();
