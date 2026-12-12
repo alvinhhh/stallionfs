@@ -17,9 +17,13 @@ import unittest
 
 from stallionfs import images
 if __package__:
-    from .image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection
+    from .image_failure_diagnostics import (
+        detach_observation_selection, failure_scope, observe_detach, observe_seed_create,
+    )
 else:
-    from image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection
+    from image_failure_diagnostics import (
+        detach_observation_selection, failure_scope, observe_detach, observe_seed_create,
+    )
 
 
 def fullsync(path, value):
@@ -78,7 +82,10 @@ class ImageSpace(unittest.TestCase):
                         str(self.source / 'sentinel')], check=True)
         (self.source / 'link').symlink_to('sentinel')
         self.seed = self.base / 'seed.sparseimage'
-        with failure_scope(self.base, self.seed, stage='preparation'):
+        selected = (self._testMethodName == 'test_volume_full_preserves_existing_data_and_other_images' and
+                    os.environ.get('STALLIONFS_TEST_DISK_FULL_SEED_CREATE') == '1')
+        with failure_scope(self.base, self.seed, stage='preparation'), (
+                observe_seed_create(self.base, disk_full=True) if selected else nullcontext()):
             images.build(self.source, self.seed, 1)
 
     def clean(self):

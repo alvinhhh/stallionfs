@@ -500,6 +500,188 @@ class CreateStatusObservationTests(unittest.TestCase):
         self.assertNotIn(os.fsencode(base), finish)
         self.waitid.assert_not_called()
 
+    def test_disk_full_timeout_reports_after_original_kill_and_wait(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        args = ('/usr/bin/hdiutil', 'create', '-size', '1g', base / 'seed.sparseimage')
+        argv = [str(arg) for arg in args]
+        options = dict(stdout=subprocess.PIPE, stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, umask=0o077)
+        original = space.images._command
+        images = SimpleNamespace(_command=getattr(original, '_image_diagnostics', (None, None, original))[2])
+        collector = diagnostics.install(images, base / 'diagnostics')
+        self.addCleanup(collector.close)
+
+        for drained, failure in ((False, None), (True, None), (True, 'report'),
+                                 (False, 'note'), (False, 'snapshot')):
+            with self.subTest(drained=drained, failure=failure):
+                output = None if drained else b'private-output' * diagnostics.CAPTURE_BYTES
+                stderr = None if drained else b'private-error'
+                primary = subprocess.TimeoutExpired(argv, 0.25 if drained else 300, output=output, stderr=stderr)
+                add_note = primary.add_note
+                timeline = []
+
+                class FakePopen:
+                    def __init__(self, command, **kwargs):
+                        timeline.append(('launch', command, kwargs))
+                        self.pid, self.returncode = 123, None
+                        self.stdout = SimpleNamespace(closed=False)
+                        self.stderr = SimpleNamespace(closed=True)
+
+                    def __enter__(self):
+                        return self
+
+                    def __exit__(child, kind, error, trace):
+                        self.assertIs(error, primary)
+                        timeline.append('exit')
+
+                    def communicate(self, input, *, timeout):
+                        timeline.append(('communicate', input, timeout))
+                        if drained:
+                            self.stdout.closed = True
+                            self.wait(timeout=0.25)
+                        raise primary
+
+                    def kill(self):
+                        timeline.append('kill')
+
+                    def wait(self, timeout=None):
+                        if timeout is not None:
+                            timeline.append(('timed wait', timeout))
+                            raise primary
+                        timeline.append('reap')
+                        self.returncode = -9
+
+                def query(*unused):
+                    timeline.append('sample')
+                    if failure == 'snapshot':
+                        raise KeyboardInterrupt
+                    return self.exit_status(status=7)
+
+                def record_note(note):
+                    if note.startswith('{'):
+                        timeline.append('note')
+                        if failure == 'note':
+                            raise RuntimeError('cannot attach note')
+                    add_note(note)
+
+                def report(command, error, scope, **kwargs):
+                    timeline.append('report')
+                    self.assertIs(error, primary)
+                    if failure == 'report':
+                        raise OSError('diagnostics failed')
+
+                self.waitid.reset_mock()
+                self.waitid.side_effect = query
+                with patch.object(subprocess, 'Popen', FakePopen), \
+                        patch.object(primary, 'add_note', side_effect=record_note), \
+                        patch.object(collector, 'report', side_effect=report) as reporter, \
+                        patch.object(diagnostics.time, 'monotonic', side_effect=[0, 300.25, 300.25]), \
+                        diagnostics.observe_seed_create(base, disk_full=True):
+                    other = Mock()
+                    diagnostics._observed_create(other, (*args[:-1], base / 'other.sparseimage'))
+                    other.assert_called_once_with(*args[:-1], base / 'other.sparseimage', '-verbose')
+                    with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                        images._command(*args)
+                    self.assertIs(caught.exception, primary)
+                    later = Mock()
+                    diagnostics._observed_create(later, args)
+                    later.assert_called_once_with(*args, '-verbose')
+                    self.assertIs(subprocess.Popen, FakePopen)
+
+                expected = [('launch', argv, options), ('communicate', None, 300)]
+                if drained:
+                    expected.append(('timed wait', 0.25))
+                expected.extend(['sample', 'kill', 'reap', 'exit'])
+                if failure != 'snapshot':
+                    expected.append('note')
+                self.assertEqual(timeline, expected + ['report'])
+                self.waitid.assert_called_once_with(1, 123, 4 | 1 | 32)
+                reporter.assert_called_once()
+                self.assertIs(reporter.call_args.args[1], primary)
+                self.assertIs(primary.output, output)
+                self.assertIs(primary.stderr, stderr)
+                notes = [note for note in getattr(primary, '__notes__', ()) if note.startswith('{')]
+                if failure in ('note', 'snapshot'):
+                    self.assertEqual(notes, [])
+                    continue
+                note, = notes
+                self.assertLessEqual(len(note.encode('ascii')), 1024)
+                self.assertEqual(json.loads(note),
+                                 dict(kind='create_status', fixture='disk-full', phase='before_timeout_kill',
+                                      state='exited_status_observed', category='exit', status=7, eof='unobserved',
+                                      pipe_read_ends=dict(stdout='closed' if drained else 'open', stderr='closed'),
+                                      timeout_capture=dict(stdout_bytes=None if drained else diagnostics.CAPTURE_BYTES,
+                                                           stdout_capped=not drained, stderr_bytes=None if drained else 13,
+                                                           stderr_capped=False)))
+
+                # build() can chain this timeout if its recovery fails. The
+                # installed TextTestResult uses TestResult's traceback formatter.
+                result = unittest.TestResult()
+                try:
+                    space.images._recovery_failure(primary, 'mock preparation recovery failure')
+                except Exception as wrapped:
+                    self.assertIs(wrapped.__cause__, primary)
+                    result.addError(self, sys.exc_info())
+                self.assertEqual(result.errors[0][1].count(note), 1)
+        self.thread.assert_not_called()
+        self.writer.assert_not_called()
+
+    def test_disk_full_timeout_with_late_or_unavailable_status(self):
+        for case in ('late', 'query_finished_late', 'api_unavailable', 'no_exit', 'cached_exit'):
+            with self.subTest(case=case):
+                value = diagnostics.CreateObservation(('selected',), disk_full=True)
+                value.child = self.observer().child
+                value.child.stderr = None
+                primary = subprocess.TimeoutExpired(['selected'], 0.25)
+                times = {'late': [341], 'query_finished_late': [340.25, 341]}.get(case, [340.25, 340.25])
+                if case == 'cached_exit':
+                    value.child.returncode = 7
+                self.waitid.reset_mock()
+                self.waitid.side_effect = None
+                self.waitid.return_value = None if case == 'no_exit' else self.exit_status()
+                with patch.object(diagnostics.time, 'monotonic', side_effect=[40, *times]), \
+                        patch.object(diagnostics, 'hasattr', create=True,
+                                     side_effect=lambda obj, name: case != 'api_unavailable' or name != 'WNOWAIT'):
+                    value.communicating(value.child, 300)
+                    record = value.disk_full_timeout_snapshot(primary)
+                self.assertEqual(self.waitid.call_count, int(case in ('query_finished_late', 'no_exit')))
+                expected = {'no_exit': 'no_exit_observed', 'cached_exit': 'exited_status_observed'}
+                self.assertEqual(record['state'], expected.get(case, 'unknown'))
+                self.assertEqual(record.get('returncode'), 7 if case == 'cached_exit' else None)
+                self.assertNotIn('status', record)
+                reasons = dict(late='late_sample', query_finished_late='late_sample',
+                               api_unavailable='api_unavailable')
+                self.assertEqual(record.get('reason'), reasons.get(case))
+                self.assertEqual(record['pipe_read_ends'], dict(stdout='open', stderr='unknown'))
+                self.assertEqual(record['eof'], 'unobserved')
+                self.assertEqual(record['timeout_capture'],
+                                 dict(stdout_bytes=None, stdout_capped=False, stderr_bytes=None, stderr_capped=False))
+        self.writer.assert_not_called()
+
+    def test_disk_full_seed_opt_in_is_limited_to_named_fixture_setup(self):
+        selected = 'test_volume_full_preserves_existing_data_and_other_images'
+        for method, flag, enabled in ((selected, '1', True), (selected, '0', False), ('setUp', '1', False)):
+            fixture = space.ImageSpace(method)
+
+            def build(source, image, capacity):
+                scope = diagnostics._create_scope.get()
+                if enabled:
+                    self.assertTrue(scope['disk_full'])
+                    self.assertEqual(image, scope['base'] / 'seed.sparseimage')
+                else:
+                    self.assertIsNone(scope)
+
+            with self.subTest(method=method, flag=flag), tempfile.TemporaryDirectory() as temporary, \
+                    patch.dict(os.environ, STALLIONFS_TEST_DISK_FULL_SEED_CREATE=flag), \
+                    patch.object(space.tempfile, 'mkdtemp', return_value=temporary), \
+                    patch.object(space.shutil, 'disk_usage', return_value=SimpleNamespace(free=4 * 1024 ** 3)), \
+                    patch.object(space, 'fullsync', side_effect=lambda path, content: path.write_bytes(content)), \
+                    patch.object(space.subprocess, 'run'), patch.object(fixture, 'clean'), \
+                    patch.object(space.images, 'build', side_effect=build) as prepare:
+                fixture.setUp()
+                prepare.assert_called_once_with(fixture.source, fixture.seed, 1)
+                self.assertIsNone(diagnostics._create_scope.get())
+                self.assertTrue(fixture.doCleanups())
+
     def test_clone_seed_binds_only_the_exact_private_owned_path(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
         base = Path(temporary).resolve()
@@ -1269,6 +1451,26 @@ class WorkflowTests(unittest.TestCase):
         step = worker.split('      - name: Check native code with sanitizers\n', 1)[1].split(
             '      - name: Check installed runtime and doctor\n', 1)[0]
         return textwrap.dedent(step.split(" <<'PY'\n", 1)[1].rsplit('\n          PY', 1)[0])
+
+    def test_disk_full_seed_flag_selects_only_the_installed_macos_26_python_313_row(self):
+        name = 'STALLIONFS_TEST_DISK_FULL_SEED_CREATE'
+        workflow = (Path(__file__).resolve().parents[1] / '.github/workflows/checks.yml').read_text()
+        worker, _ = self.workflow()
+        step = worker.split('      - name: Test installed wheel with image failure diagnostics\n', 1)[1]
+        step = step.split('      - name:', 1)[0]
+        env = step.split('        env:\n', 1)[1].split('        run: |', 1)[0]
+        self.assertEqual(workflow.count(name + ':'), 1)
+        self.assertIn("        if: matrix.phase == 'installed'\n", step)
+        expression = re.search(r'^          ' + name + r': (.+)$', env, re.MULTILINE)[1]
+        self.assertEqual(expression, "${{ matrix.phase == 'installed' && matrix.os == 'macos-26' && "
+                         "matrix.python == '3.13' && matrix.images == '1' && '1' || '0' }}")
+        keys = ('os', 'python', 'images', 'phase')
+        required = dict(re.findall(r"matrix\.(\w+) == '([^']+)'", expression))
+        rows = re.findall(
+            r"^          - \{os: ([\w-]+), python: '([^']+)', images: '([^']+)', phase: ([\w-]+)\}$",
+            worker, re.MULTILINE)
+        self.assertEqual([row for row in rows if dict(zip(keys, row)) == required],
+                         [('macos-26', '3.13', '1', 'installed')])
 
     def test_image_retention_requires_completed_status_and_existing_admissions(self):
         worker, _ = self.workflow()
