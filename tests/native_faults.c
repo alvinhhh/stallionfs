@@ -26,6 +26,8 @@ static pthread_t caller;
 static char outside[PATH_MAX], source[PATH_MAX];
 static struct stat destination_parent;
 static atomic_int copy_calls;
+static int leaf_copy_input = -1, leaf_copy_output = -1, leaf_gid_faults;
+static struct stat leaf_copy_source, leaf_copy_destination;
 static int auto_testing;
 enum completion_fault { COMPLETION_PARTIAL_EIO, COMPLETION_PARTIAL_ENOSPC,
     COMPLETION_CLOSE_LEAF, COMPLETION_CLOSE_DIRECTORY, COMPLETION_CLOSE_DEFERRED,
@@ -352,6 +354,17 @@ int stallion_test_fstat(int fd, struct stat *st) {
         if (st->st_dev == actual.st_dev && st->st_ino == actual.st_ino)
             st->st_blocks = st->st_size / 512 + (st->st_size % 512 != 0);
     }
+    /* The real fcopyfile arms this fault for the destination verifier. */
+    if (!result && fd == leaf_copy_output && !strcmp(fault, "final-gid-mismatch") &&
+        completion_same(st, &leaf_copy_destination)) {
+        assert(leaf_gid_faults == 0 && st->st_gid == leaf_copy_source.st_gid &&
+               st->st_mode == leaf_copy_source.st_mode && st->st_uid == leaf_copy_source.st_uid &&
+               st->st_flags == leaf_copy_source.st_flags && st->st_size == leaf_copy_source.st_size &&
+               st->st_mtimespec.tv_sec == leaf_copy_source.st_mtimespec.tv_sec &&
+               st->st_mtimespec.tv_nsec == leaf_copy_source.st_mtimespec.tv_nsec);
+        st->st_gid ^= 1;
+        leaf_gid_faults++;
+    }
     if (!result && completion_testing && completion_root_engine && completion_same(st, &completion_source_root))
         atomic_store(&completion_root_verified, 1);
     if (!result && auto_testing && auto_ready) {
@@ -546,7 +559,16 @@ int stallion_test_fcopyfile(int from, int to, copyfile_state_t state, copyfile_f
         assert(copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &xattr_callback) == 0 && xattr_callback);
         assert(copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, (void *)xattr_status) == 0);
     }
-    int result = fcopyfile(from, to, state, flags);
+    int leaf_eperm = !strcmp(fault, "fcopyfile-eperm");
+    int result = leaf_eperm ? -1 : fcopyfile(from, to, state, flags);
+    if (leaf_eperm || (!result && !strcmp(fault, "final-gid-mismatch"))) {
+        assert(regular && pthread_equal(pthread_self(), caller));
+        assert(fstat(to, &leaf_copy_destination) == 0);
+        leaf_copy_input = from;
+        leaf_copy_output = to;
+        leaf_copy_source = input_info;
+        if (leaf_eperm) { errno = EPERM; return -1; }
+    }
     if (!result && completion_testing) {
         if (regular) {
             assert(fstat(to, &completion_destination_leaf) == 0);
@@ -787,8 +809,11 @@ static int root_cancel(void *unused) {
     assert(pthread_equal(pthread_self(), caller));
     return atomic_fetch_add(&starts, 1) >= 4;
 }
+static void fork_source_unchanged(const struct stat *a, const struct stat *b);
 static void copy_leaf_fault(const char *base, const char *kind, int symlink_source) {
     char root[PATH_MAX], input[PATH_MAX], output[PATH_MAX], path[PATH_MAX];
+    int gid_mismatch = !strcmp(kind, "final-gid-mismatch");
+    int ownership_fault = gid_mismatch || !strcmp(kind, "fcopyfile-eperm");
     snprintf(root, sizeof(root), "%s/copy-leaf-%s-%d-%d", base, kind, symlink_source, acl_fault_call);
     assert(mkdir(root, 0700) == 0);
     snprintf(input, sizeof(input), "%s/input", root);
@@ -823,6 +848,11 @@ static void copy_leaf_fault(const char *base, const char *kind, int symlink_sour
     atomic_store(&starts, 0);
     atomic_store(&cancelled, 0);
     acl_size_calls = acl_export_calls = 0;
+    if (ownership_fault) {
+        leaf_copy_input = leaf_copy_output = -1;
+        leaf_gid_faults = 0;
+        created = joined = 0;
+    }
     int before = descriptors();
     int result = stallion_copy(input, output, 4, !strcmp(kind, "root-cancel") ? root_cancel : cancel,
                               NULL, path, sizeof(path));
@@ -841,12 +871,35 @@ static void copy_leaf_fault(const char *base, const char *kind, int symlink_sour
                      (!strncmp(kind, "acl-size-", 9) || !strncmp(kind, "acl-export-", 11)) ? EIO :
                      !strcmp(kind, "callback-error") ? ENOSPC :
                      (!strcmp(kind, "source-change") || !strcmp(kind, "source-alias")) ? ESTALE :
-                     !strcmp(kind, "parent-mode") ? EPERM :
+                     (!strcmp(kind, "parent-mode") || !strcmp(kind, "fcopyfile-eperm")) ? EPERM :
                      !strcmp(kind, "callback-incomplete") ? EIO :
                      !strcmp(kind, "root-cancel") ? EINTR : ENOTSUP));
     struct stat st;
     if (!strcmp(kind, "parent-mode")) assert(lstat(output, &st) == -1 && errno == ENOENT);
     else assert(lstat(output, &st) == 0);
+    if (ownership_fault) {
+        assert(copy_calls == 1 && leaf_gid_faults == gid_mismatch && !strcmp(path, output));
+        assert(starts == 0 && created == 0 && joined == 0);
+        assert(leaf_copy_input >= 0 && fcntl(leaf_copy_input, F_GETFD) == -1 && errno == EBADF);
+        assert(leaf_copy_output >= 0 && fcntl(leaf_copy_output, F_GETFD) == -1 && errno == EBADF);
+        leaf_copy_input = leaf_copy_output = -1;
+        assert(completion_same(&st, &leaf_copy_destination) && !completion_same(&st, &original));
+        struct stat after;
+        char value[8];
+        fd = open(input, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        assert(fd >= 0 && fstat(fd, &after) == 0);
+        fork_source_unchanged(&original, &after);
+        assert(pread(fd, value, sizeof(value), 0) == (ssize_t)sizeof(value) && !memcmp(value, "sentinel", sizeof(value)));
+        assert(fgetxattr(fd, "user.stallion-test", value, sizeof(value), 0, 0) == (ssize_t)sizeof(value) &&
+               !memcmp(value, "metadata", sizeof(value)));
+        assert(close(fd) == 0);
+        if (gid_mismatch) {
+            fd = open(output, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            assert(fd >= 0);
+            assert(pread(fd, value, sizeof(value), 0) == (ssize_t)sizeof(value) && !memcmp(value, "sentinel", sizeof(value)));
+            assert(close(fd) == 0);
+        }
+    }
     if (!strcmp(kind, "parent-mode") || !strcmp(kind, "source-alias")) {
         assert(copy_calls == 0);
         assert(lstat(input, &st) == 0 && st.st_mode == original.st_mode && st.st_flags == original.st_flags &&
@@ -1520,6 +1573,8 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < sizeof(copy_faults) / sizeof(*copy_faults); i++)
                 copy_leaf_fault(argv[1], copy_faults[i], symlink_source);
         copy_leaf_fault(argv[1], "dense-copy", 0);
+        copy_leaf_fault(argv[1], "final-gid-mismatch", 0);
+        copy_leaf_fault(argv[1], "fcopyfile-eperm", 0);
         const char *acl_cases[] = {"acl-empty", "acl-equal", "acl-permission", "acl-order", "acl-tag",
                                    "acl-uuid", "acl-entry-flags", "acl-flags"};
         const char *acl_errors[] = {"acl-size-error", "acl-size-no-errno", "acl-size-zero",
