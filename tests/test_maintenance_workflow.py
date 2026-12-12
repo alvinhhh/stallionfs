@@ -297,21 +297,35 @@ class Upgrade(unittest.TestCase):
         self.last = result
         return result
 
-    def invoke_upgrade_cli(self, phase, session=None):
-        raw = o.json_bytes(self.authority_now() if session is None else session)
+    def retain_cli_stdout(self, directory, name, stdout):
+        data = stdout.getvalue().encode('utf-8')
+        self.assertTrue(data.endswith(b'\n'))
+        retention = o.Retention(directory)
+        try:
+            retention.write(name, data)
+        finally:
+            retention.close()
+
+    def invoke_upgrade_cli(self, phase, session=None, *, retain_result=False, roots=None, pretty=False):
+        authority = self.authority_now() if session is None else session
+        raw = (json.dumps(authority, indent=2).encode() + b'\n'
+               if pretty else o.json_bytes(authority))
         authorization = self.base/('cli-'+phase+'.json')
         authorization.write_bytes(raw)
         authorization.chmod(0o600)
+        args = ['upgrade', '--phase', phase, '--candidate-app', str(self.candidate_path),
+                '--retain', str(self.controls), '--authorization', str(authorization),
+                '--authorization-sha256', hashlib.sha256(raw).hexdigest(), '--publisher', o.PUBLISHER_TEAM]
+        for root in [str(self.store)] if roots is None else roots:
+            args += ['--root', root]
         output = io.StringIO()
         with redirect_stdout(output):
-            status = o.main(['upgrade', '--phase', phase, '--root', str(self.store),
-                             '--candidate-app', str(self.candidate_path), '--retain', str(self.controls),
-                             '--authorization', str(authorization),
-                             '--authorization-sha256', hashlib.sha256(raw).hexdigest(),
-                             '--publisher', o.PUBLISHER_TEAM])
+            status = o.main(args)
         result = json.loads(output.getvalue())
         self.assertEqual(result['exit_code'], status)
         if status == 0:
+            if retain_result:
+                self.retain_cli_stdout(self.controls, phase+'-result.json', output)
             self.last = result
         return result
 
@@ -1033,6 +1047,10 @@ class PopulatedUpgrade(Upgrade):
         package.mkdir(parents=True)
         for name in o.VALIDATOR_SOURCES:
             (package/(name+'.py')).write_bytes((SOURCE/'stallionfs'/(name+'.py')).read_bytes())
+        if source == 'b':
+            history = SOURCE/'stallionfs/_maintenance_history.py'
+            if history.is_file():
+                (package/history.name).write_bytes(history.read_bytes())
         for name in ('_scan', '_image'):
             (package/(name+importlib.machinery.EXTENSION_SUFFIXES[0])).write_bytes(b'inert extension input')
         result['inventory'] = o.app_inventory(app)
@@ -1106,12 +1124,14 @@ class PopulatedUpgrade(Upgrade):
         self.save(path/'meta.json',meta); self.lifecycle(path,path/('repo' if backend == 'folder' else 'workspace.sparseimage'))
         return path, seed
 
-    def native_object(self, seed, *, modern=True, stage=None, stage_authority=None, discovery_fault=None):
-        path = self.store/'workspaces'/self.native_workspace; path.mkdir(mode=0o700)
+    def native_object(self, seed, *, workspace=native_workspace, transaction='2'*32, modern=True,
+                      stage=None, stage_authority=None, discovery_fault=None):
+        path = self.store/'workspaces'/workspace; path.mkdir(mode=0o700)
         (path/'volume').mkdir(mode=0o700)
         image = path/'image.sfs'; image.write_bytes(b'opaque native contents\x00preserved'); image.chmod(0o600)
         anchor = dict(generation=2,root_digest='4'*64,committed_end=16384)
-        target = dict(component='image.sfs',parent=[1,2],object=self.ident(path),file=self.ident(image),uuid='5'*32,anchor=anchor)
+        uuid = '5'*32 if workspace == self.native_workspace else hashlib.sha256(workspace.encode()).hexdigest()[:32]
+        target = dict(component='image.sfs',parent=[1,2],object=self.ident(path),file=self.ident(image),uuid=uuid,anchor=anchor)
         if stage is not None:
             target['parent'] = self.ident(stage)
         receipt = dict(status=0,uuid=target['uuid'],device=target['file'][0],inode=target['file'][1],
@@ -1127,7 +1147,7 @@ class PopulatedUpgrade(Upgrade):
             xattr_names_scratch_high_water=0,failure_path=None)
         for key in ('creation','original','commit','verify','close','reopen','reopen_close'): result[key]=dict(receipt)
         result['creation']['generation']=1; result['commit'].update(fence_attempted=3,fence_succeeded=3);result['verify']['coverage']=1
-        origin = dict(id=path.name,seed=seed,transaction='2'*32,name='',branch='stallionfs/'+path.name,commit='6'*40,
+        origin = dict(id=path.name,seed=seed,transaction=transaction,name='',branch='stallionfs/'+path.name,commit='6'*40,
             created=123.5,backend='native-image',ownership='store-created',state='candidate',capacity_gib=1,
             native_image=target,creation_proof='native-create.json')
         created = dict(operation='native-create',id=path.name,transaction=origin['transaction'],seed=seed,
@@ -1182,6 +1202,11 @@ class PopulatedUpgrade(Upgrade):
         self.lifecycle(path,image)
         return path
 
+    def snapshot(self, root):
+        return {str(path.relative_to(root)): (o.stamp(path.stat()),
+                hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
+                for path in (root, *root.rglob('*'))}
+
     def snapshot_store(self):
         return {str(p.relative_to(self.store)):(p.stat().st_mode,p.stat().st_ino,p.stat().st_mtime_ns,
             hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None) for p in self.store.rglob('*')}
@@ -1196,15 +1221,20 @@ class PopulatedUpgrade(Upgrade):
                       store_history=dict(runtime=artifact, mutation='known-same-artifact'))
         return result
 
-    def existing_native_store(self, *, stage=None, stage_authority=None, discovery_fault=None):
+    def folder_with_locks(self):
         folder, seed = self.ordinary('folder')
-        names = ['seed-'+seed]
-        for workspace in (folder.name, self.native_workspace):
-            names.extend(('use-'+workspace, 'workspace-'+workspace))
-        for name in names:
-            (self.store/'locks'/name).touch(mode=0o600)
-        return folder, self.native_object(seed, stage=stage, stage_authority=stage_authority,
-                                          discovery_fault=discovery_fault)
+        (self.store/'locks'/('seed-'+seed)).touch(mode=0o600, exist_ok=False)
+        self.create_workspace_locks(folder.name)
+        return folder, seed
+
+    def create_workspace_locks(self, workspace):
+        for prefix in ('use-', 'workspace-'):
+            (self.store/'locks'/(prefix+workspace)).touch(mode=0o600, exist_ok=False)
+
+    def existing_native_store(self):
+        folder, seed = self.folder_with_locks()
+        self.create_workspace_locks(self.native_workspace)
+        return folder, self.native_object(seed)
 
     def completed_create_writer(self, origin, stage, runtime, *, discovery_fault=None):
         from runpy import run_path
@@ -1228,7 +1258,10 @@ class PopulatedUpgrade(Upgrade):
         actor_input = git.bindings(repo)
         shutil.rmtree(retired_input)
         spec['lease']['file'] = self.ident(lease)
-        lease.write_bytes((spec['lease']['generation']+'\n').encode())
+        generation = request.generation(None, workspace, origin['transaction'])
+        self.assertEqual(spec['lease']['generation'], generation)
+        lease.write_bytes((generation+'\n').encode())
+        self.assertEqual(self.ident(lease), spec['lease']['file'])
 
         def streams(row, stdout=b'', stderr=b''):
             Path(row['stdout']).parent.mkdir(mode=0o700)
@@ -1315,15 +1348,27 @@ class PopulatedUpgrade(Upgrade):
                 git_input_inventory=self.qualified_git_input)
             self.install_candidate()
             stage_authority = self.same_artifact_authority()
-        stage = self.store/'staging'/('native-create-'+'2'*32)
-        stage.mkdir(mode=0o700)
-        _, native = self.existing_native_store(stage=stage, stage_authority=stage_authority,
-                                              discovery_fault=discovery_fault)
+        _, seed = self.folder_with_locks()
+        native, stage = self.add_completed_create(seed, stage_authority, discovery_fault=discovery_fault)
         return native, stage, stage_authority
 
+    def add_completed_create(self, seed, stage_authority, *, workspace=native_workspace,
+                             transaction='2'*32, discovery_fault=None):
+        stage = self.store/'staging'/('native-create-'+transaction)
+        stage.mkdir(mode=0o700)
+        self.create_workspace_locks(workspace)
+        native = self.native_object(seed, workspace=workspace, transaction=transaction, stage=stage,
+                                    stage_authority=stage_authority, discovery_fault=discovery_fault)
+        return native, stage
+
     def observe_same_artifact(self, operation, authorized, *, explicit=True, activity=None):
-        controls = Path(tempfile.mkdtemp(prefix='same-artifact-', dir=self.base))
-        authorization = controls.with_suffix('.json')
+        return self.observe_maintenance(operation, authorized, explicit=explicit, activity=activity)
+
+    def observe_maintenance(self, operation, authorized, *, explicit=True, activity=None,
+                            retain_result=False, controls=None, roots=None):
+        if controls is None:
+            controls = Path(tempfile.mkdtemp(prefix='maintenance-', dir=self.base))
+        authorization = self.base/(controls.name+'.json')
         raw = o.json_bytes(authorized)
         authorization.write_bytes(raw)
         authorization.chmod(0o600)
@@ -1366,7 +1411,8 @@ class PopulatedUpgrade(Upgrade):
         args = [operation, '--authorization', str(authorization), '--authorization-sha256',
                 hashlib.sha256(raw).hexdigest(), '--publisher', o.PUBLISHER_TEAM, '--retain', str(controls)]
         if explicit:
-            args += ['--root', str(self.store)]
+            for root in [str(self.store)] if roots is None else roots:
+                args += ['--root', root]
         before = self.snapshot_store()
         root_stamp = o.stamp(self.store.stat())
         output = io.StringIO()
@@ -1377,6 +1423,8 @@ class PopulatedUpgrade(Upgrade):
         self.assertEqual(o.stamp(self.store.stat()), root_stamp)
         result = json.loads(output.getvalue())
         self.assertEqual(result['exit_code'], exit_code)
+        if retain_result and exit_code == 0:
+            self.retain_cli_stdout(controls, 'result.json', output)
         self.assertFalse(result['maintenance_clearance'])
         self.assertFalse(result.get('store_access_eligible', False))
         self.assertNotIn('next_action', result)
@@ -1386,7 +1434,8 @@ class PopulatedUpgrade(Upgrade):
             self.assertEqual(result['status'], report['status'])
             self.assertEqual(exit_code, report['exit_code'])
             self.assertFalse(report['maintenance_clearance'])
-            self.assertFalse(report['software_plan']['store_access_eligible'])
+            if authorized.get('schema') != 3:
+                self.assertFalse(report['software_plan']['store_access_eligible'])
             self.assertNotIn('next_action', report)
         return result, report, controls
 
@@ -1995,6 +2044,499 @@ class PopulatedUpgrade(Upgrade):
             self.assertEqual(o.app_inventory(self.installed), self.session[role]['inventory'])
         self.assertEqual(sorted(path.name for path in self.controls.glob('step-*.json')),
                          ['step-0000.json', 'step-0001.json', 'step-0002.json'])
+
+    def finish_upgrade_cli(self, *, roots=None, pretty=False):
+        before = self.snapshot(self.store)
+        for phase, action in (('prepare', o.PREPARED), ('publish', o.PUBLISH), ('verify', o.VERIFY)):
+            session = None
+            if phase == 'verify':
+                self.install_candidate()
+                session = self.verification_session(candidate_access='possible')
+            result = self.invoke_upgrade_cli(phase, session, retain_result=True, roots=roots, pretty=pretty)
+            self.assertEqual((result['status'], result['exit_code']), ('manual-step-ready', 0), result)
+            self.assertEqual(result['next_action'], action)
+            self.assertEqual(result['retained'], str(self.controls))
+            self.assertIs(result['cleanup_complete'], True)
+            self.assertIs(result['maintenance_clearance'], False)
+            self.assertIs(result['store_access_eligible'], False)
+            self.assertEqual(self.snapshot(self.store), before)
+
+    def file_digest(self, path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def post_upgrade_authority(self, operation, *, removal=None):
+        phases = []
+        for index, phase in enumerate(('prepare', 'publish', 'verify')):
+            step = self.controls/f'step-{index:04d}.json'
+            attempt = self.controls/json.loads(step.read_bytes())['attempt']
+            attempt_authority = attempt/'authorization.json'
+            phases.append(dict(step_sha256=self.file_digest(step),
+                               authorization_sha256=self.file_digest(attempt_authority),
+                               observation_sha256=self.file_digest(attempt/'observation.json'),
+                               result_sha256=self.file_digest(self.controls/(phase+'-result.json'))))
+        # The final attempt holds the ordinary verify authorization before verify advanced the journal.
+        session = json.loads(attempt_authority.read_bytes())
+        request = self.controls/'request.json'
+        old, candidate = (session[role]['artifact']['id'] for role in ('old', 'candidate'))
+        nonce = {'remove': 'a', 'reinstall': 'b', 'restore': 'c'}[operation]*32
+        return dict(schema=3, kind='post-upgrade-observation', operation=operation, nonce=nonce,
+                    home=session['home'], cooperation=session['cooperation'], roots=json.loads(request.read_bytes())['roots'],
+                    session=session, upgrade=dict(path=str(self.controls), identity=self.ident(self.controls),
+                        request_sha256=self.file_digest(request), baseline_sha256=self.file_digest(self.controls/'baseline.json'),
+                        phases=phases), lineage=dict(through_prepare=[old], handoff_writers=[],
+                        since_verify_executables=[candidate], since_verify_writers=[candidate]), removal=removal)
+
+    def post_upgrade_removal(self, controls):
+        authorization = controls/'authorization.json'
+        return dict(path=str(controls), identity=self.ident(controls),
+                    nonce=json.loads(authorization.read_bytes())['nonce'],
+                    request_sha256=self.file_digest(controls/'request.json'),
+                    authorization_sha256=self.file_digest(authorization),
+                    observation_sha256=self.file_digest(controls/'observation.json'),
+                    result_sha256=self.file_digest(controls/'result.json'))
+
+    def observe_paired_success(self, operation, stages, *, removal=None, roots=None):
+        authorized = self.post_upgrade_authority(operation, removal=removal)
+        upgrade_before = self.snapshot(self.controls)
+        removal_before = self.snapshot(Path(removal['path'])) if removal else None
+        store_before = self.snapshot(self.store)
+        result, report, controls = self.observe_maintenance(
+            operation, authorized, retain_result=True, roots=roots)
+        self.assertEqual((result['status'], result['exit_code']), ('no-known-blockers-at-observation', 0), result)
+        self.assertEqual(result['retained'], str(controls))
+        self.assertEqual(self.snapshot(self.store), store_before)
+        self.assertEqual(self.snapshot(self.controls), upgrade_before)
+        if removal:
+            self.assertEqual(self.snapshot(Path(removal['path'])), removal_before)
+
+        authorization = controls/'authorization.json'
+        self.assertEqual(authorization.read_bytes(), o.json_bytes(authorized))
+        request_path = controls/'request.json'
+        request = json.loads(request_path.read_bytes())
+        self.assertEqual(request['operation'], operation)
+        self.assertEqual(request['roots'], authorized['roots'])
+        self.assertEqual(request['cooperation'], authorized['cooperation'])
+        for evidence in (request, report, result):
+            self.assertEqual(evidence['nonce'], authorized['nonce'])
+        request_digest = self.file_digest(request_path)
+        authority_digest = self.file_digest(authorization)
+        self.assertEqual(result['request_sha256'], request_digest)
+        self.assertEqual(report['original_request_sha256'], request_digest)
+        self.assertEqual(result['observation_sha256'], self.file_digest(controls/'observation.json'))
+        for evidence in (report, result):
+            self.assertEqual(evidence['authorization_sha256'], authority_digest)
+            self.assertIs(evidence['cleanup_complete'], True)
+            self.assertIs(evidence['maintenance_clearance'], False)
+            self.assertIs(evidence['store_access_eligible'], False)
+        self.assertEqual(report['operation'], operation)
+        self.assertEqual(report['runtime'], self.session['candidate']['store_runtime'])
+        self.assertTrue(o.complete_roots(report, authorized['roots']))
+        missing, store, *duplicates = report['roots']
+        self.assertEqual(missing['status'], 'absent-default')
+        if roots is not None:
+            self.assertEqual(request['roots'][1:], [dict(literal=root, reason='explicit') for root in roots])
+        self.assertEqual(duplicates, [dict(store, duplicate_of=str(self.store))] * (len(authorized['roots']) - 2))
+        for row, root in zip(report['roots'], authorized['roots'], strict=True):
+            self.assertTrue(o.complete_root(row, root))
+        self.assertEqual(store['physical_identity'], self.ident(self.store))
+
+        activity = json.loads((controls/'activity.json').read_bytes())
+        self.assertEqual(report['native_evidence'], 'native/native.json')
+        native = json.loads((controls/report['native_evidence']).read_bytes())
+        self.assertEqual(report['activity'], activity)
+        self.assertEqual(activity['native_sha256'], o.digest(native))
+        self.assertEqual(native['started_ns'], request['acquisition']['acquired_ns'])
+        self.assertEqual(activity['observed_ns'], native['finished_ns'])
+        self.assertIs(activity['cooperative_downtime'], True)
+        self.assertIs(json.loads((controls/'native-launch.json').read_bytes())['reaped'], True)
+
+        expected = {}
+        for workspace, stage, provenance in stages:
+            members = (workspace/'meta.json', workspace/'native-create.json', workspace/'native-install.json',
+                       stage/'native-create', stage/'create-spec.json')
+            expected[str(stage)] = dict(path=str(stage), status='recognized-completed-create',
+                blocking=False, workspace=workspace.name, identity=self.ident(stage), provenance=provenance,
+                owner_identity=self.ident(workspace), payload_identity=self.ident(workspace/'image.sfs'),
+                control_hashes={str(path.relative_to(self.store)): self.file_digest(path) for path in members})
+            entry = next(row for row in store['entries'] if row['path'] == str(workspace))
+            self.assertEqual(entry['status'], 'recognized-offline-native')
+            self.assertEqual(entry['identity'], self.ident(workspace))
+            self.assertEqual(entry['payload_identity'], self.ident(workspace/'image.sfs'))
+        self.assertEqual({row['path']: row for row in o.completed_stages(store)}, expected)
+        lifecycle_hashes = {row['path']: row['sha256'] for row in store['entries']
+                            if row['status'] == 'workspace-lifecycle'}
+        self.assertEqual(lifecycle_hashes, {str(path): self.file_digest(path)
+                                           for path in (self.store/'lifecycle').glob('*.json')})
+        for role, path in (('old', self.old_path), ('candidate', self.candidate_path), ('candidate', self.installed)):
+            self.assertEqual(o.app_inventory(path), self.session[role]['inventory'])
+        return controls
+
+    def test_post_upgrade_remove_and_exact_restore_recognize_mixed_completed_creates(self):
+        old_workspace, old_stage = self.staged_upgrade()
+        self.finish_upgrade_cli()
+        seed, = (self.store/'seeds').iterdir()
+        before = self.snapshot(self.store)
+        locks = set((self.store/'locks').iterdir())
+        candidate = o.upgrade_authority(self.session, 'candidate')
+        new_workspace, new_stage = self.add_completed_create(seed.name, candidate, workspace='3'*32, transaction='4'*32)
+        self.assertEqual(set((self.store/'locks').iterdir()) - locks,
+                         {self.store/'locks'/(prefix+new_workspace.name) for prefix in ('use-', 'workspace-')})
+        after = self.snapshot(self.store)
+        for path, stamp in before.items():
+            if path not in ('locks', 'staging', 'workspaces', 'lifecycle'):
+                self.assertEqual(after[path], stamp, path)
+
+        runtimes = []
+        for workspace, role, version in ((old_workspace, 'old', ('1', '26.0')),
+                                         (new_workspace, 'candidate', ('2', '27.1'))):
+            writer = json.loads((workspace/'native-create.json').read_bytes())['writer']
+            runtime = self.session[role]['store_runtime']
+            self.assertEqual(writer['spec']['runtime'], runtime)
+            runtimes.append(runtime)
+            module = writer['preflight']['discovery']['modules'][0]
+            self.assertEqual((module['version'], module['minimum_os']), version)
+        for field in ('executable_sha256', 'descriptor_sha256'):
+            self.assertNotEqual(runtimes[0][field], runtimes[1][field])
+
+        stages = ((old_workspace, old_stage, 'predecessor'), (new_workspace, new_stage, 'candidate'))
+        removal = self.post_upgrade_removal(self.observe_paired_success('remove', stages))
+        for operation in ('reinstall', 'restore'):
+            with self.subTest(operation=operation):
+                self.installed.rename(self.base/(operation+'-preserved.app'))
+                self.assertFalse(self.installed.exists())
+                shutil.copytree(self.candidate_path, self.installed)
+                self.observe_paired_success(operation, stages, removal=removal)
+
+    def test_post_upgrade_remove_recognizes_empty_stage_baseline(self):
+        self.finish_upgrade_cli()
+        baseline = json.loads((self.controls/'baseline.json').read_bytes())
+        self.assertEqual(o.completed_stages(baseline['roots'][-1]), [])
+        self.observe_paired_success('remove', ())
+
+    def assert_paired_preflight_refusal(self, operation, authorized, controls, code):
+        loads = self.validators.call_count
+        with patch.object(o, 'fresh_activity', side_effect=AssertionError('unexpected activity')) as activity:
+            result, report, _ = self.observe_maintenance(operation, authorized, controls=controls)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), result)
+        self.assertEqual(result['error']['code'], code, result)
+        self.assertIsNone(report)
+        activity.assert_not_called()
+        self.assertEqual(self.validators.call_count, loads)
+
+    def test_repeated_prepare_preserves_completed_upgrade_for_paired_removal(self):
+        self.finish_upgrade_cli()
+        completed = self.snapshot(self.controls)
+        result = self.invoke_upgrade_cli('prepare', self.session)
+        self.assertEqual((result['exit_code'], result['error']['code']), (1, 'retention-not-empty'))
+        self.assertEqual(self.snapshot(self.controls), completed)
+        self.observe_paired_success('remove', ())
+
+    def test_paired_output_flock_precedes_listing_and_holds_through_commit(self):
+        import errno
+        import fcntl
+
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        history_before = self.snapshot(self.controls)
+        controls = self.base/'paired-output'
+        controls.mkdir(mode=0o700)
+        output_before = self.snapshot(controls)
+        identity = self.ident(controls)
+        flock = fcntl.flock
+        listdir = os.listdir
+        write = o.Retention.write
+        close = o.Retention.close
+        busy = True
+        locked_fd = None
+        events = []
+
+        def output_flock(fd, operation):
+            nonlocal locked_fd
+            if o.fd_identity(fd) != identity:
+                return flock(fd, operation)
+            if operation == fcntl.LOCK_UN:
+                self.assertEqual(fd, locked_fd)
+                locked_fd = None
+                return
+            self.assertEqual(operation, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            self.assertIsNone(locked_fd)
+            events.append('lock')
+            if busy:
+                raise BlockingIOError(errno.EWOULDBLOCK, 'inert output contention')
+            locked_fd = fd
+
+        def output_listdir(path):
+            if type(path) is int and o.fd_identity(path) == identity:
+                self.assertEqual(path, locked_fd)
+                events.append('listdir')
+            return listdir(path)
+
+        def output_write(retention, name, *args, **kwargs):
+            if retention.path == controls:
+                self.assertEqual(retention.fd, locked_fd)
+            digest = write(retention, name, *args, **kwargs)
+            if retention.path == controls and name == 'observation.json':
+                self.assertEqual(retention.fd, locked_fd)
+                events.append('commit')
+            return digest
+
+        def output_close(retention):
+            nonlocal locked_fd
+            close(retention)
+            if retention.path == controls:
+                locked_fd = None
+
+        with patch.object(fcntl, 'flock', side_effect=output_flock), \
+             patch.object(os, 'listdir', side_effect=output_listdir), \
+             patch.object(o.Retention, 'write', output_write), \
+             patch.object(o.Retention, 'close', output_close):
+            for contender in (authorized, self.same_artifact_authority()):
+                with self.subTest(schema=contender['schema']):
+                    self.assert_paired_preflight_refusal('remove', contender, controls, 'upgrade-transaction-busy')
+                    self.assertEqual(events, ['lock'])
+                    self.assertFalse((controls/'failure.json').exists())
+                    self.assertEqual(self.snapshot(controls), output_before)
+                    events.clear()
+            busy = False
+            result, report, _ = self.observe_maintenance('remove', authorized, controls=controls)
+        self.assertEqual((result['status'], result['exit_code']), ('no-known-blockers-at-observation', 0), result)
+        self.assertEqual(result['observation_sha256'], self.file_digest(controls/'observation.json'))
+        self.assertIsNotNone(report)
+        self.assertIsNone(locked_fd)
+        self.assertEqual(events.count('lock'), 1)
+        self.assertEqual(events.count('commit'), 1)
+        self.assertEqual(events[0], 'lock')
+        self.assertLess(events.index('listdir'), events.index('commit'))
+        self.assertEqual(self.snapshot(self.controls), history_before)
+
+    def test_paired_output_within_upgrade_attempt_or_removal_refuses_before_writes(self):
+        self.finish_upgrade_cli()
+        removal_controls = self.observe_paired_success('remove', ())
+        removal = self.post_upgrade_removal(removal_controls)
+        attempt = self.controls/self.upgrade_step(1)['attempt']
+        for operation, parent in (('remove', attempt), ('restore', removal_controls)):
+            with self.subTest(operation=operation):
+                controls = parent/'nested-output'
+                controls.mkdir(mode=0o700)
+                upgrade_before = self.snapshot(self.controls)
+                removal_before = self.snapshot(removal_controls)
+                authorized = self.post_upgrade_authority(
+                    operation, removal=removal if operation == 'restore' else None)
+                self.assert_paired_preflight_refusal(operation, authorized, controls, 'retention-overlaps-history')
+                self.assertEqual(self.snapshot(self.controls), upgrade_before)
+                self.assertEqual(self.snapshot(removal_controls), removal_before)
+                controls.rmdir()
+
+    def test_paired_installed_app_within_store_refuses_before_activity_or_validators(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        installed = self.store/self.installed.name
+        self.installed.rename(installed)
+        controls = self.base/'paired-output'
+        controls.mkdir(mode=0o700)
+        history_before = self.snapshot(self.controls)
+        store_before = self.snapshot(self.store)
+        with patch.object(o, 'APP', str(installed)):
+            self.assert_paired_preflight_refusal('remove', authorized, controls, 'upgrade-artifact-overlaps-store')
+        self.assertEqual(self.snapshot(self.controls), history_before)
+        self.assertEqual(self.snapshot(self.store), store_before)
+
+    def test_post_upgrade_remove_accepts_exact_pretty_printed_upgrade_authorizations(self):
+        self.finish_upgrade_cli(pretty=True)
+        authorized = self.post_upgrade_authority('remove')
+        for index, phase in enumerate(('prepare', 'publish', 'verify')):
+            with self.subTest(phase=phase):
+                raw = (self.base/('cli-'+phase+'.json')).read_bytes()
+                self.assertNotEqual(raw, o.json_bytes(json.loads(raw)))
+                attempt = self.controls/self.upgrade_step(index)['attempt']
+                self.assertEqual((attempt/'authorization.json').read_bytes(), raw)
+                self.assertEqual(authorized['upgrade']['phases'][index]['authorization_sha256'],
+                                 hashlib.sha256(raw).hexdigest())
+                if phase == 'prepare':
+                    self.assertEqual((self.controls/'authorization.json').read_bytes(), raw)
+        self.observe_paired_success('remove', ())
+
+    def test_post_upgrade_remove_refuses_reformatted_attempt_activity(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        attempt = self.controls/self.upgrade_step(1)['attempt']
+        activity = attempt/'activity.json'
+        original = activity.read_bytes()
+        observation = json.loads((attempt/'observation.json').read_bytes())
+        self.assertEqual(original, o.json_bytes(observation['activity']))
+        activity.write_bytes(original+b'\n')
+        self.assertEqual(json.loads(activity.read_bytes()), observation['activity'])
+        history_before = self.snapshot(self.controls)
+        result, report, _ = self.observe_maintenance('remove', authorized)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        self.assertEqual(result['error']['code'], 'post-upgrade-pin', result)
+        self.assertEqual(result['error']['path'], str(activity))
+        self.assertEqual(self.snapshot(self.controls), history_before)
+
+    def test_post_upgrade_remove_and_restore_preserve_repeated_explicit_root_order(self):
+        workspace, stage = self.staged_upgrade()
+        roots = [str(self.store), str(self.store)]
+        self.finish_upgrade_cli(roots=roots)
+        stages = ((workspace, stage, 'predecessor'),)
+        controls = self.observe_paired_success('remove', stages, roots=roots)
+        removal = self.post_upgrade_removal(controls)
+        self.installed.rename(self.base/'removed.app')
+        shutil.copytree(self.candidate_path, self.installed)
+        self.observe_paired_success('restore', stages, removal=removal, roots=roots)
+
+    def test_post_upgrade_restore_refuses_changed_valid_lifecycle_after_removal(self):
+        workspace, stage = self.staged_upgrade()
+        self.finish_upgrade_cli()
+        controls = self.observe_paired_success('remove', ((workspace, stage, 'predecessor'),))
+        removal = self.post_upgrade_removal(controls)
+        self.installed.rename(self.base/'removed.app')
+        shutil.copytree(self.candidate_path, self.installed)
+        lifecycle = self.store/'lifecycle'/(workspace.name+'.json')
+        state = json.loads(lifecycle.read_bytes())
+        original_sha256 = self.file_digest(lifecycle)
+        self.assertNotEqual(state['generation'], 'e'*32)
+        lifecycle.write_bytes(o.json_bytes(dict(state, generation='e'*32)))
+        changed_sha256 = self.file_digest(lifecycle)
+        self.assertNotEqual(changed_sha256, original_sha256)
+        upgrade_before = self.snapshot(self.controls)
+        removal_before = self.snapshot(controls)
+        store_before = self.snapshot(self.store)
+        authorized = self.post_upgrade_authority('restore', removal=removal)
+        result, report, _ = self.observe_maintenance('restore', authorized)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        self.assertIsNotNone(report, result)
+        self.assertEqual([blocker['code'] for blocker in report['blockers']], ['post-upgrade-removal'])
+        store = report['roots'][-1]
+        self.assertTrue(o.complete_root(store, authorized['roots'][-1]))
+        entry = next(row for row in store['entries'] if row['path'] == str(lifecycle))
+        self.assertEqual(entry['status'], 'workspace-lifecycle')
+        self.assertEqual(entry['sha256'], changed_sha256)
+        self.assertEqual(self.snapshot(self.controls), upgrade_before)
+        self.assertEqual(self.snapshot(controls), removal_before)
+        self.assertEqual(self.snapshot(self.store), store_before)
+
+    def assert_post_upgrade_refusal(self, operation, authorized, *reasons, explicit=True):
+        result, report, _ = self.observe_maintenance(operation, authorized, explicit=explicit)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        blockers = [result.get('error') or {}]
+        if report is not None:
+            blockers.extend(report.get('blockers', []))
+            for root in report.get('roots', []):
+                blockers.extend(root.get('blockers', []))
+            self.assertFalse(report.get('store_access_eligible', False))
+            self.assertFalse((report.get('software_plan') or {}).get('store_access_eligible', False))
+        codes = [blocker.get('code', '') for blocker in blockers]
+        prefixes = tuple('post-upgrade-'+reason for reason in reasons)
+        self.assertTrue(any(code == prefix or code.startswith(prefix+'-')
+                            for code in codes for prefix in prefixes), (prefixes, result, report))
+
+    def test_post_upgrade_remove_rechecks_current_activity_before_commit(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        collect = o.fresh_activity
+
+        def alter_activity(retention, *args):
+            activity = collect(retention, *args)
+            path = retention.path/'activity.json'
+            path.write_bytes(path.read_bytes()+b'\n')
+            return activity
+
+        with patch.object(o, 'fresh_activity', side_effect=alter_activity) as changed:
+            result, report, controls = self.observe_maintenance('remove', authorized)
+        changed.assert_called_once()
+        self.assertEqual((result['exit_code'], result['error']['code']), (1, 'post-upgrade-pin'))
+        self.assertIsNone(report)
+        self.assertFalse((controls/'observation.json').exists())
+
+    def test_post_upgrade_restore_refuses_removal_finished_before_activity(self):
+        self.finish_upgrade_cli()
+        controls = self.observe_paired_success('remove', ())
+        observation = controls/'observation.json'
+        report = json.loads(observation.read_bytes())
+        report['finished_ns'] = report['activity']['observed_ns'] - 1
+        observation.write_bytes(o.serialize(report))
+        result = controls/'result.json'
+        data = json.loads(result.read_bytes())
+        data['observation_sha256'] = self.file_digest(observation)
+        result.write_bytes((json.dumps(data, sort_keys=True)+'\n').encode())
+        authorized = self.post_upgrade_authority('restore', removal=self.post_upgrade_removal(controls))
+        self.assert_post_upgrade_refusal('restore', authorized, 'history')
+
+    def test_post_upgrade_remove_refuses_repinned_incomplete_final_cleanup(self):
+        self.finish_upgrade_cli()
+        verify = self.controls/'verify-result.json'
+        result = json.loads(verify.read_bytes())
+        self.assertEqual(result['step_sha256'], self.file_digest(self.controls/'step-0002.json'))
+        # The final controller close occurs after the verify step has been committed.
+        result['cleanup_complete'] = False
+        verify.write_bytes(o.json_bytes(result))
+        authorized = self.post_upgrade_authority('remove')
+        self.assert_post_upgrade_refusal('remove', authorized, 'history', 'chain')
+
+    def test_post_upgrade_remove_refuses_same_json_under_stale_phase_pin(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        publish = self.controls/self.upgrade_step(1)['attempt']/'observation.json'
+        original = publish.read_bytes()
+        publish.write_bytes(original+b'\n')
+        self.assertEqual(json.loads(publish.read_bytes()), json.loads(original))
+        self.assertNotEqual(self.file_digest(publish), authorized['upgrade']['phases'][1]['observation_sha256'])
+        self.assert_post_upgrade_refusal('remove', authorized, 'pin')
+
+    def test_post_upgrade_remove_refuses_unclosed_attempt(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        (self.controls/('attempt-'+'0'*32)).mkdir(mode=0o700)
+        self.assert_post_upgrade_refusal('remove', authorized, 'history', 'chain')
+
+    def test_post_upgrade_remove_refuses_broken_window_with_empty_stage_baseline(self):
+        self.finish_upgrade_cli()
+        baseline = json.loads((self.controls/'baseline.json').read_bytes())
+        self.assertEqual(o.completed_stages(baseline['roots'][-1]), [])
+        verify = self.controls/self.upgrade_step(2)['attempt']/'authorization.json'
+        session = json.loads(verify.read_bytes())
+        session['history']['continuous_downtime'] = False
+        verify.write_bytes(o.json_bytes(session))
+        authorized = self.post_upgrade_authority('remove')
+        self.assert_post_upgrade_refusal('remove', authorized, 'history', 'chain', 'authority')
+
+    def test_post_upgrade_remove_refuses_mixed_post_verify_actors(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        predecessor = self.session['old']['artifact']['id']
+        for field in ('since_verify_executables', 'since_verify_writers'):
+            authorized['lineage'][field].append(predecessor)
+        self.assert_post_upgrade_refusal('remove', authorized, 'history', 'authority')
+
+    def test_post_upgrade_remove_refuses_cli_root_scope_change(self):
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        self.assert_post_upgrade_refusal('remove', authorized, 'authority', 'coverage', 'chain', explicit=False)
+
+    def test_post_upgrade_remove_refuses_inherited_stage_without_owner(self):
+        workspace, stage = self.staged_upgrade()
+        self.finish_upgrade_cli()
+        authorized = self.post_upgrade_authority('remove')
+        workspace.rename(self.base/'withdrawn-workspace')
+        lifecycle = self.store/'lifecycle'/(workspace.name+'.json')
+        lifecycle.rename(self.base/'withdrawn-lifecycle.json')
+        self.assertTrue(stage.is_dir())
+        self.assert_post_upgrade_refusal('remove', authorized, 'stage', 'coverage')
+
+    def test_post_upgrade_reinstall_and_restore_refuse_missing_or_stale_removal(self):
+        self.finish_upgrade_cli()
+        removal_controls = self.observe_paired_success('remove', ())
+        removal = self.post_upgrade_removal(removal_controls)
+        stale = dict(removal, nonce='d'*32)
+        self.assertNotEqual(removal['nonce'], stale['nonce'])
+        for operation in ('reinstall', 'restore'):
+            self.installed.rename(self.base/(operation+'-preserved.app'))
+            self.assertFalse(self.installed.exists())
+            shutil.copytree(self.candidate_path, self.installed)
+            for proof, reasons in ((None, ('removal', 'authority')), (stale, ('removal', 'chain'))):
+                with self.subTest(operation=operation, evidence='missing' if proof is None else 'stale nonce'):
+                    authorized = self.post_upgrade_authority(operation, removal=proof)
+                    self.assert_post_upgrade_refusal(operation, authorized, *reasons)
 
     def test_staged_native_upgrade_refuses_coherent_candidate_discovery_version_for_old(self):
         native, stage = self.staged_upgrade(discovery_fault='mismatched-version')

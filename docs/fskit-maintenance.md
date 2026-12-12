@@ -128,6 +128,8 @@ runtime, at the fixed path, with `-I -B -S`:
 ```
 
 Use `reinstall` or `restore` after the exact app has been restored and verified.
+For a completed exact pair, follow the separate
+[post-upgrade procedure](#observations-after-a-completed-exact-pair).
 Use a fresh empty external retention directory for each invocation. When
 structural validation is needed, the isolated observer loads only the inventoried
 validator modules and extensions from that installed app. Site initialization and
@@ -355,7 +357,7 @@ silently replace it with the current default alone.
 | Artifact/publisher identity lost, last version unknown or possible newer execution | Stop; retain app, archives and stores. No restoration/downgrade. |
 | Any live/unknown mount, helper, descendant, session or changed binding | Stop and reestablish the cooperative window normally. No force detach, saved-PID signal or assumption that counts imply clearance. |
 | Known dormant exact-runtime request | Preserve pending status and original runtime; software restoration does not authorize continuation. |
-| Mixed/unknown STORE mutation history | Software-only same-artifact restoration may restore availability; all STORE operations remain blocked pending separately qualified resolution. |
+| Unsupported or unknown STORE mutation history | With independent exact-artifact authority and fresh native downtime, restore software availability only. Keep all STORE operations blocked pending separately qualified resolution. |
 | Removal/reinstall interrupted or rebooted | Record app/link/enablement independently, reacquire every required observation, then resume only the exact supported unfinished step. |
 
 These observations are cooperative snapshots. They cannot exclude arbitrary
@@ -375,7 +377,7 @@ clearance.
 | Interruption/control loss | Cancel/denied authorization/disk full/partial copy, missing interpreter/leaf/request, controller death and reboot; fresh native evidence and same-artifact software-only recovery without reducing STORE scope. |
 | Real filesystem behavior | Normal unmount/remount and actual read/write/fsync/close/rename persistence with final signed artifact, including admitted namespace/metadata policy and lifecycle checks. |
 | Read-only metadata | Existing Documents ctime drift remains unresolved, including snapshot-only drift. Nonempty control ACLs remain unsupported. No fixture substitution or waiver closes these cases. |
-| Upgrade | A separately tested actual predecessor/candidate pair and its interruption/recovery paths. Public support remains empty until that proof exists. |
+| Upgrade | Exercise the exact signed predecessor/candidate pair, its interruption and recovery paths, and any claimed post-upgrade removal, reinstall or restoration. Public support remains empty until the exact pair passes qualification. |
 
 Current host observation includes persistent live process paths that remain
 unavailable. The implemented refusal stays in place; neither native counts nor
@@ -693,8 +695,9 @@ or changing the original mapping. Missing or conflicting old metadata refuses;
 candidate build metadata cannot substitute for it. The candidate mapping still
 requires an explicit independently admitted build.
 
-Use the existing trusted static admission before each command. The argument
-paths below are placeholders for independently admitted absolute paths:
+Use the existing trusted static admission before each command. To preserve the
+option of later paired observations, arrange [final result capture](#observations-after-a-completed-exact-pair)
+before `prepare`. Substitute independently admitted absolute paths in this command.
 
 ```text
 /Applications/StallionFS.app/Contents/Resources/Runtime/CPython/bin/python3.13 -I -B -S /external/observer.py upgrade --phase prepare --candidate-app /external/candidate/StallionFS.app --authorization /external/session.json --authorization-sha256 EXPECTED --publisher 4CQS5J4848 --retain /external/upgrade --root /exact/store
@@ -831,11 +834,155 @@ use-lock lease generation. Require the workspace creation journal to remain
 absent. Stop on missing or changed evidence and preserve the receipts. Do not
 delete them, change their permissions or bypass a failed check.
 
-Candidate software repair remains software-only. Later `remove`, `reinstall`
-or `restore` with mixed history remains unqualified and cannot rewrite the
-retained transaction history. The staged checks grant neither store access nor
-maintenance clearance. Upgrades with no retained creation stages continue
-through the existing checks above.
+Upgrades with no retained creation stages use the same original root checks.
+The staged checks grant neither STORE access nor maintenance clearance.
+Candidate software repair remains software-only. Unsupported or unknown
+history blocks paired observations. The original transaction stays intact.
+
+### Observations after a completed exact pair
+
+1. Before `prepare`, check that the two final signed release mappings fit
+   together in each authorization. The limit is 4,194,304 bytes for each
+   complete input file, including the enclosing post-upgrade fields,
+   whitespace and any final newline. Check each file again before use.
+   Never omit inventory rows or signing roles to fit the limit.
+
+   Set up exclusive stdout capture in an admitted private location outside
+   the app, stores and transaction directory. Start with the
+   original `--retain` directory empty. Use the exclusive redirection shown
+   below with a new capture path for each phase. For `prepare`, `publish` and
+   `verify`, require a zero process exit and final JSON with `exit_code: 0`,
+   `status: manual-step-ready`, the expected phase handoff and
+   `cleanup_complete: true`. A step can commit before outer descriptor
+   cleanup fails. After successful cleanup, place the exact stdout bytes,
+   including the final LF, exclusively in the original transaction as
+   `prepare-result.json`, `publish-result.json` or `verify-result.json`,
+   respectively, with mode `0600`. Independently pin each successful outcome
+   at capture and verify each retained file against its pin. Keep stdout
+   separate from stderr. Stop this route on a failed or missing final result.
+   Preserve the evidence without reconstructing stdout or retrying a committed step.
+2. Require the independently authorized exact pair and the original
+   identity-pinned transaction closed with exactly the three ordinary steps
+   (`step-0000.json` through `step-0002.json`) and no other attempts. Record the
+   original verify handoff's manual Settings, discovery and link outcomes.
+   Keep those notes and independent pins outside the transaction directory.
+   The reader rejects unexpected top-level entries. Preserve the original
+   request, baseline and phase records. Establish history
+   independently for every ordered literal root and reason, including default,
+   environment and repeated explicit roots. Preserve the order and reasons
+   even when multiple rows identify the same store. Through `prepare`, the
+   predecessor must be the only installed app that could run or write to the
+   STORE. The admitted external candidate observer and activity collector
+   run read-only checks during the handoff. Allow no STORE writers from
+   `prepare` through ordinary `verify`. Since verification, the exact
+   candidate must be the only app that could run or write to those stores.
+   These requirements also apply to intervals with no activity.
+   Keep the required all-user cooperation and fresh native activity checks.
+   In each new paired report, require `provenance` to be `predecessor` for
+   every inherited stage and `candidate` for later stages validated against
+   the candidate’s writer proof. Leave the original phase reports unchanged.
+3. Obtain fresh independent authorization for the current operation and exact
+   fixed-path candidate. Keep the original ordinary verify session unchanged
+   inside it and use the current cooperation at the outer level. Use this
+   strict schema with exactly the fields shown and an independent SHA-256 pin
+   of the complete authorization bytes.
+
+   | Field | Required value |
+   | --- | --- |
+   | `schema`, `kind` | `3`, `post-upgrade-observation` |
+   | `operation`, `nonce` | `remove`, `reinstall` or `restore`, with a fresh nonce of 32 lowercase hexadecimal characters |
+   | `home`, `cooperation`, `roots` | Verified account home, current cooperative window and complete original ordered literal root/reason rows |
+   | `session` | Original schema-2 `upgrade-session` submitted for ordinary `verify` |
+   | `upgrade` | `path`, `identity`, `request_sha256`, `baseline_sha256`, `phases` |
+   | `upgrade.phases` | Three entries in prepare, publish, verify order, each with `step_sha256`, `authorization_sha256`, `observation_sha256`, `result_sha256` |
+   | `lineage` | `through_prepare` is an array with only the old artifact ID. `handoff_writers` is an empty array. `since_verify_executables` and `since_verify_writers` are arrays each with only the candidate artifact ID. |
+   | `removal` | `null` for remove. For reinstall and restore require `path`, `identity`, `nonce`, `request_sha256`, `authorization_sha256`, `observation_sha256`, `result_sha256` of the successful paired remove. |
+
+   Use the original physical directories. Encode each `identity` as the
+   two-integer JSON array `[device, inode]`. Pin the raw original request,
+   baseline, steps, attempt authorizations, observations and final results
+   against independent records. The prepare authorization pin also covers
+   the transaction’s top-level `authorization.json`.
+   Hash each file exactly as supplied or retained. Keep the original
+   authorization formatting and any final LF. Preserve each attempt’s
+   `activity.json` alongside its observation. The final result pins come
+   from the captured successful command outcomes. A committed
+   step, an observation file or a freshly calculated hash of a suspect file
+   cannot supply that authority. Preserve the original controls unchanged.
+4. Before running any installed command, repeat static admission of the
+   exact fixed-path candidate and its external observer. Establish the
+   all-user window, unmount normally and complete the manual link and
+   Settings checks. Quit normally and let helpers exit. Confirm that every
+   workspace is offline and collect fresh downtime evidence.
+
+   Set `OPERATION=remove`, use a fresh empty private `0700` retention directory
+   and repeat the original explicit `--root` arguments in order. The output
+   directory must neither contain nor be inside the installed app, any STORE,
+   the upgrade transaction or the previous removal directory. A busy output
+   lock stops the run before it writes there. A busy history lock can stop
+   it after output begins. In either case, preserve all evidence and use a
+   fresh empty directory for a later authorized observation.
+
+   Use the admitted absolute paths and set `EXPECTED_SHA` to the independent
+   authorization digest. Set `STDOUT` to a fresh path in the separate private
+   capture location.
+
+   ```sh
+   (
+     umask 077
+     set -C
+     /Applications/StallionFS.app/Contents/Resources/Runtime/CPython/bin/python3.13 \
+       -I -B -S /external/observer.py "$OPERATION" \
+       --authorization /external/paired-session.json --authorization-sha256 "$EXPECTED_SHA" \
+       --publisher 4CQS5J4848 --retain /external/new-observation --root /exact/store > "$STDOUT"
+   )
+   ```
+
+   Require a zero process exit, final `exit_code: 0`,
+   `status: no-known-blockers-at-observation`, `cleanup_complete: true` and
+   full original root coverage. After a successful paired remove, place the
+   exact stdout with its final LF exclusively in that removal directory as
+   private `0600` `result.json`. Read it back and independently retain its
+   directory identity, remove nonce and raw authorization, request,
+   observation and result SHA-256 pins. Preserve the removal directory’s
+   original `activity.json` for both restoration operations. Before Finder
+   withdrawal, save the independent data and terminal-control baseline from the
+   [manual removal steps](#finite-removal-and-restoration-procedure). For a
+   same-byte claim, independently record the logical size and full SHA-256
+   of every quiescent offline backing with the identity and timestamp checks
+   above. Use Finder Move to Trash only for the exact admitted candidate and
+   preserve the withdrawn copy.
+5. For either reinstall or restore, first apply the target-state table in
+   the [manual procedure](#finite-removal-and-restoration-procedure). Keep
+   an intact exact candidate. For an absent or partial app, use the authorized
+   Finder procedure to restore only that exact candidate. Stop on a different
+   or uncertain installation. Repeat static admission at the fixed path
+   before any installed code runs. Check Settings, discovery and owned links
+   as above. Quit normally and let helpers exit. Each operation gets its
+   own fresh authorization and nonce distinct from the removal nonce, and
+   independently binds the successful paired remove. Under fresh native
+   downtime, repeat the command with that operation, authorization and a
+   new empty retention directory. Keep the window free of STORE writes from
+   the remove baseline through comparison. Require matching complete root
+   reports, including the lifecycle file hashes, for every original row.
+   Independently compare the retained data, identities and terminal controls.
+   For a same-byte claim, repeat the whole-image SHA-256 and size
+   checks on every backing and compare with the pre-withdrawal baseline. Stop
+   on any mismatch or missing evidence.
+
+If Python is missing or partial, use the
+[no-Python native/static checks](#no-python-admission-and-decision-commands)
+under independent exact-candidate authority for software restoration only.
+Keep the original transaction and removal evidence. After re-admitting the
+fixed-path candidate for reinstall or restore, a paired observation still
+requires the original successful removal and fresh authorization. An
+interrupted upgrade follows the separate candidate-only repair route.
+
+These source checks cover exact paired histories, including distinct
+predecessor and candidate completed stages. Final signed installed removal,
+reinstall and restoration trials remain unqualified. The observations leave
+`maintenance_clearance` and `store_access_eligible` false. Any later STORE
+use or maintenance requires its own qualification and authority.
 
 ## No-Python admission and decision commands
 
