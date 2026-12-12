@@ -49,6 +49,12 @@ static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
     inventory_bytes += size;
     return pread(fd, p, size, offset);
 }
+static int no_pool;
+static void *inventory_malloc(size_t n) {
+    if (no_pool) { errno = ENOMEM; return NULL; }
+    return malloc(n);
+}
+#define malloc inventory_malloc
 #define readdir count_readdir
 #define pread count_pread
 #define sfs_image_next_mapped_block query_map
@@ -58,6 +64,7 @@ static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
 #undef sfs_image_next_mapped_block
 #undef pread
 #undef readdir
+#undef malloc
 
 static void file_at(int fd, const char *name) {
     int f = openat(fd, name, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
@@ -77,7 +84,7 @@ static void check_runs(void) {
     importer c = {.options=&opts, .report=&report, .names=scratch};
     directory_names list;
     unsigned n = 0;
-    const unsigned sizes[] = {0, 1, NAME_PAGE-1, NAME_PAGE, NAME_PAGE+1, 2*NAME_PAGE, 4*NAME_PAGE+5};
+    const unsigned sizes[] = {0, 1, NAME_PAGE-1, NAME_PAGE, NAME_PAGE+1, 2*NAME_PAGE, 4*NAME_PAGE+5, POOL_NAMES, POOL_NAMES+1};
     for (size_t k = 0; k < sizeof(sizes)/sizeof(*sizes); ++k) {
         while (n < sizes[k]) {
             char name[16];
@@ -92,8 +99,21 @@ static void check_runs(void) {
             snprintf(expected, sizeof(expected), "x-%04u", 10000 - n + i);
             assert(!listed_name(&c, &list, i, name) && !strcmp(name, expected));
         }
-        if (n <= NAME_PAGE) assert(!c.directory_scratch);
-        else assert(c.directory_scratch <= 2 * n * sizeof(raw_name));
+        if (n <= POOL_NAMES) assert(!c.directory_scratch);
+        else assert(c.directory_scratch == 2 * n * sizeof(raw_name));
+        if (n == NAME_PAGE + 1) {
+            assert(list.packed);
+            free(c.pool); c.pool = NULL; no_pool = 1;
+            assert(!list_directory(&c, fd, &list) && list.count == n && !list.packed);
+            memset(name, 0, sizeof(name));
+            for (unsigned j = 0; j < n; ++j) {
+                char expected[16];
+                snprintf(expected, sizeof(expected), "x-%04u", 10000 - n + j);
+                assert(!listed_name(&c, &list, j, name) && !strcmp(name, expected));
+            }
+            assert(c.directory_scratch == 2 * n * sizeof(raw_name));
+            c.directory_scratch = 0; no_pool = 0;
+        }
     }
     visits = 0; fault_at = NAME_PAGE + 7;
     assert(list_directory(&c, fd, &list) < 0 && report.reason && !strcmp(report.reason, "io") && report.local_error == EIO);
@@ -101,6 +121,33 @@ static void check_runs(void) {
     opts.cancelled = cancel_after_scan;
     assert(list_directory(&c, fd, &list) < 0 && report.reason && !strcmp(report.reason, "verification-incomplete"));
     assert(report.local_error == ECANCELED && !report.cleanup_error);
+    assert(!close(fd));
+
+    /* The byte limit is independent of the name count. Exercise the
+     * exact fill and a spill with a partly filled final page. */
+    assert(!mkdir("long-names", 0700));
+    fd = open("long-names", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    assert(fd >= 0);
+    opts.cancelled = NULL;
+    report = (sfs_import_report){0};
+    c.directory_scratch = 0;
+    unsigned limit = sizeof(c.pool->text) / sizeof(raw_name);
+    for (unsigned j = 0; j <= limit; ++j) {
+        raw_name name;
+        assert(snprintf(name, sizeof(name), "%0255u", j) == 255);
+        file_at(fd, name);
+        if (j + 1 < limit) continue;
+        assert(!list_directory(&c, fd, &list) && list.count == j+1);
+        assert((list.packed != NULL) == (j+1 == limit));
+        memset(name, 0, sizeof(name));
+        for (unsigned k = 0; k <= j; ++k) {
+            raw_name expected;
+            assert(snprintf(expected, sizeof(expected), "%0255u", k) == 255);
+            assert(!listed_name(&c, &list, k, name) && !strcmp(name, expected));
+        }
+    }
+    assert(c.directory_scratch == 2 * (limit+1) * sizeof(raw_name));
+    free(c.pool);
     assert(!close(scratch) && !close(fd));
 }
 static int before_create(void *context) {

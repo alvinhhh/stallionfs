@@ -41,6 +41,7 @@ typedef struct {
     size_t identity_capacity, identity_used;
     uint64_t unique;
     int has_attributes;
+    struct name_pool *pool;
     sfs_image *image;
 } importer;
 
@@ -422,14 +423,20 @@ static int capture_ranges(importer *c,int fd,record *r) {
     }
     return found;
 }
-/* Read a directory once in arbitrary host order. Small directories stay in
- * one 64 KiB page. For wider directories, merge sorted runs in the existing
- * private name scratch file between xattr operations. No mapping is live here. */
-enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4 };
+/* Use one 64 KiB page for small directories. A bounded, optional pool
+ * packs common wider directories by actual name length. If either bound
+ * is reached, continue the same scan using sorted runs on scratch disk. */
+enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4, POOL_NAMES = 4096 };
+struct name_pool {
+    char *items[POOL_NAMES];
+    char text[160 * 1024];
+};
 typedef char raw_name[256];
 typedef struct {
     raw_name names[NAME_PAGE];
     uint64_t count, source;
+    struct name_pool *packed;
+    size_t used;
 } directory_names;
 typedef struct { uint64_t at, end; unsigned next, used; raw_name *buffer; } name_run;
 
@@ -474,13 +481,51 @@ static int merge_names(importer *c,directory_names *list) {
     }
     return 0;
 }
+static int packed_order(const void *a,const void *b) {
+    return strcmp(*(char *const *)a,*(char *const *)b);
+}
+static int push_name(importer *c,directory_names *list,uint64_t index,const char *name) {
+    unsigned slot=(unsigned)(index%NAME_PAGE);
+    if (index && !slot) {
+        qsort(list->names,NAME_PAGE,sizeof(raw_name),name_order);
+        if (name_io(c,list->names,NAME_PAGE,index-NAME_PAGE,1)) return -1;
+    }
+    memset(list->names[slot],0,sizeof(raw_name));
+    memcpy(list->names[slot],name,strlen(name));
+    return 0;
+}
+static void pack_name(directory_names *list,unsigned slot,const char *name,size_t bytes) {
+    char *dest=list->packed->text+list->used;
+    memcpy(dest,name,bytes);
+    list->packed->items[slot]=dest;
+    list->used+=bytes;
+}
+static int remember_name(importer *c,directory_names *list,const char *name,size_t bytes) {
+    if (list->count==NAME_PAGE) {
+        if (!c->pool) c->pool=malloc(sizeof(*c->pool));
+        list->packed=c->pool;
+        /* Even 256 maximum-length names fit inside the text pool. */
+        if (list->packed) for (unsigned i=0;i<NAME_PAGE;++i)
+            pack_name(list,i,list->names[i],strlen(list->names[i])+1);
+    }
+    if (list->packed) {
+        if (list->count<POOL_NAMES && bytes<=sizeof(list->packed->text)-list->used) {
+            pack_name(list,(unsigned)list->count,name,bytes);
+            return 0;
+        }
+        for (unsigned i=0;i<list->count;++i)
+            if (push_name(c,list,i,list->packed->items[i])) return -1;
+        list->packed=NULL;
+    }
+    return push_name(c,list,list->count,name);
+}
 static int list_directory(importer *c,int fd,directory_names *list) {
     int duplicate=openat(fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (duplicate<0) return fail(c,"io",errno);
     DIR *dir=fdopendir(duplicate);
     if (!dir) { int error=errno; close_fd(c,duplicate); return fail(c,"io",error); }
-    list->count=list->source=0;
-    unsigned used=0;
+    list->count=list->source=list->used=0;
+    list->packed=NULL;
     for (;;) {
         if (poll(c)) break;
         errno=0;
@@ -490,13 +535,7 @@ static int list_directory(importer *c,int fd,directory_names *list) {
         if (!strcmp(name,".") || !strcmp(name,"..")) continue;
         size_t n=strlen(name);
         if (!n || n>255 || strchr(name,'/')) { fail(c,"representation-limit",EOVERFLOW); break; }
-        if (used==NAME_PAGE) {
-            qsort(list->names,used,sizeof(raw_name),name_order);
-            if (name_io(c,list->names,used,list->count-used,1)) break;
-            used=0;
-        }
-        memset(list->names[used],0,sizeof(raw_name));
-        memcpy(list->names[used++],name,n);
+        if (remember_name(c,list,name,n+1)) break;
         list->count++;
     }
     if (closedir(dir)) {
@@ -505,6 +544,11 @@ static int list_directory(importer *c,int fd,directory_names *list) {
         fail(c,"io",error);
     }
     if (c->report->reason) return -1;
+    if (list->packed) {
+        qsort(list->packed->items,(size_t)list->count,sizeof(char *),packed_order);
+        return 0;
+    }
+    unsigned used=list->count ? (unsigned)((list->count-1)%NAME_PAGE)+1 : 0;
     qsort(list->names,used,sizeof(raw_name),name_order);
     if (list->count<=NAME_PAGE) return 0;
     if (name_io(c,list->names,used,list->count-used,1)) return -1;
@@ -513,15 +557,16 @@ static int list_directory(importer *c,int fd,directory_names *list) {
 /* Calls are sequential. Copy each name out before loading the next page. */
 static int listed_name(importer *c,directory_names *list,uint64_t at,raw_name previous) {
     if (poll(c)) return -1;
-    if (list->count>NAME_PAGE && !(at%NAME_PAGE)) {
+    if (!list->packed && list->count>NAME_PAGE && !(at%NAME_PAGE)) {
         uint64_t left=list->count-at;
         if (name_io(c,list->names,left<NAME_PAGE ? (unsigned)left : NAME_PAGE,list->source+at,0)) return -1;
     }
-    const char *name=list->names[at%NAME_PAGE];
-    if (!*name || !memchr(name,0,sizeof(raw_name)) || strchr(name,'/') ||
+    const char *name=list->packed ? list->packed->items[at] : list->names[at%NAME_PAGE];
+    size_t length=strnlen(name,sizeof(raw_name));
+    if (!length || length==sizeof(raw_name) || strchr(name,'/') ||
         !strcmp(name,".") || !strcmp(name,"..") || strcmp(name,previous)<=0)
         return fail(c,"source-changed",ESTALE);
-    memcpy(previous,name,sizeof(raw_name));
+    memcpy(previous,name,length+1);
     return 0;
 }
 static int read_target(importer *,const record *,char [4097],size_t *);
@@ -560,7 +605,9 @@ static int inventory(importer *c) {
                 uint64_t child_index=c->count++; c->current=child_index;
                 if (supported_stat(c,&child.captured)) { failed=1; break; }
                 failed=identity_capture(c,child_index,&child);
-                if (failed || put_record(c,child_index,&child)) { failed=1; break; }
+                /* The initial record also supports failure-path reporting.
+                 * Only a previously captured inode changes it here. */
+                if (failed || (child.first!=child_index && put_record(c,child_index,&child))) { failed=1; break; }
                 c->current=i;
             }
             r.child_count=c->count-r.child_start;
@@ -1122,6 +1169,7 @@ done:
     if (c.destination>=0 && report->creation_attempted) observe(&c);
     failure_path(&c);
     free(c.identities);
+    free(c.pool);
     close_fd(&c,c.inventory); close_fd(&c,c.values); close_fd(&c,c.ranges); close_fd(&c,c.names);
     close_fd(&c,c.root); close_fd(&c,c.destination); close_fd(&c,c.stage);
     if (report->reason || report->cleanup_error) report->candidate_complete=0;

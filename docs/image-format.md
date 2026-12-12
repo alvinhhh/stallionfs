@@ -1020,9 +1020,11 @@ and fresh timestamps. Source-root attributes belong to `/repo`.
 The importer uses descriptor-relative nofollow traversal and retained sequential
 scratch inventory. Each directory's children occupy one sorted interval in that
 inventory. Capture and both comparisons each enumerate the host directory once.
-The importer sorts up to 256 names in a 64 KiB buffer. Larger directories use
-external merges in the private name scratch file between xattr operations,
-with two 256-byte slots per name at peak. The reported scratch bound includes
+The importer sorts up to 256 names in a 64 KiB page. A shared, optional
+192 KiB pool can hold up to 4,096 names and 160 KiB of actual name bytes
+including terminators. If either bound is exceeded or the allocation fails,
+the same enumeration continues with external merges in the private name
+scratch file, with two 256-byte slots per name at peak. The reported scratch bound includes
 the larger of directory sort space and xattr name space. The two comparisons
 match each ordered name, identity and image inode, including aliases. A link
 component is looked up within its recorded parent's interval.
