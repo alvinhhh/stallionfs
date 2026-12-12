@@ -767,7 +767,9 @@ the one existing inode path, and one namespace. It does not publish a slot.
 Each existing cell covered by a write is read and authenticated, including a
 full-cell overwrite. If the entire overwritten interval is already visible and
 byte-identical, its mapping stays in place. Only changed mappings need raw
-appends, readbacks and extent edits. A write of zeros into a hole still creates
+appends, readbacks and extent edits. Only their first and last block numbers
+widen the pending batch, even for partially matching requests. A write of
+zeros into a hole still creates
 allocated data. A write that extends a cell's visible interval also goes through
 the ordinary edit path. A nonempty, entirely matching write updates the inode's
 modification and change times on metadata formats without widening the pending

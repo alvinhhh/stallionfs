@@ -447,7 +447,8 @@ class ImageCore(unittest.TestCase):
     def test_inventory_sorted_runs_order_errors_and_import_work_bounds(self):
         try:
             executable = self.base / 'inventory'
-            command = [*self.common, str(self.source / 'tests/image_inventory.c'),
+            command = [*self.common, '-DSFS_IMAGE_DIAGNOSTIC_TESTING=1',
+                       str(self.source / 'tests/image_inventory.c'),
                        str(self.source / 'filesystem/image.c'), '-o', str(executable)]
             result = _owned_command(command, cwd=None, timeout=60,
                                     stem=self.base / 'command-inventory-compile')

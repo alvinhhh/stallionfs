@@ -2565,12 +2565,10 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     if (!length) return result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out);
     sfs_timestamp operation_time = {0}; if (metadata_capable(h->current.minor)) { int error; e = clock_sample(&operation_time, &error); if (e) return result(h, e, SFS_PHASE_NONE, error, result_out); }
     uint64_t extent_count = n.attributes.extents;
-    uint64_t low = offset / CELL, high = (end - 1) / CELL, next_low = low, next_high = high; unsigned count = (unsigned)(high - low + 1);
+    uint64_t low = offset / CELL, high = (end - 1) / CELL; unsigned count = (unsigned)(high - low + 1);
     /* A timestamp-only batch has no shadowed mappings or dirty span. */
     int overlay = same && h->batch->extent.root >= 0;
     if (overlay) {
-        if (h->batch->low < next_low) next_low = h->batch->low;
-        if (h->batch->high > next_high) next_high = h->batch->high;
         a = arena_clone(h->batch->arena); if (!a) { e = SFS_NOMEM; goto failed; }
         ext = h->batch->extent; ext.arena = a; ext.reader = &r; ext.eof = n.e.size;
     }
@@ -2604,6 +2602,12 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
         arena_free(a); free(merge);
         result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out); if (result_out) result_out->coverage = SFS_COVERAGE_TOUCHED; return SFS_OK;
     }
+    /* The batch window describes dirty cells, independent of the caller's
+     * buffer boundaries. Do not charge an authenticated, unchanged edge. */
+    uint64_t dirty_low = changes ? low + changed[0] : 0;
+    uint64_t dirty_high = changes ? low + changed[changes-1] : 0;
+    uint64_t next_low = overlay && h->batch->low < dirty_low ? h->batch->low : dirty_low;
+    uint64_t next_high = overlay && h->batch->high > dirty_high ? h->batch->high : dirty_high;
     int rollover = h->batch && (!same || next_high - next_low >= 256);
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
     if (rollover) {
@@ -2622,7 +2626,7 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
         }
         if (changes) transition_height = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1;
         arena_free(a); a = NULL; e = flush_batch(&r, &late); if (e) goto failed;
-        e = target_get(&r, target, &n); if (e) goto failed; same = 0; next_low = low; next_high = high;
+        e = target_get(&r, target, &n); if (e) goto failed; same = 0; next_low = dirty_low; next_high = dirty_high;
     }
     if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
     candidate = calloc(1, sizeof(*candidate)); if (!candidate) { e = SFS_NOMEM; goto failed; }
@@ -2960,7 +2964,10 @@ failed:
 }
 enum sfs_status sfs_image_load_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length,
                                       size_t length, sfs_xattr_read_fn read_value, void *context, sfs_result *out) {
-    if (!read_value) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    if (!read_value) {
+        enum sfs_status e = ready(h, 1, 1, out);
+        return e ? e : result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    }
     return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, length, 0, read_value, context, out);
 }
 enum sfs_status sfs_image_set_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, const void *value, size_t length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, value, length, 0, NULL, NULL, result_out); }

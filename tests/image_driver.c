@@ -3324,6 +3324,7 @@ static void xattr_values(void) {
                 size_t got = 0; memset(out, 0xA5, n + 2);
                 XEXPECT(sfs_image_read_xattr(h, 0, 1, "range", 5, 9, out, n, &got, &r), fault ? SFS_IO : SFS_CORRUPT);
                 assert(hit == 1 && r.poisoned && got == 2*CELL-9 && !memcmp(out, value+9, got));
+                XEXPECT(sfs_image_load_xattr(h, 1, "range", 5, 0, NULL, NULL, &r), SFS_POISONED);
                 for (size_t i = got; i < n+2; ++i) assert(out[i] == 0xA5);
                 reset("", 0);
                 close_image(h);

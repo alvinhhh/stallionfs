@@ -1,6 +1,7 @@
 /* Paired offline image workloads. Instrument both the importer and image core. */
 #include "image.h"
 #include "_native_import.h"
+#include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <inttypes.h>
 #include <stdio.h>
@@ -92,6 +93,25 @@ static void compare(sfs_inode id, sfs_view view, const uint8_t *data, size_t siz
         get(id, view, pos, n);
         CHECK(!memcmp(buffer, data + pos, n));
     }
+}
+/* Hash actual bytes as they cross the timed API. Replay the same sequence
+ * against the source database after sampling RSS, before accepting a row. */
+static uint64_t random_trace(sfs_inode id, size_t size, const uint8_t *oracle,
+                             int inject_error, uint8_t digest[CC_SHA256_DIGEST_LENGTH]) {
+    CC_SHA256_CTX hash;
+    CC_SHA256_Init(&hash);
+    uint32_t x = 1;
+    for (unsigned i = 0; i < 8192; ++i) {
+        x = 1664525u * x + 1013904223u;
+        size_t position = (x % (size / BLOCK)) * BLOCK;
+        if (!oracle) {
+            get(id, 0, position, BLOCK);
+            if (inject_error && i == 4097) buffer[BLOCK-1] ^= 1;
+        }
+        CC_SHA256_Update(&hash, oracle ? oracle + position : buffer, BLOCK);
+    }
+    CC_SHA256_Final(digest, &hash);
+    return 8192 * BLOCK;
 }
 static void verify(void) {
     const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
@@ -220,6 +240,9 @@ int main(int argc, char **argv) {
     }
     size_t size;
     uint8_t *db = NULL;
+    uint8_t trace[CC_SHA256_DIGEST_LENGTH];
+    int inject = !strcmp(op, "wrong-random-byte");
+    int random_reads = inject || !strcmp(op, "random");
     int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");
     if (!strcmp(op, "seed")) {
         db = load(argv[4], &size);
@@ -256,13 +279,8 @@ int main(int argc, char **argv) {
     } else if (tree) {
         for (unsigned repeat = 0; repeat < 20; repeat++) scan();
         units = 20 * entries;
-    } else if (!strcmp(op, "random")) {
-        uint32_t x = 1;
-        for (unsigned i = 0; i < 8192; ++i) {
-            x = 1664525u * x + 1013904223u;
-            get(id, 0, (x % (size / BLOCK)) * BLOCK, BLOCK);
-            units += BLOCK;
-        }
+    } else if (random_reads) {
+        units = random_trace(id, size, NULL, inject, trace);
     } else if (sparse || !strcmp(op, "sequential")) {
         size_t end = sparse ? SPAN : size;
         for (unsigned repeat = 0; repeat < (sparse ? 4u : 8u); ++repeat)
@@ -296,6 +314,14 @@ int main(int argc, char **argv) {
         }
     } else {
         if (!db) db = load(argv[4], &size);
+        if (random_reads) {
+            uint8_t oracle[CC_SHA256_DIGEST_LENGTH];
+            CHECK(random_trace(id, size, db, 0, oracle) == units);
+            if (memcmp(trace, oracle, sizeof(oracle))) {
+                fprintf(stderr, "random read oracle mismatch\n");
+                return 2;
+            }
+        }
         compare(id, 0, db, size);
         if (change) {
             free(db);

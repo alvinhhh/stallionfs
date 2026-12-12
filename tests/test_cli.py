@@ -57,7 +57,7 @@ class NativeImageCLI(unittest.TestCase):
         importer = cls.artifacts / 'diagnostic-importer.o'
         cls.owned('diagnostic-importer', [*flags, '-Dsfs_image_verify=sfs_bridge_test_import_verify',
                     '-Dsfs_image_open_readonly=sfs_bridge_test_import_open', '-Dsfs_image_close=sfs_bridge_test_import_close',
-                    '-Dsfs_image_write=sfs_bridge_test_import_write', '-Dmalloc=sfs_bridge_test_import_malloc',
+                    '-Dsfs_image_load_sorted=sfs_bridge_test_import_load', '-Dmalloc=sfs_bridge_test_import_malloc',
                     '-Dpwrite=sfs_bridge_test_import_pwrite',
                     '-include', tests / 'native_image_bridge_hooks.h',
                     '-c', source / 'stallionfs/_native_import.c', '-o', importer])
@@ -731,6 +731,7 @@ for line in sys.stdin:
                 exception = type(error).__name__
                 result = json.loads(bytes(error.native_image_carrier['data']).split(b'\\0', 1)[0])
             print(json.dumps({'result': result, 'exception': exception,
+                              'hits': ctypes.CDLL(module_path).sfs_bridge_test_import_hit(),
                               'exists': (destination / 'image.sfs').exists()}))
         ''')
         cases = [('precreate-signal', 0, 0, 0), ('create-allocation', 7, 1, 0),
@@ -800,9 +801,17 @@ for line in sys.stdin:
                 if case == 'reopen-close': self.assertNotEqual(result['reopen_close']['status'], 0)
                 if case in ('creation-signal', 'import-signal'): self.assertEqual(observed['exception'], 'KeyboardInterrupt')
                 if case in ('import-signal', 'read-change'):
+                    self.assertEqual(observed['hits'], 1)
+                    self.assertEqual(result['reason'], 'verification-incomplete' if case == 'import-signal' else 'source-changed')
                     self.assertFalse(result['import_committed'])
-                    self.assertEqual(result['abort']['status'], 0)
-                    self.assertFalse(result['abort']['transaction_active'])
+                    self.assertIsNone(result['commit'])
+                    self.assertIsNone(result['anchor'])
+                    self.assertIsNone(result['abort'])  # The stream writer already discarded staging.
+                    self.assertEqual(result['original']['status'], 14)  # SFS_INCOMPLETE
+                    self.assertFalse(result['original']['transaction_active'])
+                    self.assertFalse(result['original']['poisoned'])
+                    self.assertEqual(result['close']['status'], 0)
+                    self.owned('import-reopen-' + case, [self.fixture, 'empty-created', self.base / case / 'owned'], 30)
                 if case in ('read-change', 'directory-change'):
                     self.assertEqual(result['reason'], 'source-changed')
                 if case == 'directory-change': self.assertTrue(result['import_committed'])

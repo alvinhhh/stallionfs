@@ -213,6 +213,15 @@ def compare(reference, scratch, repeats, suite):
     if suite in ('all', 'image'):
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
+        for role in roots:
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                image = Path(tmp) / 'image'
+                shutil.copyfile(seed / 'image', image)
+                image.chmod(0o600)
+                bad = subprocess.run([scratch / role, tmp, 'wrong-random-byte', tree, db, db],
+                                     capture_output=True, timeout=150)
+                if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', b'random read oracle mismatch\n'):
+                    raise ValueError(f'{role} did not reject incorrect random data')
     cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
              'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
     for case in cases[suite]:

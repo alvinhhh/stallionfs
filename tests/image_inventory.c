@@ -349,6 +349,8 @@ static void check_fork(void) {
     assert(sfs_image_create_metadata_version(directory, "stopped-fork", UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
     size_t calls = 0;
     assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_load_xattr(h, 1, name, strlen(name), 0, NULL, NULL, &r) == SFS_INVALID);
+    assert(r.transaction_active && !r.fence_attempted && !r.fence_succeeded);
     assert(sfs_image_load_xattr(h, 1, name, strlen(name), 2*CELL, fail_second_cell, &calls, &r) == SFS_INCOMPLETE);
     assert(calls == 2 && !r.transaction_active && !r.poisoned && r.generation == 1);
     assert(sfs_image_close(h, &r) == SFS_OK);
@@ -415,6 +417,56 @@ static void check_sorted_stream(void) {
         assert(sfs_image_close(h, &r) == SFS_OK);
     }
 }
+/* Each iteration has room for exactly two RAW cells, one extent leaf, one
+ * inode leaf, a namespace and a root. A spurious rollover cannot fit. */
+static void check_dirty_span(void) {
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_metadata_initial mode = {.mode=S_IFREG|0600, .uid=geteuid(), .gid=getegid()};
+    sfs_result r;
+    sfs_image *h = NULL;
+    sfs_inode id;
+    assert(sfs_image_create_metadata_version(directory, "edges", UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_add_metadata(h, 1, "cells", 5, SFS_FILE, &mode, &id, &r) == SFS_OK);
+    unsigned char a[8192], b[8192], observed[8192];
+    memset(a, 1, sizeof(a)); memset(b, 2, sizeof(b));
+    assert(sfs_image_write(h, id, 0, a, sizeof(a), &r) == SFS_OK);
+    assert(sfs_image_write(h, id, 255*CELL, b, sizeof(b), &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK);
+    for (int pass = 0; pass < 5; ++pass) {
+        uint64_t limit = r.physical_end + 6 * CELL;
+        sfs_image_diagnostic_capacity(h, limit);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        /* Also exercise a pending timestamp-only update at the opposite edge. */
+        assert(sfs_image_write(h, id, 0, a, CELL, &r) == SFS_OK);
+        if (pass < 3) {
+            ++a[0]; ++b[0];
+            if (pass == 2) assert(sfs_image_write(h, id, 255*CELL, b, sizeof(b), &r) == SFS_OK);
+            assert(sfs_image_write(h, id, 0, a, CELL, &r) == SFS_OK);
+            if (pass < 2) assert(sfs_image_write(h, id, 255*CELL, b, pass ? sizeof(b) : CELL, &r) == SFS_OK);
+        } else {
+            ++a[CELL]; ++b[CELL];
+            if (pass == 4) assert(sfs_image_write(h, id, 0, a, sizeof(a), &r) == SFS_OK);
+            assert(sfs_image_write(h, id, 256*CELL, b+CELL, CELL, &r) == SFS_OK);
+            if (pass == 3) assert(sfs_image_write(h, id, 0, a, sizeof(a), &r) == SFS_OK);
+        }
+        assert(sfs_image_commit(h, &r) == SFS_OK && r.physical_end == limit);
+        assert(r.fence_attempted == 3 && r.fence_succeeded == 3);
+        assert(sfs_image_load_xattr(h, 1, "a", 1, 0, NULL, NULL, &r) == SFS_STATE);
+        assert(!r.fence_attempted && !r.fence_succeeded && !r.transaction_active);
+        size_t count;
+        assert(sfs_image_read(h, 0, id, 0, observed, sizeof(a), &count, &r) == SFS_OK);
+        assert(count == sizeof(a) && !memcmp(observed, a, count));
+        assert(sfs_image_read(h, 0, id, 255*CELL, observed, sizeof(b), &count, &r) == SFS_OK);
+        assert(count == sizeof(b) && !memcmp(observed, b, count));
+    }
+    assert(sfs_image_close(h, &r) == SFS_OK);
+    assert(sfs_image_open_readonly(directory, "edges", &h, &r) == SFS_OK && r.generation == 7);
+    assert(sfs_image_close(h, &r) == SFS_OK);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
     check_runs();
@@ -422,6 +474,7 @@ int main(int argc, char **argv) {
     complete_import();
     check_sorted_stream();
     check_fork();
+    check_dirty_span();
     puts("PASS inventory");
     return 0;
 }
