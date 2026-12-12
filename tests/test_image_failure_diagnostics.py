@@ -3921,10 +3921,9 @@ class DiagnosticTests(unittest.TestCase):
         with patch.object(self.reporter, '_capture', side_effect=self.mapping_capture()) as capture:
             self.reporter.report(self.args, OSError('resource busy'), self.scope())
         self.assertEqual(capture.call_count, 3)
-        command = capture.call_args_list[-1].args[0]
-        self.assertEqual(command[-4:], ['--', str(self.image), '/dev/disk999', '/dev/rdisk999'])
-        self.assertNotIn('+f', command)
-        self.assertNotIn(str(self.point), command)
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), '/dev/disk999', '/dev/rdisk999'])
         event = self.events()[-1]
         self.assertEqual(event['returncode'], 1)
         self.assertIn('p10', event['stdout'])
@@ -3979,9 +3978,9 @@ class DiagnosticTests(unittest.TestCase):
             self.reporter.report(self.args, OSError('busy'), self.scope(), operation)
         self.assertEqual([c.args[0][0] for c in capture.call_args_list],
                          ['/usr/bin/hdiutil', sys.executable, '/usr/sbin/lsof', '/usr/bin/hdiutil'])
-        argv = capture.call_args_list[2].args[0]
-        self.assertEqual(argv[argv.index('--') + 1:],
-                         [str(self.image), *devices, '/dev/rdisk999', '/dev/rdisk8s1'])
+        self.assertEqual(capture.call_args_list[2].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), *devices, '/dev/rdisk999', '/dev/rdisk8s1'])
         events = self.events()
         self.assertEqual([e['phase'] for e in events if e['kind'] == 'lsof'], ['before'])
         self.assertEqual((events[-1]['phase'], events[-1]['reason']), ('after', 'ambiguous attachment ownership'))
@@ -4018,8 +4017,9 @@ class DiagnosticTests(unittest.TestCase):
             self.reporter.before((*self.args[:2], None), self.scope())
         self.assertEqual([c.args[0][0] for c in capture.call_args_list],
                          ['/usr/bin/hdiutil', sys.executable, '/usr/sbin/lsof'])
-        argv = capture.call_args_list[-1].args[0]
-        self.assertEqual(argv[argv.index('--') + 1:], [str(self.image), '/dev/disk999', '/dev/rdisk999'])
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), '/dev/disk999', '/dev/rdisk999'])
         self.assertEqual(self.events()[-1]['kind'], 'lsof')
         for unrelated in (str(alias), str(peer), '/dev/disk777'):
             self.assertNotIn(unrelated, json.dumps(self.events()))
@@ -4054,6 +4054,35 @@ class DiagnosticTests(unittest.TestCase):
                                       ('after', 'failure'), ('after', 'unavailable')])
                 finally:
                     collector.close()
+
+    def test_invalid_attachment_plist_omits_parser_text_and_holder_queries(self):
+        payloads = (
+            b'<plist><dict><key>images</key><array/><key>owner-uid</key>'
+            b'<integer>ForeignVolumeLabel</integer></dict></plist>',
+            b'<plist><array><string>ForeignVolumeLabel</string></array></plist>',
+        )
+        for index, payload in enumerate(payloads):
+            with self.subTest(index=index):
+                collector = diagnostics.Diagnostics(self.base / f'invalid-plist-{index}')
+                self.addCleanup(collector.close)
+                with patch.object(collector, '_capture', return_value=captured(payload)) as capture:
+                    operation = collector.before((*self.args[:2], None), self.scope())
+                    collector.report(self.args, OSError('busy'), self.scope(), operation)
+                    collector.report(('/usr/bin/hdiutil', 'create', self.image), OSError('failed'), self.scope())
+                self.assertEqual([c.args[0] for c in capture.call_args_list],
+                                 [['/usr/bin/hdiutil', 'info', '-plist']] * 3)
+                report = (collector.directory / diagnostics.REPORT).read_text()
+                self.assertNotIn('ForeignVolumeLabel', report)
+                events = [json.loads(line) for line in report.splitlines()]
+                self.assertEqual([(e['phase'], e['kind']) for e in events],
+                                 [('before', 'observation'), ('before', 'unavailable'),
+                                  ('after', 'failure'), ('after', 'unavailable'),
+                                  ('after', 'failure'), ('after', 'unavailable')])
+                self.assertEqual([e['operation'] for e in events if 'operation' in e],
+                                 ['eject', 'eject', 'create'])
+                self.assertEqual([e['reason'] for e in events if e['kind'] == 'unavailable'],
+                                 ['invalid attachment inventory'] * 3)
+                self.assertTrue(diagnostics.artifact_available(collector.directory))
 
     def test_unlisted_sibling_mount_or_malformed_mount_inventory_blocks_holder_query(self):
         for native in ([{'device': '/dev/disk999s2', 'path': '/Volumes/foreign'}],
@@ -4112,13 +4141,12 @@ class DiagnosticTests(unittest.TestCase):
                         patch.object(diagnostics.os, 'stat', side_effect=device_stat):
                     self.reporter.report(('/usr/sbin/diskutil', 'eject', devices[0]), OSError('busy'), self.scope())
                 self.assertEqual(capture.call_count, 4 if mounted else 3)
-                command = capture.call_args_list[2].args[0]
-                self.assertEqual(command[command.index('--'):], ['--', str(self.image), *devices,
-                    '/dev/rdisk2', '/dev/rdisk2s1', '/dev/rdisk3', '/dev/rdisk3s1'])
+                self.assertEqual(capture.call_args_list[2].args[0],
+                                 ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--', str(self.image),
+                                  *devices, '/dev/rdisk2', '/dev/rdisk2s1', '/dev/rdisk3', '/dev/rdisk3s1'])
                 if mounted:
-                    self.assertEqual(capture.call_args_list[3].args[0][-3:], ['+f', '--', str(self.point)])
-                else:
-                    self.assertNotIn('+f', capture.call_args_list[-1].args[0])
+                    self.assertEqual(capture.call_args_list[3].args[0],
+                                     ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '+f', '--', str(self.point)])
                 mapping = [e for e in self.events() if e['kind'] == 'mapping'][-1]
                 self.assertEqual(mapping['devices'], devices)
                 self.assertEqual(mapping['mountpoint_matches'], mounted)
@@ -4134,7 +4162,9 @@ class DiagnosticTests(unittest.TestCase):
             self.reporter.report(self.args, OSError('busy'), self.scope(stage='cleanup'))
         self.assertEqual(capture.call_count, 3)
         mounted.assert_not_called()
-        self.assertNotIn('+f', capture.call_args_list[-1].args[0])
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--', str(self.image),
+                          '/dev/disk999', '/dev/disk999s1', '/dev/rdisk999', '/dev/rdisk999s1'])
         failure, mapping = self.events()[:2]
         self.assertEqual(failure['stage'], 'cleanup')
         self.assertEqual(failure['workspace'], 'a' * 32)
@@ -4203,7 +4233,10 @@ class DiagnosticTests(unittest.TestCase):
                 patch.object(diagnostics.os.path, 'ismount', return_value=True), patch.object(diagnostics.os, 'stat', side_effect=device_stat):
             self.reporter.report(self.args, OSError('busy'), self.scope())
         self.assertEqual(capture.call_count, 2)
-        self.assertEqual(capture.call_args_list[-1].args[0][-3:], ['+f', '--', str(self.point)])
+        self.assertEqual([c.args[0] for c in capture.call_args_list],
+                         [['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                           str(self.image), '/dev/disk999', '/dev/rdisk999'],
+                          ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '+f', '--', str(self.point)]])
 
     def test_interrupts_do_not_start_diagnostics(self):
         for error in (KeyboardInterrupt(), SystemExit(2)):

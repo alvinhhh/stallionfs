@@ -894,7 +894,12 @@ class Diagnostics:
             raise ValueError("attachment observation incomplete" + (": " + value["cleanup_error"] if value.get("cleanup_error") else ""))
         from stallionfs.images import _disk_family, _disk_families
 
-        records = plistlib.loads(value['stdout']).get('images')
+        try:
+            inventory = plistlib.loads(value['stdout'])
+        except Exception:
+            # Parser errors can include values from unrelated attachments.
+            raise ValueError("invalid attachment inventory") from None
+        records = inventory.get('images') if isinstance(inventory, dict) else None
         if not isinstance(records, list):
             raise ValueError("invalid attachment inventory")
         claims = []
@@ -1200,14 +1205,15 @@ class Diagnostics:
                 self._emit(deadline, 'unavailable', reason='backing identity changed between operation observations')
             if point != expected_point:
                 self._emit(deadline, 'unavailable', reason='expected/observed mountpoint mismatch; filesystem lsof omitted')
-            # Exact backing/device queries remain useful when detached or remapped.
+            # Without -f, a mounted block device can select its entire filesystem.
             # Only the caller's expected, independently observed mount can scope +f.
             point = point if matches else None
             raw_devices = self._raw_devices(devices)
-            queries = [([], [image, *devices, *raw_devices])]
+            queries = [('-f', [image, *devices, *raw_devices])]
             if point is not None:
-                queries.append((['+f'], [point]))
-            for options, names in queries:
+                queries.append(('+f', [point]))
+            for file_mode, names in queries:
+                filesystem_query = file_mode == '+f'
                 try:
                     current = _private(Path(image))
                 except (OSError, ValueError):
@@ -1216,11 +1222,11 @@ class Diagnostics:
                 if (current.st_dev, current.st_ino) != identity:
                     self._emit(deadline, 'unavailable', reason='backing identity changed before holder observation')
                     break
-                if options and (not os.path.ismount(point) or not stat.S_ISBLK(os.stat(volume).st_mode) or
-                                os.stat(point).st_dev != os.stat(volume).st_rdev):
+                if filesystem_query and (not os.path.ismount(point) or not stat.S_ISBLK(os.stat(volume).st_mode) or
+                                         os.stat(point).st_dev != os.stat(volume).st_rdev):
                     self._emit(deadline, 'unavailable', reason='mount changed; filesystem lsof omitted')
                     break
-                value = self._capture(['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', *options, '--', *names], deadline)
+                value = self._capture(['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', file_mode, '--', *names], deadline)
                 raw_lines = value.pop('stdout').decode(errors='replace').splitlines()
                 lines = []
                 display_truncated = False
@@ -1242,7 +1248,7 @@ class Diagnostics:
                     after_identity = (after.st_dev, after.st_ino)
                 except (OSError, ValueError):
                     after_identity = (None, None)
-                identity_status = self._holder_identity(raw_lines, None if options else image, identity)
+                identity_status = self._holder_identity(raw_lines, None if filesystem_query else image, identity)
                 if after_identity == (None, None):
                     identity_status = 'unavailable'
                 elif after_identity != identity:
