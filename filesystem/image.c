@@ -3362,6 +3362,108 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
 failed:
     free(builder); arena_free(a); return mutation_failure(h, e, r.phase, r.error, late, result_out);
 }
+/* A fresh import has no prior visible value for any of these names. Prepare
+ * the exact tree shape in one overlay. Only the fixed-width references and
+ * owner ctime change after admission. No partial group enters staged.ns. */
+enum sfs_status sfs_image_load_tags(sfs_image *h, sfs_inode id, const sfs_load_tag *items, size_t count, sfs_result *out) {
+    _Static_assert(SFS_LOAD_TAGS <= RAW_RUN, "one data run per group");
+    enum sfs_status e = ready(h, 1, 1, out);
+    if (e) return e;
+    if (h->current.minor != 6 || h->current.generation != 1 || h->batch || h->pins)
+        return result(h, SFS_STATE, SFS_PHASE_NONE, 0, out);
+    if (!items || !count || count > SFS_LOAD_TAGS) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    for (size_t i = 0; i < count; ++i) {
+        const sfs_load_tag *tag = items+i;
+        if (!valid_xattr_name(tag->name, tag->name_length) || tag->size > sizeof(tag->bytes))
+            return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+        if (tag->size > SFS_FILE_MAX)
+            return mutation_failure(h, SFS_LIMIT, SFS_PHASE_ADMISSION, 0, 0, out);
+        for (size_t j = 0; j < i; ++j)
+            if (items[j].name_length == tag->name_length && !memcmp(items[j].name, tag->name, tag->name_length))
+                return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    }
+    e = mutation_start(h, out); if (e) return e;
+    reader r = current_reader(h, 1);
+    namespace ns = h->staged.ns;
+    node owner;
+    e = target_get(&r, (mutation_target){id, NULL}, &owner);
+    if (e) return mutation_failure(h, e, r.phase, r.error, 0, out);
+    arena *a = arena_new(h, 0);
+    if (!a) return mutation_failure(h, SFS_NOMEM, SFS_PHASE_NONE, 0, 0, out);
+    tree inodes = make_tree(a, &r, ns.inodes, MAP_INODE, 0, ns.next_inode, ns.name_count);
+    tree attrs = make_tree(a, &r, ns.xattrs, MAP_XATTR, 0, ns.next_inode, UINT64_MAX);
+    tree extents[SFS_LOAD_TAGS];
+    uint8_t row[MAX_ROW], data[SFS_LOAD_TAGS * CELL] = {0};
+    reference raw[SFS_LOAD_TAGS];
+    unsigned used = 0;
+    int late = 0;
+    for (size_t i = 0; i < count; ++i) {
+        const sfs_load_tag *tag = items+i;
+        reference extent = {0};
+        if (tag->size) {
+            memcpy(data + used++ * CELL, tag->bytes, tag->size);
+            extents[i] = make_tree(a, &r, (reference){0}, MAP_EXTENT, id, UINT64_MAX, tag->size);
+            memset(row, 0, 72);
+            put16(row + 64, (unsigned)tag->size);
+            e = tree_put(&extents[i], row);
+            if (e) goto failed;
+            extent = (reference){.type=INDEX, .length=CELL};
+        }
+        encode_xattr(row, id, tag->name, tag->name_length, tag->size, extent);
+        e = tree_put(&attrs, row);
+        if (e) goto failed;
+    }
+    if (id != SFS_ROOT_INODE) {
+        encode_node(row, &owner, h->current.minor);
+        e = tree_put(&inodes, row);
+        if (e) goto failed;
+    }
+    /* Each nonempty value needs one data cell and one extent leaf. Leave
+     * one cell for the commit root beyond this group's namespace. */
+    uint64_t remaining = 2 * used + pending_cells(&attrs) + pending_cells(&inodes) + 1;
+    if (!reserve_cells(h, remaining + 1)) { e = SFS_LIMIT; goto failed; }
+    int clock_error;
+    e = clock_sample(&owner.attributes.change, &clock_error);
+    if (e) { arena_free(a); return result(h, e, SFS_PHASE_NONE, clock_error, out); }
+    if (id == SFS_ROOT_INODE) ns.attributes = owner.attributes;
+    else {
+        encode_node(row, &owner, h->current.minor);
+        e = tree_put(&inodes, row);
+        if (e) goto failed;
+    }
+    late = 1; r.phase = SFS_PHASE_RECORDS;
+    if (used) e = append_run(h, RAW, data, used, raw, &remaining, NULL);
+    unsigned next = 0;
+    for (size_t i = 0; !e && i < count; ++i) {
+        const sfs_load_tag *tag = items+i;
+        if (!tag->size) continue;
+        memset(row, 0, 72);
+        encode_ref(row + 8, &raw[next++]);
+        put16(row + 64, (unsigned)tag->size);
+        reference extent;
+        e = tree_put(&extents[i], row);
+        if (!e) e = seal_tree(&extents[i], &extent, &remaining);
+        if (!e) {
+            encode_xattr(row, id, tag->name, tag->name_length, tag->size, extent);
+            e = tree_put(&attrs, row);
+        }
+    }
+    if (!e) e = seal_tree(&attrs, &ns.xattrs, &remaining);
+    if (!e) e = seal_tree(&inodes, &ns.inodes, &remaining);
+    if (!e) e = write_namespace(h, &ns, &remaining);
+    if (e == SFS_IO) r.error = errno;
+    if (e) goto failed;
+    if (remaining || next != used) { e = SFS_CORRUPT; goto failed; }
+    arena_free(a);
+    h->staged.ns = ns;
+    result(h, SFS_OK, SFS_PHASE_NONE, 0, out);
+    if (out) out->coverage = SFS_COVERAGE_TOUCHED;
+    return SFS_OK;
+failed:
+    arena_free(a);
+    return mutation_failure(h, e, r.phase, r.error, late, out);
+}
+
 enum sfs_status sfs_image_load_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length,
                                       size_t length, sfs_xattr_read_fn read_value, void *context, sfs_result *out) {
     if (!read_value) {

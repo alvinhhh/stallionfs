@@ -17,24 +17,37 @@
 #define NONE UINT64_MAX
 /* These are private scratch records, never an image or recovery format.
  * Inventory and payloads remain disk-backed. Identity lookup uses O(unique
- * inodes) auxiliary RAM: 32-byte slots at at most half occupancy, with both
+ * inodes) auxiliary RAM: 16-byte slots at up to two-thirds occupancy, with both
  * tables resident while growing. Directory enumeration remains constant RAM. */
 typedef struct {
     struct stat captured;
-    uint64_t parent, depth, first, inode, attributes, attributes_end, ranges, range_count;
+    uint64_t parent;
+    union { uint64_t depth, next_alias; };
+    uint64_t first, inode, attributes, attributes_end;
+    union {
+        struct { uint64_t ranges, range_count; };
+        struct { uint64_t child_start, child_count; };
+    };
     uint32_t length;
     char name[256];
 } record;
 typedef struct { uint64_t start, end; } range;
 typedef struct { uint64_t length; uint32_t name_length; } attribute;
-typedef struct { uint64_t device, inode, earliest_plus_one, count; } identity_slot;
+/* All records belong to one admitted device. The index is needed only
+ * during capture, the link count only during the subsequent reverse pass. */
+typedef struct { uint64_t inode, state; } identity_slot;
+_Static_assert(sizeof(identity_slot)==16, "import identity slot");
+#define COUNTING_LINKS (UINT64_C(1)<<63)
 typedef struct {
     const sfs_import_options *options;
     sfs_import_report *report;
     int root, destination, stage, inventory, values, ranges, names;
-    uint64_t count, value_end, range_end, current;
+    uint64_t count, value_end, range_end, current, directory_scratch;
     identity_slot *identities;
     size_t identity_capacity, identity_used;
+    uint64_t unique;
+    int has_attributes;
+    struct name_pool *pool;
     sfs_image *image;
 } importer;
 
@@ -88,11 +101,12 @@ static uint64_t identity_hash(uint64_t device, uint64_t inode) {
     return key^(key>>31);
 }
 static identity_slot *identity_find(importer *c,identity_slot *table,size_t capacity,uint64_t device,uint64_t inode) {
+    if (device!=c->options->source_identity[0]) { fail(c,"unsafe-path",EXDEV); return NULL; }
     size_t at=(size_t)identity_hash(device,inode)&(capacity-1);
     for (size_t probes=0;probes<capacity;probes++,at=(at+1)&(capacity-1)) {
         if (poll(c)) return NULL;
         identity_slot *slot=&table[at];
-        if (!slot->earliest_plus_one || (slot->device==device && slot->inode==inode)) return slot;
+        if (!slot->state || slot->inode==inode) return slot;
     }
     fail(c,"representation-limit",EOVERFLOW); return NULL;
 }
@@ -106,8 +120,8 @@ static int identity_grow(importer *c) {
     for (size_t i=0;i<c->identity_capacity;i++) {
         if (poll(c)) { free(table); return -1; }
         identity_slot *old=&c->identities[i];
-        if (!old->earliest_plus_one) continue;
-        identity_slot *slot=identity_find(c,table,capacity,old->device,old->inode);
+        if (!old->state) continue;
+        identity_slot *slot=identity_find(c,table,capacity,c->options->source_identity[0],old->inode);
         if (!slot) { free(table); return -1; }
         *slot=*old;
     }
@@ -119,21 +133,57 @@ static int identity_capture(importer *c,uint64_t index,record *r) {
     uint64_t device=(uint64_t)r->captured.st_dev,inode=(uint64_t)r->captured.st_ino;
     identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,device,inode);
     if (!slot) return -1;
-    if (!slot->earliest_plus_one) {
-        if (c->identity_used>=c->identity_capacity/2) {
+    if (!slot->state) {
+        if (c->identity_used>=c->identity_capacity*2/3) {
             if (identity_grow(c)) return -1;
             slot=identity_find(c,c->identities,c->identity_capacity,device,inode);
             if (!slot) return -1;
         }
-        if (index==UINT64_MAX) return fail(c,"representation-limit",EOVERFLOW);
-        *slot=(identity_slot){.device=device,.inode=inode,.earliest_plus_one=index+1,.count=1};
+        if (index>INT64_MAX/sizeof(*r)) return fail(c,"representation-limit",EOVERFLOW);
+        *slot=(identity_slot){.inode=inode,.state=index+1};
         c->identity_used++; return 0;
     }
     record first;
-    if (get_record(c,slot->earliest_plus_one-1,&first)) return -1;
+    if (get_record(c,slot->state-1,&first)) return -1;
     if (S_ISDIR(r->captured.st_mode) || !stable_stat(&first.captured,&r->captured)) return fail(c,"source-changed",ESTALE);
-    if (slot->count==UINT64_MAX) return fail(c,"representation-limit",EOVERFLOW);
-    slot->count++; r->first=first.first; r->captured.st_atimespec=first.captured.st_atimespec;
+    r->first=first.first; r->captured.st_atimespec=first.captured.st_atimespec;
+    return 0;
+}
+/* First records precede every alias. Walk back to each first record so the
+ * last comparison has the complete group count. The signed inventory byte
+ * limit leaves the top bit free in both record indices and counts. */
+static int reconcile_links(importer *c) {
+    size_t pending=c->identity_used;
+    uint64_t mismatch=NONE;
+    for (uint64_t i=c->count;i;) {
+        c->current=--i;
+        record r;
+        if (get_record(c,i,&r)) return -1;
+        c->report->parent_steps=sfs_import_budget_add(c->report->parent_steps,r.depth,&c->report->budget_saturated);
+        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,
+                                         (uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
+        if (!slot) return -1;
+        if (!slot->state || slot->state==NONE || r.first>i) return fail(c,"source-changed",ESTALE);
+        if (!(slot->state&COUNTING_LINKS)) {
+            if (slot->state!=r.first+1) return fail(c,"source-changed",ESTALE);
+            slot->state=COUNTING_LINKS;
+        }
+        slot->state++;
+        if (r.first==i) {
+            uint64_t count=slot->state-COUNTING_LINKS;
+            if (S_ISDIR(r.captured.st_mode)) {
+                if (count!=1) return fail(c,"source-changed",ESTALE);
+            } else if (count!=(uint64_t)r.captured.st_nlink) mismatch=i;
+            slot->state=NONE;
+            pending--;
+        }
+    }
+    if (pending) return fail(c,"source-changed",ESTALE);
+    /* Preserve the forward scan's earliest failing path. */
+    if (mismatch!=NONE) {
+        c->current=mismatch;
+        return fail(c,"external-hardlink",ENOTSUP);
+    }
     return 0;
 }
 static int close_fd(importer *c, int fd) {
@@ -179,14 +229,29 @@ static int open_record(importer *c, uint64_t target) {
     if (fd < 0) { fail(c,"io",errno); return -1; }
     record r;
     if (get_record(c,0,&r) || check_fd(c,fd,&r)) goto failed;
-    uint64_t current=0;
-    while (current != target) {
-        uint64_t child=target, steps=0;
-        for (;;) {
-            if (get_record(c,child,&r)) goto failed;
-            if (r.parent == current) break;
-            if (r.parent >= child || ++steps > c->count) { fail(c,"source-changed",ESTALE); goto failed; }
-            child=r.parent;
+    /* Push each component once on ascent, then pop in forward path order.
+     * No name enumeration or attribute mapping is active during a reopen.
+     * Borrow their scratch file only for stretches deeper than the stack. */
+    enum { SEGMENT = 128 };
+    uint64_t path[SEGMENT], saved=0, current=0;
+    unsigned used=0;
+    for (uint64_t child=target;child;child=r.parent) {
+        if (used==SEGMENT) {
+            if (transfer(c,c->names,path,sizeof(path),saved,1)) goto failed;
+            saved+=sizeof(path);
+            if (saved>c->directory_scratch) c->directory_scratch=saved;
+            used=0;
+        }
+        if (get_record(c,child,&r)) goto failed;
+        if (r.parent>=child) { fail(c,"source-changed",ESTALE); goto failed; }
+        path[used++]=child;
+    }
+    while (used) {
+        uint64_t child=path[--used];
+        if (current && get_record(c,child,&r)) goto failed;
+        if (child<=current || child>target || r.parent!=current ||
+            (child==target)!=(used==0 && saved==0) || (child!=target && !S_ISDIR(r.captured.st_mode))) {
+            fail(c,"source-changed",ESTALE); goto failed;
         }
         struct stat named;
         if (fstatat(fd,r.name,&named,AT_SYMLINK_NOFOLLOW)) { fail(c,"io",errno); goto failed; }
@@ -200,6 +265,11 @@ static int open_record(importer *c, uint64_t target) {
         if (close_fd(c,fd)) failed=1;
         if (failed) { close_fd(c,next); return -1; }
         fd=next; current=child;
+        if (!used && saved) {
+            saved-=sizeof(path);
+            if (transfer(c,c->names,path,sizeof(path),saved,0)) goto failed;
+            used=SEGMENT;
+        }
     }
     return fd;
 failed:
@@ -237,16 +307,156 @@ static int names_digest(importer *c,const char *names,size_t length,unsigned cha
     while (length) { if (poll(c)) return -1; CC_LONG n=length>65536 ? 65536 : (CC_LONG)length; CC_SHA256_Update(&hash,names,n); names+=n; length-=n; }
     CC_SHA256_Final(out,&hash); return 0;
 }
-static int attributes(importer *c,int fd,record *r,int capture,int importing) {
+/* Only the Darwin resource fork admits positioned xattr reads. Keep one
+ * window for the current source bytes. During comparison the scratch read
+ * is bounded by the same window and every byte must agree before use. */
+enum { FORK_WINDOW = 65536, ATTRIBUTE_RUN = 256 };
+enum attribute_pass { VALUE_CAPTURE, VALUE_RECHECK, VALUE_LOAD, VALUE_COMPARE };
+typedef struct { const char *name; size_t length; uint64_t size; } expected_attribute;
+
+static int core(importer *c,enum sfs_status status);
+static int verify_attribute_names(importer *,const record *,expected_attribute *,size_t);
+
+/* Compare the same source window with both the retained bytes and the
+ * committed image. Reuse the scratch buffer only after its bytes match. */
+static int check_value(importer *c,sfs_inode id,const char *name,size_t n,
+                       uint64_t saved,size_t pos,const unsigned char *source,
+                       unsigned char *scratch,size_t count,int comparing) {
+    if (transfer(c,c->values,scratch,count,saved+pos,0)) return -1;
+    if (memcmp(source,scratch,count)) return fail(c,"source-changed",ESTALE);
+    if (comparing) {
+        size_t got=0;
+        enum sfs_status status=sfs_image_read_xattr(c->image,0,id,name,n,pos,scratch,count,
+                                                    &got,&c->report->original);
+        if (status==SFS_NOT_FOUND) return fail(c,"verification-mismatch",EIO);
+        if (core(c,status)) return -1;
+        if (got!=count || memcmp(source,scratch,count)) return fail(c,"verification-mismatch",EIO);
+    }
+    return 0;
+}
+typedef struct {
+    importer *c;
+    int fd;
+    const char *name;
+    size_t length, start, available, name_length;
+    uint64_t saved;
+    sfs_inode id;
+    unsigned char *bytes;
+} fork_reader;
+static int fork_read(fork_reader *f,size_t pos,enum attribute_pass pass) {
+    importer *c=f->c;
+    unsigned char previous[FORK_WINDOW];
+    if (poll(c)) return -1;
+    size_t count=f->length-pos;
+    if (count>FORK_WINDOW) count=FORK_WINDOW;
+    ssize_t n=fgetxattr(f->fd,f->name,f->bytes,count,(uint32_t)pos,XATTR_SHOWCOMPRESSION);
+    if (n!=(ssize_t)count) return fail(c,"source-changed",n<0 ? errno : ESTALE);
+    if (pass==VALUE_CAPTURE) {
+        if (transfer(c,c->values,f->bytes,count,f->saved+pos,1)) return -1;
+    } else if (check_value(c,f->id,f->name,f->name_length,f->saved,pos,f->bytes,
+                           previous,count,pass==VALUE_COMPARE)) return -1;
+    f->start=pos; f->available=count;
+    return 0;
+}
+static int fork_cell(void *context,size_t pos,uint8_t *data,size_t length) {
+    fork_reader *f=context;
+    if (pos==f->start+f->available && fork_read(f,pos,VALUE_LOAD)) return -1;
+    if (pos<f->start || pos>f->start+f->available || length>f->start+f->available-pos)
+        return fail(f->c,"verification-mismatch",EIO);
+    memcpy(data,f->bytes+(pos-f->start),length);
+    return 0;
+}
+typedef struct {
+    sfs_load_tag items[SFS_LOAD_TAGS];
+    size_t count;
+} tag_buffer;
+static int flush_tags(importer *c,const record *r,tag_buffer *tags) {
+    if (!tags->count) return 0;
+    enum sfs_status status=sfs_image_load_tags(c->image,r->inode,tags->items,tags->count,&c->report->original);
+    tags->count=0;
+    return core(c,status);
+}
+static int attribute_value(importer *c,int fd,const record *r,const char *name,size_t n,
+                           uint64_t offset,size_t size,enum attribute_pass pass,tag_buffer *tags) {
+    int capture=pass==VALUE_CAPTURE, importing=pass==VALUE_LOAD;
+    if (importing && size>SFS_LOAD_TAG_BYTES && flush_tags(c,r,tags)) return -1;
+    int positioned=0;
+    if (size>FORK_WINDOW && size-1<=UINT32_MAX && !strcmp(name,"com.apple.ResourceFork")) {
+        unsigned char tail;
+        ssize_t probe=fgetxattr(fd,name,&tail,1,(uint32_t)(size-1),XATTR_SHOWCOMPRESSION);
+        if (probe==1) positioned=1;
+        else if (probe>=0 || (errno!=ERANGE && errno!=EINVAL && errno!=ENOTSUP))
+            return fail(c,"source-changed",probe<0 ? errno : ESTALE);
+    }
+    size_t capacity=positioned ? FORK_WINDOW : size;
+    unsigned char *value=malloc(capacity ? capacity : 1);
+    if (!value) return fail(c,"io",ENOMEM);
+    if (capacity>c->report->xattr_memory_high_water) c->report->xattr_memory_high_water=capacity;
+    int failed=0;
+    if (positioned) {
+        fork_reader f={.c=c,.fd=fd,.name=name,.name_length=n,.length=size,
+                       .saved=offset,.bytes=value,.id=r->inode};
+        if (importing) {
+            if (sfs_image_load_xattr(c->image,r->inode,name,n,size,fork_cell,&f,&c->report->original)!=SFS_OK)
+                failed=fail(c,"core",0);
+        } else {
+            for (size_t pos=0;pos<size;pos+=f.available)
+                if (fork_read(&f,pos,pass)) { failed=1; break; }
+        }
+        if (!failed) {
+            ssize_t current=fgetxattr(fd,name,NULL,0,0,XATTR_SHOWCOMPRESSION);
+            if (current!=(ssize_t)size) failed=fail(c,"source-changed",current<0 ? errno : ESTALE);
+        }
+    } else {
+        ssize_t got=fgetxattr(fd,name,value,size,0,XATTR_SHOWCOMPRESSION);
+        if (got!=(ssize_t)size) failed=fail(c,"source-changed",got<0 ? errno : ESTALE);
+        else if (capture) failed=transfer(c,c->values,value,size,offset,1);
+        else {
+            unsigned char block[65536];
+            for (size_t pos=0;pos<size;) {
+                size_t take=size-pos>sizeof(block) ? sizeof(block) : size-pos;
+                if (check_value(c,r->inode,name,n,offset,pos,value+pos,block,take,pass==VALUE_COMPARE)) {
+                    failed=1; break;
+                }
+                pos+=take;
+            }
+        }
+        if (!failed && importing) {
+            if (size<=SFS_LOAD_TAG_BYTES) {
+                sfs_load_tag *tag=tags->items+tags->count++;
+                tag->name=name; tag->name_length=n; tag->size=size;
+                memcpy(tag->bytes,value,size);
+                if (tags->count==SFS_LOAD_TAGS) failed=flush_tags(c,r,tags);
+            } else if (sfs_image_set_xattr(c->image,r->inode,name,n,value,size,&c->report->original)!=SFS_OK)
+                failed=fail(c,"core",0);
+        }
+    }
+    free(value);
+    return failed ? -1 : 0;
+}
+static int attributes(importer *c,int fd,record *r,enum attribute_pass pass) {
+    int capture=pass==VALUE_CAPTURE;
     ssize_t length=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
     if (length < 0) return fail(c,"io",errno);
-    size_t mapped=length ? (size_t)length : 1;
+    if (!length) {
+        if (capture) r->attributes=r->attributes_end=c->value_end;
+        else if (r->attributes!=r->attributes_end) return fail(c,"source-changed",ESTALE);
+        /* Repeat the list query even when there was no payload to copy. */
+        ssize_t again=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
+        if (again) return fail(c,"source-changed",again<0 ? errno : ESTALE);
+        return pass==VALUE_COMPARE ? verify_attribute_names(c,r,NULL,0) : 0;
+    }
+    size_t mapped=(size_t)length;
     if (ftruncate(c->names,(off_t)mapped)) return fail(c,"io",errno);
     char *names=mmap(NULL,mapped,PROT_READ|PROT_WRITE,MAP_SHARED,c->names,0);
     if (names==MAP_FAILED) return fail(c,"io",errno);
     if (mapped>c->report->xattr_names_scratch_high_water) c->report->xattr_names_scratch_high_water=mapped;
     int failed=0;
     if (flistxattr(fd,names,(size_t)length,XATTR_SHOWCOMPRESSION)!=length) { fail(c,"source-changed",errno ? errno : ESTALE); failed=1; goto done; }
+    expected_attribute expected[ATTRIBUTE_RUN];
+    tag_buffer tags;
+    tags.count=0;
+    size_t count=0;
     uint64_t offset=capture ? c->value_end : r->attributes;
     if (capture) r->attributes=offset;
     for (size_t at=0; at<(size_t)length;) {
@@ -258,33 +468,29 @@ static int attributes(importer *c,int fd,record *r,int capture,int importing) {
         ssize_t size=fgetxattr(fd,name,NULL,0,0,XATTR_SHOWCOMPRESSION);
         if (size<0) { fail(c,"io",errno); failed=1; break; }
         if ((uint64_t)size>SFS_FILE_MAX || (uint64_t)size>SIZE_MAX || (uint64_t)size>SSIZE_MAX) { fail(c,"representation-limit",EOVERFLOW); failed=1; break; }
-        void *value=malloc(size ? (size_t)size : 1);
-        if (!value) { fail(c,"io",ENOMEM); failed=1; break; }
-        if ((uint64_t)size>c->report->xattr_memory_high_water) c->report->xattr_memory_high_water=(uint64_t)size;
-        if (fgetxattr(fd,name,value,(size_t)size,0,XATTR_SHOWCOMPRESSION)!=size) { fail(c,"source-changed",errno ? errno : ESTALE); failed=1; }
         attribute a={.length=(uint64_t)size,.name_length=(uint32_t)n};
-        if (!failed && capture) {
+        if (capture) {
             if (transfer(c,c->values,&a,sizeof(a),offset,1) || add_size(c,offset,sizeof(a),&offset) ||
-                transfer(c,c->values,name,n,offset,1) || add_size(c,offset,n,&offset) ||
-                transfer(c,c->values,value,(size_t)size,offset,1) || add_size(c,offset,(uint64_t)size,&offset)) failed=1;
-        } else if (!failed) {
+                transfer(c,c->values,name,n,offset,1) || add_size(c,offset,n,&offset)) { failed=1; break; }
+        } else {
             attribute saved; char saved_name[256];
             if (transfer(c,c->values,&saved,sizeof(saved),offset,0) || add_size(c,offset,sizeof(saved),&offset) ||
                 saved.name_length!=n || saved.length!=(uint64_t)size || transfer(c,c->values,saved_name,n,offset,0) ||
                 memcmp(name,saved_name,n) || add_size(c,offset,n,&offset)) { fail(c,"source-changed",ESTALE); failed=1; }
-            unsigned char block[65536]; uint64_t pos=0;
-            while (!failed && pos<(uint64_t)size) {
-                size_t take=(uint64_t)size-pos>sizeof(block) ? sizeof(block) : (size_t)((uint64_t)size-pos);
-                if (transfer(c,c->values,block,take,offset+pos,0) || memcmp(block,(char *)value+pos,take)) { fail(c,"source-changed",ESTALE); failed=1; }
-                pos+=take;
-            }
-            if (!failed && add_size(c,offset,(uint64_t)size,&offset)) failed=1;
         }
-        if (!failed && importing && sfs_image_set_xattr(c->image,r->inode,name,n,value,(size_t)size,&c->report->original)!=SFS_OK) { fail(c,"core",0); failed=1; }
-        free(value); if (failed) break; at+=n+1;
+        uint64_t end;
+        if (failed || add_size(c,offset,(uint64_t)size,&end) ||
+            attribute_value(c,fd,r,name,n,offset,(size_t)size,pass,&tags)) { failed=1; break; }
+        if (pass==VALUE_COMPARE && count<ATTRIBUTE_RUN)
+            expected[count]=(expected_attribute){name,n,(uint64_t)size};
+        ++count;
+        offset=end; at+=n+1;
     }
     if (!failed && capture) { c->value_end=offset; r->attributes_end=offset; }
     if (!failed && !capture && offset!=r->attributes_end) { fail(c,"source-changed",ESTALE); failed=1; }
+    /* The tag names point into the first, still unmodified list mapping. */
+    if (!failed && pass==VALUE_LOAD && flush_tags(c,r,&tags)) failed=1;
+    if (!failed && pass==VALUE_COMPARE && verify_attribute_names(c,r,expected,count)) failed=1;
     if (!failed) {
         unsigned char before[32],after[32];
         if (names_digest(c,names,(size_t)length,before)) { failed=1; goto done; }
@@ -295,62 +501,219 @@ done:
     if (munmap(names,mapped)) { if (!c->report->cleanup_error) c->report->cleanup_error=errno; fail(c,"io",errno); failed=1; }
     return failed ? -1 : 0;
 }
-static int sparse_ranges(importer *c,int fd,record *r,int capture) {
-    uint64_t pos=0,count=0,offset=capture ? c->range_end : r->ranges, size=(uint64_t)r->captured.st_size;
-    if (capture) r->ranges=offset;
-    while (pos<size) {
-        if (poll(c)) return -1;
-        errno=0; off_t data=lseek(fd,(off_t)pos,SEEK_DATA);
-        if (data<0 && errno==ENXIO) break;
-        if (data<0) return fail(c,"unsupported-sparse-layout",errno);
-        off_t hole=lseek(fd,data,SEEK_HOLE);
-        if (hole<0) return fail(c,"unsupported-sparse-layout",errno);
-        if ((uint64_t)data<pos || (uint64_t)data>=size || hole<=data || (uint64_t)hole>size ||
-            (uint64_t)data % CELL || ((uint64_t)hole!=size && (uint64_t)hole % CELL)) return fail(c,"unsupported-sparse-layout",ENOTSUP);
-        range now={(uint64_t)data,(uint64_t)hole},saved;
-        if (capture) { if (transfer(c,c->ranges,&now,sizeof(now),offset,1)) return -1; }
-        else if (count>=r->range_count || transfer(c,c->ranges,&saved,sizeof(saved),offset,0) || saved.start!=now.start || saved.end!=now.end) return fail(c,"source-changed",ESTALE);
-        if (add_size(c,offset,sizeof(now),&offset)) return -1;
-        count++; pos=(uint64_t)hole;
+/* One checked interpretation of SEEK_DATA/SEEK_HOLE for both capture and
+ * verification. A filesystem that reports the entire file as data takes
+ * the dense path. Never infer a hole from zero contents or st_blocks. */
+static int next_range(importer *c,int fd,uint64_t pos,uint64_t size,range *area) {
+    if (pos>=size) return 0;
+    if (poll(c)) return -1;
+    errno=0; off_t data=lseek(fd,(off_t)pos,SEEK_DATA);
+    if (data<0 && errno==ENXIO) return 0;
+    if (data<0) return fail(c,"unsupported-sparse-layout",errno);
+    off_t hole=lseek(fd,data,SEEK_HOLE);
+    if (hole<0) return fail(c,"unsupported-sparse-layout",errno);
+    if ((uint64_t)data<pos || (uint64_t)data>=size || hole<=data || (uint64_t)hole>size ||
+        (uint64_t)data % CELL || ((uint64_t)hole!=size && (uint64_t)hole % CELL))
+        return fail(c,"unsupported-sparse-layout",ENOTSUP);
+    *area=(range){(uint64_t)data,(uint64_t)hole};
+    return 1;
+}
+static int capture_ranges(importer *c,int fd,record *r) {
+    uint64_t pos=0;
+    r->ranges=c->range_end; r->range_count=0;
+    range area; int found;
+    while ((found=next_range(c,fd,pos,(uint64_t)r->captured.st_size,&area))>0) {
+        if (transfer(c,c->ranges,&area,sizeof(area),c->range_end,1) ||
+            add_size(c,c->range_end,sizeof(area),&c->range_end)) return -1;
+        r->range_count++; pos=area.end;
     }
-    if (capture) { c->range_end=offset; r->range_count=count; }
-    else if (count!=r->range_count) return fail(c,"source-changed",ESTALE);
+    return found;
+}
+/* Use one 64 KiB page for small directories. A bounded, optional pool
+ * packs common wider directories by actual name length. If either bound
+ * is reached, continue the same scan using sorted runs on scratch disk. */
+enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4, POOL_NAMES = 4096 };
+struct name_pool {
+    char *items[POOL_NAMES];
+    char text[160 * 1024];
+};
+typedef char raw_name[256];
+typedef struct {
+    raw_name names[NAME_PAGE];
+    uint64_t count, source;
+    struct name_pool *packed;
+    size_t used;
+} directory_names;
+typedef struct { uint64_t at, end; unsigned next, used; raw_name *buffer; } name_run;
+
+static int name_order(const void *a,const void *b) { return memcmp(a,b,sizeof(raw_name)); }
+static int name_io(importer *c,raw_name *buffer,unsigned count,uint64_t at,int writing) {
+    if (at>(uint64_t)INT64_MAX/sizeof(raw_name)-count) return fail(c,"representation-limit",EOVERFLOW);
+    return transfer(c,c->names,buffer,count*sizeof(raw_name),at*sizeof(raw_name),writing);
+}
+static int refill(importer *c,name_run *run) {
+    if (run->next!=run->used || run->at==run->end) return 0;
+    uint64_t left=run->end-run->at;
+    run->next=0; run->used=left<INPUT_RUN ? (unsigned)left : INPUT_RUN;
+    if (name_io(c,run->buffer,run->used,run->at,0)) return -1;
+    run->at+=run->used;
     return 0;
 }
-/* A repeated directory scan selects one exact raw-byte name at a time. It uses
- * constant memory even for a very wide directory; membership is rechecked. */
-static int next_name(importer *c,int fd,const char *after,char out[256],int *found) {
+static int merge_names(importer *c,directory_names *list) {
+    uint64_t count=list->count;
+    if (count>(uint64_t)INT64_MAX/(2*sizeof(raw_name))) return fail(c,"representation-limit",EOVERFLOW);
+    uint64_t scratch=count*2*sizeof(raw_name);
+    if (scratch>c->directory_scratch) c->directory_scratch=scratch;
+    raw_name *output=list->names+2*INPUT_RUN;
+    for (uint64_t width=NAME_PAGE;width<count;width*=2) {
+        uint64_t dest=count-list->source;
+        for (uint64_t start=0;start<count;start+=2*width) {
+            uint64_t mid=start+width<count ? start+width : count;
+            uint64_t end=mid+width<count ? mid+width : count;
+            name_run a={.at=list->source+start,.end=list->source+mid,.buffer=list->names};
+            name_run b={.at=list->source+mid,.end=list->source+end,.buffer=list->names+INPUT_RUN};
+            unsigned used=0;
+            for (uint64_t i=start;i<end;i++) {
+                if (refill(c,&a) || refill(c,&b)) return -1;
+                name_run *take=b.next==b.used || (a.next<a.used && name_order(a.buffer[a.next],b.buffer[b.next])<0) ? &a : &b;
+                memcpy(output[used++],take->buffer[take->next++],sizeof(raw_name));
+                if (used==2*INPUT_RUN || i+1==end) {
+                    if (name_io(c,output,used,dest+i+1-used,1)) return -1;
+                    used=0;
+                }
+            }
+        }
+        list->source=dest;
+    }
+    return 0;
+}
+static int packed_order(const void *a,const void *b) {
+    return strcmp(*(char *const *)a,*(char *const *)b);
+}
+static int push_name(importer *c,directory_names *list,uint64_t index,const char *name) {
+    unsigned slot=(unsigned)(index%NAME_PAGE);
+    if (index && !slot) {
+        qsort(list->names,NAME_PAGE,sizeof(raw_name),name_order);
+        if (name_io(c,list->names,NAME_PAGE,index-NAME_PAGE,1)) return -1;
+    }
+    memset(list->names[slot],0,sizeof(raw_name));
+    memcpy(list->names[slot],name,strlen(name));
+    return 0;
+}
+static void pack_name(directory_names *list,unsigned slot,const char *name,size_t bytes) {
+    char *dest=list->packed->text+list->used;
+    memcpy(dest,name,bytes);
+    list->packed->items[slot]=dest;
+    list->used+=bytes;
+}
+static int remember_name(importer *c,directory_names *list,const char *name,size_t bytes) {
+    if (list->count==NAME_PAGE) {
+        if (!c->pool) c->pool=malloc(sizeof(*c->pool));
+        list->packed=c->pool;
+        /* Even 256 maximum-length names fit inside the text pool. */
+        if (list->packed) for (unsigned i=0;i<NAME_PAGE;++i)
+            pack_name(list,i,list->names[i],strlen(list->names[i])+1);
+    }
+    if (list->packed) {
+        if (list->count<POOL_NAMES && bytes<=sizeof(list->packed->text)-list->used) {
+            pack_name(list,(unsigned)list->count,name,bytes);
+            return 0;
+        }
+        for (unsigned i=0;i<list->count;++i)
+            if (push_name(c,list,i,list->packed->items[i])) return -1;
+        list->packed=NULL;
+    }
+    return push_name(c,list,list->count,name);
+}
+static int list_directory(importer *c,int fd,directory_names *list) {
     int duplicate=openat(fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (duplicate<0) return fail(c,"io",errno);
     DIR *dir=fdopendir(duplicate);
     if (!dir) { int error=errno; close_fd(c,duplicate); return fail(c,"io",error); }
-    *found=0; errno=0; struct dirent *entry;
-    while ((entry=readdir(dir))) {
+    list->count=list->source=list->used=0;
+    list->packed=NULL;
+    for (;;) {
         if (poll(c)) break;
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { if (errno) fail(c,"io",errno); break; }
         const char *name=entry->d_name;
         if (!strcmp(name,".") || !strcmp(name,"..")) continue;
         size_t n=strlen(name);
         if (!n || n>255 || strchr(name,'/')) { fail(c,"representation-limit",EOVERFLOW); break; }
-        if ((!after || strcmp(name,after)>0) && (!*found || strcmp(name,out)<0)) { memcpy(out,name,n+1); *found=1; }
-        errno=0;
+        if (remember_name(c,list,name,n+1)) break;
+        list->count++;
     }
-    int error=errno;
-    if (closedir(dir)) { if (!error) error=errno; if (!c->report->cleanup_error) c->report->cleanup_error=errno; }
-    if (error) fail(c,"io",error);
-    return c->report->reason ? -1 : 0;
+    if (closedir(dir)) {
+        int error=errno;
+        if (!c->report->cleanup_error) c->report->cleanup_error=error;
+        fail(c,"io",error);
+    }
+    if (c->report->reason) return -1;
+    if (list->packed) {
+        qsort(list->packed->items,(size_t)list->count,sizeof(char *),packed_order);
+        return 0;
+    }
+    unsigned used=list->count ? (unsigned)((list->count-1)%NAME_PAGE)+1 : 0;
+    qsort(list->names,used,sizeof(raw_name),name_order);
+    if (list->count<=NAME_PAGE) return 0;
+    if (name_io(c,list->names,used,list->count-used,1)) return -1;
+    return merge_names(c,list);
+}
+/* Calls are sequential. Copy each name out before loading the next page. */
+static int listed_name(importer *c,directory_names *list,uint64_t at,raw_name previous) {
+    if (poll(c)) return -1;
+    if (!list->packed && list->count>NAME_PAGE && !(at%NAME_PAGE)) {
+        uint64_t left=list->count-at;
+        if (name_io(c,list->names,left<NAME_PAGE ? (unsigned)left : NAME_PAGE,list->source+at,0)) return -1;
+    }
+    const char *name=list->packed ? list->packed->items[at] : list->names[at%NAME_PAGE];
+    size_t length=strnlen(name,sizeof(raw_name));
+    if (!length || length==sizeof(raw_name) || strchr(name,'/') ||
+        !strcmp(name,".") || !strcmp(name,"..") || strcmp(name,previous)<=0)
+        return fail(c,"source-changed",ESTALE);
+    memcpy(previous,name,length+1);
+    return 0;
 }
 static int read_target(importer *,const record *,char [4097],size_t *);
+/* Link counts and the depth budget are final. Reuse the identity table
+ * and the now-unused depth field to thread aliases in namespace order.
+ * Distinct-file imports need no additional pass or scratch space. */
+static int chain_aliases(importer *c) {
+    for (uint64_t i=c->count;i;) {
+        record r;
+        c->current=--i;
+        if (poll(c) || get_record(c,i,&r)) return -1;
+        if (S_ISDIR(r.captured.st_mode) || r.captured.st_nlink==1) continue;
+        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,
+                                         (uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
+        if (!slot) return -1;
+        if (!slot->state || slot->state<=i) return fail(c,"source-changed",ESTALE);
+        r.next_alias=slot->state;
+        slot->state=i;
+        if (put_record(c,i,&r)) return -1;
+    }
+    return 0;
+}
 static int inventory(importer *c) {
     record root={.parent=NONE,.first=0};
     if (fstat(c->root,&root.captured)) return fail(c,"io",errno);
     if (supported_stat(c,&root.captured) || put_record(c,0,&root)) return -1;
     c->count=1;
     if (identity_capture(c,0,&root)) return -1;
+    uint64_t next_inode=2;
     for (uint64_t i=0;i<c->count;i++) {
         c->current=i; record r; if (get_record(c,i,&r)) return -1;
+        if (r.first==i) r.inode=next_inode++;
+        else {
+            record owner;
+            if (r.first>=i || get_record(c,r.first,&owner)) return fail(c,"source-changed",ESTALE);
+            r.inode=owner.inode;
+        }
         int fd=open_record(c,i); if (fd<0) return -1;
-        int failed=empty_acl(c,fd) || attributes(c,fd,&r,1,0);
-        if (!failed && S_ISREG(r.captured.st_mode)) failed=sparse_ranges(c,fd,&r,1);
+        int failed=empty_acl(c,fd) || attributes(c,fd,&r,VALUE_CAPTURE);
+        if (!failed && r.attributes!=r.attributes_end) c->has_attributes=1;
+        if (!failed && S_ISREG(r.captured.st_mode)) failed=capture_ranges(c,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {
             char target[4097]; size_t n=0;
             failed=read_target(c,&r,target,&n);
@@ -360,10 +723,12 @@ static int inventory(importer *c) {
                 if (!failed) c->value_end=end;
             }
         }
-        if (!failed) failed=put_record(c,i,&r);
         if (!failed && S_ISDIR(r.captured.st_mode)) {
-            char previous[256]={0},name[256]; int found;
-            while (!(failed=next_name(c,fd,previous,name,&found)) && found) {
+            directory_names list; raw_name name={0};
+            failed=list_directory(c,fd,&list);
+            r.child_start=c->count;
+            for (uint64_t j=0;!failed && j<list.count;j++) {
+                if (listed_name(c,&list,j,name)) { failed=1; break; }
                 if (i && !strcmp(name,".git")) { failed=fail(c,"unsafe-path",EINVAL); break; }
                 record child={.parent=i,.depth=r.depth+1,.first=c->count,.length=(uint32_t)strlen(name)};
                 memcpy(child.name,name,child.length+1);
@@ -372,27 +737,56 @@ static int inventory(importer *c) {
                 uint64_t child_index=c->count++; c->current=child_index;
                 if (supported_stat(c,&child.captured)) { failed=1; break; }
                 failed=identity_capture(c,child_index,&child);
-                if (failed || put_record(c,child_index,&child)) { failed=1; break; }
-                c->current=i; memcpy(previous,name,child.length+1);
+                /* The initial record also supports failure-path reporting.
+                 * Only a previously captured inode changes it here. */
+                if (failed || (child.first!=child_index && put_record(c,child_index,&child))) { failed=1; break; }
+                c->current=i;
             }
+            r.child_count=c->count-r.child_start;
         }
+        if (!failed) failed=put_record(c,i,&r);
         if (!failed) failed=check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
-    for (uint64_t i=0;i<c->count;i++) {
-        c->current=i; record r; if (get_record(c,i,&r)) return -1;
-        c->report->parent_steps=sfs_import_budget_add(c->report->parent_steps,r.depth,&c->report->budget_saturated);
-        if (S_ISDIR(r.captured.st_mode)) continue;
-        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,(uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
-        if (!slot) return -1;
-        if (!slot->earliest_plus_one) return fail(c,"source-changed",ESTALE);
-        if (slot->count!=(uint64_t)r.captured.st_nlink) return fail(c,"external-hardlink",ENOTSUP);
-    }
+    if (reconcile_links(c)) return -1;
     c->report->entries=c->count;
+    c->unique=c->identity_used;
+    if (next_inode!=c->unique+2) return fail(c,"source-changed",ESTALE);
+    if (c->unique!=c->count && chain_aliases(c)) return -1;
+    /* All link counts have been reconciled. Population, comparison and
+     * verification use only the retained records from this point on. */
+    free(c->identities); c->identities=NULL;
+    c->identity_capacity=c->identity_used=0;
     uint64_t bytes;
-    if (add_size(c,c->count*sizeof(record),c->value_end,&bytes) || add_size(c,bytes,c->range_end,&bytes) || add_size(c,bytes,c->report->xattr_names_scratch_high_water,&bytes)) return -1;
+    uint64_t names=c->report->xattr_names_scratch_high_water;
+    if (c->directory_scratch>names) names=c->directory_scratch;
+    if (add_size(c,c->count*sizeof(record),c->value_end,&bytes) || add_size(c,bytes,c->range_end,&bytes) || add_size(c,bytes,names,&bytes)) return -1;
     c->report->scratch_bytes=bytes;
+    return 0;
+}
+/* Breadth-first capture appends each directory's sorted children together.
+ * The slice belongs to this parent even when siblings share a file inode. */
+static int child_bounds(importer *c,uint64_t index,const record *parent) {
+    if (!S_ISDIR(parent->captured.st_mode) || parent->child_start<=index ||
+        parent->child_start>c->count || parent->child_count>c->count-parent->child_start)
+        return fail(c,"source-changed",ESTALE);
+    return 0;
+}
+static int child_named(importer *c,uint64_t index,const char *name,size_t length,uint64_t *child,record *out) {
+    record parent;
+    if (get_record(c,index,&parent) || child_bounds(c,index,&parent)) return -1;
+    *child=NONE;
+    uint64_t lo=parent.child_start,hi=lo+parent.child_count;
+    while (lo<hi) {
+        uint64_t mid=lo+(hi-lo)/2;
+        if (get_record(c,mid,out)) return -1;
+        if (out->parent!=index || !out->length || out->length>255) return fail(c,"source-changed",ESTALE);
+        int cmp=memcmp(out->name,name,out->length<length ? out->length : length);
+        if (!cmp && out->length==length) { *child=mid; return 0; }
+        if (cmp<0 || (!cmp && out->length<length)) lo=mid+1;
+        else hi=mid;
+    }
     return 0;
 }
 /* Resolve relative link targets in the captured namespace. No target is opened
@@ -421,12 +815,8 @@ static int validate_link(importer *c,const record *link) {
             if (missing_depth==UINT64_MAX) { failed=fail(c,"representation-limit",EOVERFLOW); break; }
             missing_depth++; memmove(pending,rest,strlen(rest)+1); continue;
         }
-        uint64_t child=NONE; record node;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&node)) { failed=1; break; }
-            if (node.parent==parent && node.length==n && !memcmp(node.name,pending,n)) { child=i; break; }
-        }
-        if (failed) break;
+        uint64_t child; record node;
+        if (child_named(c,parent,pending,n,&child,&node)) { failed=1; break; }
         if (child==NONE) { missing_depth=1; memmove(pending,rest,strlen(rest)+1); continue; }
         if (S_ISLNK(node.captured.st_mode)) {
             if (followed++>=limit) { failed=fail(c,"unsafe-path",ELOOP); break; }
@@ -470,57 +860,151 @@ static sfs_metadata_initial initial(const record *r) {
         .access=timestamp(r->captured.st_atimespec),.modification=timestamp(r->captured.st_mtimespec)};
 }
 static int core(importer *c,enum sfs_status status) { return status==SFS_OK ? 0 : fail(c,status==SFS_INCOMPLETE ? "verification-incomplete" : status==SFS_LIMIT ? "capacity" : "core",0); }
-static int populate(importer *c) {
-    if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;
+/* The main stream visits every name. A second cursor follows a single
+ * owner's aliases without opening their data or buffering a directory. */
+typedef struct {
+    importer *c;
+    record item;
+    int fd;
+    uint64_t next, range_index, alias;
+    range data;
+} ordered_input;
+static int load_cancelled(void *context) {
+    ordered_input *input=context;
+    return poll(input->c);
+}
+static int load_alias(void *context,sfs_inode *parent,uint8_t *name,size_t *length) {
+    ordered_input *input=context;
+    importer *c=input->c;
+    uint64_t i=input->alias,owner=c->current;
+    if (i<=owner || i>=c->count) return fail(c,"source-changed",ESTALE);
+    c->current=i;
+    record alias,directory;
+    if (get_record(c,i,&alias)) return -1;
+    if (alias.first!=owner || alias.inode!=input->item.inode || alias.parent>=i ||
+        alias.next_alias<=i || !alias.length || alias.length>SFS_NAME_MAX)
+        return fail(c,"source-changed",ESTALE);
+    if (get_record(c,alias.parent,&directory)) return -1;
+    *parent=directory.inode;
+    *length=alias.length;
+    memcpy(name,alias.name,*length);
+    input->alias=alias.next_alias;
+    c->current=owner;
+    return 0;
+}
+static int load_entry(void *context,sfs_inode id,sfs_load_entry *out) {
+    ordered_input *input=context;
+    importer *c=input->c; record *r=&input->item;
+    uint64_t i=c->current=input->next++;
+    if (poll(c) || get_record(c,i,r)) return -1;
+    if (r->first>i || (i && (r->parent>=i || !r->length || r->length>SFS_NAME_MAX)))
+        return fail(c,"source-changed",ESTALE);
+    out->parent=i ? r->parent+2 : SFS_ROOT_INODE;
+    if (i && c->unique!=c->count) {
+        record parent;
+        if (get_record(c,r->parent,&parent)) return -1;
+        out->parent=parent.inode;
+    }
+    input->fd=open_record(c,i);
+    if (input->fd<0) return -1;
+    out->length=i ? r->length : 4;
+    memcpy(out->name,i ? r->name : "repo",out->length);
+    input->alias=NONE;
+    if (r->first!=i) {
+        if (r->inode<2 || r->inode>=id) return fail(c,"source-changed",ESTALE);
+        out->alias_of=r->inode;
+        return 0;
+    }
+    if (r->inode!=id) return fail(c,"source-changed",ESTALE);
+    out->kind=S_ISDIR(r->captured.st_mode) ? SFS_DIRECTORY :
+              S_ISLNK(r->captured.st_mode) ? SFS_SYMLINK : SFS_FILE;
+    if (out->kind!=SFS_DIRECTORY && r->captured.st_nlink>1) {
+        out->extra_names=r->captured.st_nlink-1;
+        input->alias=r->next_alias;
+    }
+    out->metadata=initial(r);
+    input->range_index=0; input->data=(range){0};
+    if (out->kind==SFS_DIRECTORY) return 0;
+    out->size=(uint64_t)r->captured.st_size;
+    if (out->kind==SFS_SYMLINK) {
+        if (r->range_count!=out->size || !out->size || out->size>SFS_SYMLINK_MAX)
+            return fail(c,"source-changed",ESTALE);
+        out->blocks=1;
+        return 0;
+    }
+    if (!S_ISREG(r->captured.st_mode) || r->ranges>c->range_end || r->range_count>(c->range_end-r->ranges)/sizeof(range))
+        return fail(c,"source-changed",ESTALE);
+    uint64_t end=0;
+    for (uint64_t j=0;j<r->range_count;++j) {
+        range area;
+        if (transfer(c,c->ranges,&area,sizeof(area),r->ranges+j*sizeof(area),0)) return -1;
+        if (area.start<end || area.start%CELL || area.end<=area.start || area.end>out->size ||
+            (area.end!=out->size && area.end%CELL)) return fail(c,"source-changed",ESTALE);
+        out->blocks+=(area.end-area.start)/CELL+!!(area.end%CELL);
+        if (!j) { input->data=area; input->range_index=1; }
+        end=area.end;
+    }
+    return 0;
+}
+static int load_data(void *context,uint64_t *offset,uint8_t *bytes,size_t capacity,size_t *length) {
+    ordered_input *input=context; record *r=&input->item; range *d=&input->data;
+    if (S_ISLNK(r->captured.st_mode)) {
+        if (r->range_count>capacity) return fail(input->c,"source-changed",ESTALE);
+        *offset=0; *length=(size_t)r->range_count;
+        return transfer(input->c,input->c->values,bytes,*length,r->ranges,0);
+    }
+    if (d->start==d->end) {
+        if (input->range_index>=r->range_count) return fail(input->c,"source-changed",ESTALE);
+        if (transfer(input->c,input->c->ranges,d,sizeof(*d),r->ranges+input->range_index*sizeof(*d),0)) return -1;
+        input->range_index++;
+        if (d->start>=d->end || d->end>(uint64_t)r->captured.st_size) return fail(input->c,"source-changed",ESTALE);
+    }
+    *offset=d->start; *length=d->end-d->start>capacity ? capacity : (size_t)(d->end-d->start);
+    if (transfer(input->c,input->fd,bytes,*length,*offset,0)) return -1;
+    d->start+=*length;
+    return 0;
+}
+static int load_finish(void *context) {
+    ordered_input *input=context; importer *c=input->c; record *r=&input->item;
+    if (input->alias!=NONE || (r->first==c->current && S_ISREG(r->captured.st_mode) &&
+        (input->range_index!=r->range_count || input->data.start!=input->data.end)))
+        return fail(c,"source-changed",ESTALE);
+    /* Nonempty attributes are read and compared while being installed. */
+    int failed=(r->attributes==r->attributes_end && attributes(c,input->fd,r,VALUE_RECHECK)) ||
+        check_fd(c,input->fd,r);
+    if (close_fd(c,input->fd)) failed=1;
+    input->fd=-1;
+    if (!failed) c->current=NONE;
+    return failed ? -1 : 0;
+}
+static int populate_ordered(importer *c) {
+    ordered_input input={.c=c,.fd=-1};
+    const sfs_load_source source={.context=&input,.entry=load_entry,.data=load_data,
+                                  .finish=load_finish,.cancelled=load_cancelled,
+                                  .aliases=c->count-c->unique,.next_alias=load_alias};
+    int failed=core(c,sfs_image_load_sorted(c->image,c->unique,&source,&c->report->original));
+    if (close_fd(c,input.fd)) failed=1;
+    return failed ? -1 : 0;
+}
+static int populate_extras(importer *c) {
+    if (!c->has_attributes) return 0;
     for (uint64_t i=0;i<c->count;i++) {
-        c->current=i; if (poll(c)) return -1;
-        record r,parent; if (get_record(c,i,&r)) return -1;
-        if (i && get_record(c,r.parent,&parent)) return -1;
+        c->current=i;
+        record r;
+        if (poll(c) || get_record(c,i,&r)) return -1;
+        if (r.first!=i || r.attributes==r.attributes_end) continue;
         int fd=open_record(c,i); if (fd<0) return -1;
-        int failed=0;
-        sfs_inode parent_inode=i ? parent.inode : SFS_ROOT_INODE;
-        const char *name=i ? r.name : "repo"; size_t length=i ? r.length : 4;
-        if (r.first!=i) {
-            record first;
-            if (get_record(c,r.first,&first)) failed=1;
-            else { r.inode=first.inode; failed=core(c,sfs_image_link(c->image,r.inode,parent_inode,name,length,&c->report->original)); }
-        } else {
-            sfs_metadata_initial metadata=initial(&r);
-            if (S_ISLNK(r.captured.st_mode)) {
-                char target[4096];
-                failed=transfer(c,c->values,target,(size_t)r.range_count,r.ranges,0);
-                if (!failed) failed=core(c,sfs_image_symlink_metadata(c->image,parent_inode,name,length,target,(size_t)r.range_count,&metadata,&r.inode,&c->report->original));
-            } else failed=core(c,sfs_image_add_metadata(c->image,parent_inode,name,length,S_ISDIR(r.captured.st_mode) ? SFS_DIRECTORY : SFS_FILE,&metadata,&r.inode,&c->report->original));
-            if (!failed && S_ISREG(r.captured.st_mode)) {
-                failed=core(c,sfs_image_resize(c->image,r.inode,(uint64_t)r.captured.st_size,&c->report->original));
-                unsigned char bytes[65536];
-                for (uint64_t j=0;!failed && j<r.range_count;j++) {
-                    range area={0}; failed=transfer(c,c->ranges,&area,sizeof(area),r.ranges+j*sizeof(area),0);
-                    for (uint64_t at=area.start;!failed && at<area.end;) {
-                        size_t n=area.end-at>sizeof(bytes) ? sizeof(bytes) : (size_t)(area.end-at);
-                        failed=transfer(c,fd,bytes,n,at,0) || core(c,sfs_image_write(c->image,r.inode,at,bytes,n,&c->report->original)); at+=n;
-                    }
-                }
-            }
-            if (!failed) failed=attributes(c,fd,&r,0,1);
-        }
-        if (!failed) failed=check_fd(c,fd,&r) || put_record(c,i,&r);
+        int failed=attributes(c,fd,&r,VALUE_LOAD) || check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
-    /* Children and all aliases now exist. Restore every supported timestamp and
-     * metadata field bottom-up; only one update per shared inode. */
-    for (uint64_t i=c->count;i--;) {
-        c->current=i; record r; if (get_record(c,i,&r)) return -1;
-        if (r.first!=i) continue;
-        sfs_metadata_initial m=initial(&r);
-        sfs_metadata_update u={.fields=127,.mode=m.mode,.uid=m.uid,.gid=m.gid,.flags=m.flags,
-            .birth=m.birth,.access=m.access,.modification=m.modification};
-        if (core(c,sfs_image_set_metadata(c->image,r.inode,&u,&c->report->original))) return -1;
-    }
-    sfs_metadata_update root={.fields=SFS_META_MODE|SFS_META_UID|SFS_META_GID|SFS_META_FLAGS,
-        .mode=S_IFDIR|0700,.uid=geteuid(),.gid=getegid()};
-    if (core(c,sfs_image_set_metadata(c->image,SFS_ROOT_INODE,&root,&c->report->original))) return -1;
+    return 0;
+}
+static int populate(importer *c) {
+    c->current=NONE;
+    if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;
+    if (populate_ordered(c) || populate_extras(c)) return -1;
+    c->current=NONE;
     enum sfs_status status=sfs_image_commit(c->image,&c->report->commit);
     c->report->original=c->report->commit;
     if (core(c,status)) return -1;
@@ -539,73 +1023,64 @@ static int verification_budget(importer *c) {
     return 0;
 }
 static int equal_time(sfs_timestamp a,struct timespec b) { return a.seconds==b.tv_sec && a.nanoseconds==(uint32_t)b.tv_nsec; }
-static int verify_attributes(importer *c,const record *r) {
-    unsigned char after[255]; size_t after_length=0; uint64_t seen=0,expected=0;
+static int attribute_order(const void *a,const void *b) {
+    const expected_attribute *x=a,*y=b;
+    int cmp=memcmp(x->name,y->name,x->length<y->length ? x->length : y->length);
+    if (cmp) return cmp;
+    return (x->length>y->length)-(x->length<y->length);
+}
+/* Very large name lists retain the bounded disk lookup. Payload bytes were
+ * already compared in source order, including for the last partial window. */
+static int match_saved_attribute(importer *c,const record *r,const sfs_xattr_entry *entry) {
     for (uint64_t offset=r->attributes;offset<r->attributes_end;) {
-        attribute a; if (transfer(c,c->values,&a,sizeof(a),offset,0)) return -1;
-        if (add_size(c,offset,sizeof(a)+a.name_length,&offset) || add_size(c,offset,a.length,&offset)) return -1;
-        expected++;
+        attribute a; char name[255];
+        if (transfer(c,c->values,&a,sizeof(a),offset,0) || add_size(c,offset,sizeof(a),&offset) ||
+            !a.name_length || a.name_length>sizeof(name) || transfer(c,c->values,name,a.name_length,offset,0) ||
+            add_size(c,offset,a.name_length,&offset) || add_size(c,offset,a.length,&offset) ||
+            offset>r->attributes_end) return fail(c,"source-changed",ESTALE);
+        if (a.name_length==entry->name_length && !memcmp(name,entry->name,a.name_length))
+            return a.length==entry->size ? 0 : fail(c,"verification-mismatch",EIO);
     }
+    return fail(c,"verification-mismatch",EIO);
+}
+static int verify_attribute_names(importer *c,const record *r,expected_attribute *expected,size_t count) {
+    unsigned char after[255]; size_t after_length=0,seen=0;
+    if (count>1 && count<=ATTRIBUTE_RUN) qsort(expected,count,sizeof(*expected),attribute_order);
     for (;;) {
+        if (poll(c)) return -1;
         sfs_xattr_entry entry; int found=0;
         if (core(c,sfs_image_next_xattr(c->image,0,c->report->commit.generation,c->report->commit.root_digest,r->inode,
             after_length ? after : NULL,after_length,&entry,&found,&c->report->original))) return -1;
         if (!found) break;
-        uint64_t value_offset=0; int matched=0;
-        for (uint64_t offset=r->attributes;offset<r->attributes_end;) {
-            attribute a; char name[255];
-            if (transfer(c,c->values,&a,sizeof(a),offset,0) || add_size(c,offset,sizeof(a),&offset) ||
-                a.name_length>sizeof(name) || transfer(c,c->values,name,a.name_length,offset,0) || add_size(c,offset,a.name_length,&offset)) return fail(c,"source-changed",ESTALE);
-            if (a.name_length==entry.name_length && !memcmp(name,entry.name,a.name_length)) {
-                if (a.length!=entry.size) return fail(c,"verification-mismatch",EIO);
-                value_offset=offset; matched=1; break;
-            }
-            if (add_size(c,offset,a.length,&offset)) return -1;
-        }
-        if (!matched) return fail(c,"verification-mismatch",EIO);
-        unsigned char original[65536],stored[65536];
-        for (uint64_t pos=0;pos<entry.size;) {
-            size_t size=entry.size-pos>sizeof(original) ? sizeof(original) : (size_t)(entry.size-pos),got=0;
-            if (transfer(c,c->values,original,size,value_offset+pos,0) ||
-                core(c,sfs_image_read_xattr(c->image,0,r->inode,entry.name,entry.name_length,pos,stored,size,&got,&c->report->original))) return -1;
-            if (got!=size || memcmp(original,stored,size)) return fail(c,"verification-mismatch",EIO);
-            pos+=size;
-        }
+        if (seen==count) return fail(c,"verification-mismatch",EIO);
+        if (count<=ATTRIBUTE_RUN) {
+            const expected_attribute *item=&expected[seen];
+            if (item->length!=entry.name_length || item->size!=entry.size ||
+                memcmp(item->name,entry.name,item->length)) return fail(c,"verification-mismatch",EIO);
+        } else if (match_saved_attribute(c,r,&entry)) return -1;
         memcpy(after,entry.name,entry.name_length); after_length=entry.name_length; seen++;
     }
-    return seen==expected ? 0 : fail(c,"verification-mismatch",EIO);
+    return seen==count ? 0 : fail(c,"verification-mismatch",EIO);
 }
 static int verify_directory(importer *c,uint64_t index,int fd,const record *r) {
-    uint64_t expected=0,seen=0; record child;
-    for (uint64_t i=1;i<c->count;i++) { if (get_record(c,i,&child)) return -1; if (child.parent==index) expected++; }
-    char after[256]={0},name[256]; int found;
-    while (!next_name(c,fd,after,name,&found) && found) {
-        int matched=0;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&child)) return -1;
-            if (child.parent==index && !strcmp(child.name,name)) { matched=1; break; }
-        }
-        if (!matched) return fail(c,"source-changed",ESTALE);
+    directory_names list; raw_name name={0};
+    if (child_bounds(c,index,r) || list_directory(c,fd,&list)) return -1;
+    if (list.count!=r->child_count) return fail(c,"source-changed",ESTALE);
+    sfs_cookie cookie={0}; sfs_entry entry; int found;
+    for (uint64_t j=0;j<list.count;j++) {
+        record child;
+        if (listed_name(c,&list,j,name) || get_record(c,r->child_start+j,&child)) return -1;
+        if (child.parent!=index || child.length!=strlen(name) || memcmp(child.name,name,child.length))
+            return fail(c,"source-changed",ESTALE);
         struct stat st;
         if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) return fail(c,"io",errno);
         if (!stable_stat(&child.captured,&st)) return fail(c,"source-changed",ESTALE);
-        strcpy(after,name); seen++;
-    }
-    if (c->report->reason) return -1;
-    if (seen!=expected) return fail(c,"source-changed",ESTALE);
-    seen=0; sfs_cookie cookie={0}; sfs_entry entry;
-    for (;;) {
         if (core(c,sfs_image_next(c->image,0,r->inode,&cookie,&entry,&found,&c->report->original))) return -1;
-        if (!found) break;
-        int matched=0;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&child)) return -1;
-            if (child.parent==index && child.length==entry.name_length && !memcmp(child.name,entry.name,child.length) && child.inode==entry.inode) { matched=1; break; }
-        }
-        if (!matched) return fail(c,"verification-mismatch",EIO);
-        seen++;
+        if (!found || child.length!=entry.name_length || memcmp(child.name,entry.name,child.length) ||
+            child.inode!=entry.inode) return fail(c,"verification-mismatch",EIO);
     }
-    return seen==expected ? 0 : fail(c,"verification-mismatch",EIO);
+    if (core(c,sfs_image_next(c->image,0,r->inode,&cookie,&entry,&found,&c->report->original))) return -1;
+    return found ? fail(c,"verification-mismatch",EIO) : 0;
 }
 static int read_target(importer *c,const record *r,char target[4097],size_t *length) {
     int parent=open_record(c,r->parent);
@@ -621,30 +1096,48 @@ static int read_target(importer *c,const record *r,char target[4097],size_t *len
     if (!failed) *length=(size_t)n;
     return failed ? -1 : 0;
 }
-static int verify_file(importer *c,int fd,const record *r) {
-    if (sparse_ranges(c,fd,(record *)r,0)) return -1;
+static int verify_file(importer *c,int fd,const record *r,uint64_t referenced) {
+    /* EOF already matches. Compare the observed ranges to the inventory,
+     * every data byte to the image, and every mapped position to the observed
+     * ranges. Exhausting both maps proves both complements consist of holes. */
+    uint64_t pos=0,offset=r->ranges,count=0,seek=0,actual=0,mapped=0;
     unsigned char host[65536],stored[65536];
-    for (uint64_t at=0;at<(uint64_t)r->captured.st_size;) {
-        size_t n=(uint64_t)r->captured.st_size-at>sizeof(host) ? sizeof(host) : (size_t)((uint64_t)r->captured.st_size-at),got=0;
-        if (transfer(c,fd,host,n,at,0) || core(c,sfs_image_read(c->image,0,r->inode,at,stored,n,&got,&c->report->original))) return -1;
-        if (got!=n || memcmp(host,stored,n)) return fail(c,"verification-mismatch",EIO);
-        at+=n;
-    }
-    uint64_t seek=0,actual=0;
-    for (uint64_t i=0;i<r->range_count;i++) {
-        range area; if (transfer(c,c->ranges,&area,sizeof(area),r->ranges+i*sizeof(area),0)) return -1;
-        for (uint64_t block=area.start/CELL;block<(area.end/CELL+!!(area.end%CELL));block++) {
-            int found=0;
-            if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
-                r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
-            if (!found || actual!=block) return fail(c,"verification-mismatch",EIO);
-            seek=actual+1;
+    range area; int present;
+    while ((present=next_range(c,fd,pos,(uint64_t)r->captured.st_size,&area))>0) {
+        range saved;
+        if (count>=r->range_count || transfer(c,c->ranges,&saved,sizeof(saved),offset,0) ||
+            saved.start!=area.start || saved.end!=area.end) return fail(c,"source-changed",ESTALE);
+        if (add_size(c,offset,sizeof(saved),&offset)) return -1;
+        count++; pos=area.end;
+        for (uint64_t at=area.start;at<area.end;) {
+            size_t n=area.end-at>sizeof(host) ? sizeof(host) : (size_t)(area.end-at),got=0;
+            if (transfer(c,fd,host,n,at,0) || core(c,sfs_image_read(c->image,0,r->inode,at,stored,n,&got,&c->report->original))) return -1;
+            if (got!=n || memcmp(host,stored,n)) return fail(c,"verification-mismatch",EIO);
+            at+=n;
         }
+        /* The successor proves the entire preceding gap and the first
+         * mapping. The first hole search checks every following row of the
+         * run using one budgeted cursor. The next successor (including the
+         * final one below) rejects any mappings beyond this host range. */
+        uint64_t first=area.start/CELL,end=area.end/CELL+!!(area.end%CELL);
+        int found=0;
+        if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
+            r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
+        if (!found || actual!=first) return fail(c,"verification-mismatch",EIO);
+        if (end-first>1) {
+            if (core(c,sfs_image_seek_region(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
+                r->inode,area.start,SFS_SEEK_HOLE,&c->report->budget,&actual,&found,&c->report->original))) return -1;
+            if (!found || actual<area.end) return fail(c,"verification-mismatch",EIO);
+        }
+        if (end-first>(UINT64_MAX-mapped)/CELL) return fail(c,"representation-limit",EOVERFLOW);
+        mapped+=(end-first)*CELL; seek=end;
     }
+    if (present<0) return -1;
+    if (count!=r->range_count) return fail(c,"source-changed",ESTALE);
     int found=0;
     if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
         r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
-    return found ? fail(c,"verification-mismatch",EIO) : 0;
+    return found || mapped!=referenced ? fail(c,"verification-mismatch",EIO) : 0;
 }
 static int compare(importer *c) {
     for (uint64_t i=0;i<c->count;i++) {
@@ -660,19 +1153,8 @@ static int compare(importer *c) {
             !equal_time(m.access,r.captured.st_atimespec) || !equal_time(m.modification,r.captured.st_mtimespec) ||
             m.link_count!=(S_ISDIR(r.captured.st_mode) ? 1 : (uint64_t)r.captured.st_nlink) ||
             (!S_ISDIR(r.captured.st_mode) && m.entry.size!=(uint64_t)r.captured.st_size))) failed=fail(c,"verification-mismatch",EIO);
-        if (!failed) failed=empty_acl(c,fd) || attributes(c,fd,&r,0,0) || verify_attributes(c,&r);
-        if (!failed && S_ISREG(r.captured.st_mode)) {
-            uint64_t mapped=0;
-            for (uint64_t j=0;j<r.range_count;j++) {
-                range area;
-                if (transfer(c,c->ranges,&area,sizeof(area),r.ranges+j*sizeof(area),0)) { failed=1; break; }
-                uint64_t blocks=area.end/CELL+!!(area.end%CELL)-area.start/CELL;
-                if (blocks>UINT64_MAX/CELL || mapped>UINT64_MAX-blocks*CELL) { failed=fail(c,"representation-limit",EOVERFLOW); break; }
-                mapped+=blocks*CELL;
-            }
-            if (!failed && mapped!=m.referenced_data_bytes) failed=fail(c,"verification-mismatch",EIO);
-            if (!failed) failed=verify_file(c,fd,&r);
-        }
+        if (!failed) failed=empty_acl(c,fd) || attributes(c,fd,&r,VALUE_COMPARE);
+        if (!failed && S_ISREG(r.captured.st_mode)) failed=verify_file(c,fd,&r,m.referenced_data_bytes);
         if (!failed && S_ISDIR(r.captured.st_mode)) failed=verify_directory(c,i,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {
             char target[4097],original[4096],stored[4096]; size_t length=0,got=0;
@@ -684,6 +1166,7 @@ static int compare(importer *c) {
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
+    c->current=NONE;
     /* The synthetic root has exactly one child; it is not copied source data. */
     sfs_cookie cookie={0}; sfs_entry entry; int found=0; sfs_metadata_entry root;
     if (core(c,sfs_image_stat_metadata(c->image,0,SFS_ROOT_INODE,&root,&c->report->original)) ||
@@ -773,7 +1256,9 @@ void sfs_native_import(const sfs_import_options *options,sfs_import_report *repo
         !options->verification_budget->checks || !options->verification_budget->auxiliary_bytes ||
         !options->verification_budget->auxiliary_io_bytes)) { fail(&c,"verification-incomplete",EINVAL); goto done; }
     if (options->capacity<16384 || options->capacity%CELL || options->capacity>SFS_IMAGE_MAX || options->capacity>INT64_MAX) { fail(&c,"capacity",EINVAL); goto done; }
-    if (setup(&c) || inventory(&c) || validate_links(&c) || named_directories(&c) || poll(&c)) goto done;
+    if (setup(&c) || inventory(&c) || validate_links(&c)) goto done;
+    c.current=NONE;
+    if (named_directories(&c) || poll(&c)) goto done;
     if (!options->before_create || options->before_create(options->context)) { fail(&c,"publication-unknown",EIO); goto done; }
     if (named_directories(&c)) goto done;
     report->creation_attempted=1;
@@ -817,6 +1302,7 @@ done:
     if (c.destination>=0 && report->creation_attempted) observe(&c);
     failure_path(&c);
     free(c.identities);
+    free(c.pool);
     close_fd(&c,c.inventory); close_fd(&c,c.values); close_fd(&c,c.ranges); close_fd(&c,c.names);
     close_fd(&c,c.root); close_fd(&c,c.destination); close_fd(&c,c.stage);
     if (report->reason || report->cleanup_error) report->candidate_complete=0;

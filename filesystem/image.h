@@ -287,6 +287,15 @@ enum sfs_status sfs_image_set_xattr(sfs_image *, sfs_inode,
 typedef int (*sfs_xattr_read_fn)(void *, size_t offset, uint8_t *data, size_t length);
 enum sfs_status sfs_image_load_xattr(sfs_image *, sfs_inode, const void *name,
     size_t name_length, size_t length, sfs_xattr_read_fn, void *context, sfs_result *);
+/* Private importer for small attributes on one freshly imported object.
+ * Names and values are borrowed only for this call. Empty values are valid. */
+enum { SFS_LOAD_TAGS = 8, SFS_LOAD_TAG_BYTES = 256 };
+typedef struct {
+    const char *name;
+    size_t name_length, size;
+    uint8_t bytes[SFS_LOAD_TAG_BYTES];
+} sfs_load_tag;
+enum sfs_status sfs_image_load_tags(sfs_image *, sfs_inode, const sfs_load_tag *, size_t, sfs_result *);
 enum sfs_status sfs_image_remove_xattr(sfs_image *, sfs_inode,
     const void *name, size_t name_length, sfs_result *);
 enum sfs_status sfs_image_xattr_size(sfs_image *, sfs_view, sfs_inode,
