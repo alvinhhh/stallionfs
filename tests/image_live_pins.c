@@ -264,13 +264,90 @@ static void reservations_and_limits(void) {
         sfs_diag_fault(0, 0); OK(sfs_image_close(h, &receipt));
     }
 }
+static void pin_publication_bounds(void) {
+    static uint8_t value[16 * CELL], recovered[sizeof(value)];
+    for (size_t i = 0; i < sizeof(value); ++i) value[i] = (uint8_t)(i * 19 + 7);
+    for (unsigned linked = 0; linked <= 1; ++linked) {
+        char name[48];
+        sfs_image *h = fresh(6, name, 4);
+        sfs_inode id;
+        sfs_pin pin = named_pin(h, "file", &id);
+        OK(sfs_image_begin(h, &receipt));
+        OK(sfs_image_pin_set_xattr(h, pin, "fork", 4, value, sizeof(value), &receipt));
+        commit(h);
+        if (!linked) {
+            OK(sfs_image_begin(h, &receipt));
+            OK(sfs_image_unlink_expected(h, 1, "file", 4, id, &receipt));
+            commit(h);
+        }
+        /* One attribute leaf for the unchanged value, no new extent
+         * pages for growth. Linked pins add one inode and one namespace. */
+        for (unsigned grow = 0; grow <= 1; ++grow) {
+            uint64_t start = h->eof, generation = h->current.generation;
+            uint64_t end = start + (2 - grow + 2 * linked) * CELL;
+            for (unsigned exact = 0; exact <= 1; ++exact) {
+                sfs_image_diagnostic_capacity(h, 0);
+                OK(sfs_image_begin(h, &receipt));
+                sfs_image_diagnostic_capacity(h, exact ? end : end - CELL);
+                enum sfs_status e = grow ? sfs_image_pin_resize(h, pin, CELL, &receipt)
+                    : sfs_image_pin_set_xattr(h, pin, "fork", 4, value, sizeof(value), &receipt);
+                if (!exact) {
+                    assert(e == SFS_LIMIT && receipt.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
+                    assert(!receipt.transaction_active && !receipt.poisoned && h->eof == start);
+                    assert(h->current.generation == generation);
+                    bytes(h, pin, "old", 3);
+                } else {
+                    assert(e == SFS_OK && h->eof == end - CELL);
+                    commit(h);
+                    assert(receipt.generation == generation + 1 && receipt.physical_end == end);
+                }
+            }
+        }
+        sfs_image_diagnostic_capacity(h, 0);
+        uint8_t expected[CELL] = {'o','l','d'};
+        bytes(h, pin, expected, sizeof(expected));
+        size_t count;
+        OK(sfs_image_pin_read_xattr(h, pin, "fork", 4, 0, recovered, sizeof(recovered), &count, &receipt));
+        assert(count == sizeof(value) && !memcmp(recovered, value, count));
+        verify(h);
+        OK(sfs_image_close(h, &receipt));
+    }
+}
+
 static void abort_capacity_and_faults(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode id; sfs_pin pin = detached(h, "file", &id);
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_write(h, pin, 8192, "new", 3, &receipt));
     bytes(h, pin, "old", 3); OK(sfs_image_abort(h, &receipt)); bytes(h, pin, "old", 3);
     uint64_t physical = h->eof; OK(sfs_image_begin(h, &receipt)); sfs_image_diagnostic_capacity(h, physical + CELL);
     assert(sfs_image_pin_write(h, pin, 0, "new", 3, &receipt) == SFS_LIMIT && receipt.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
-    assert(!receipt.transaction_active && h->eof == physical); sfs_image_diagnostic_capacity(h, 0); bytes(h, pin, "old", 3);
+    assert(!receipt.transaction_active && h->eof == physical);
+    bytes(h, pin, "old", 3);
+    uint64_t generation = h->current.generation;
+    OK(sfs_image_begin(h, &receipt));
+    OK(sfs_image_pin_write(h, pin, 0, "old", 3, &receipt));
+    assert(h->eof == physical);
+    commit(h);
+    assert(receipt.generation == generation + 1 && receipt.physical_end == physical + CELL);
+    sfs_image_diagnostic_capacity(h, 0);
+    bytes(h, pin, "old", 3);
+    verify(h);
+    OK(sfs_image_close(h, &receipt));
+    /* Switching between two timestamp-only detached batches has the same
+     * single-cell liability, including the prior batch's flush. */
+    h = fresh(6, name, 4);
+    pin = detached(h, "first", &id);
+    sfs_pin second = detached(h, "second", &id);
+    physical = h->eof;
+    sfs_image_diagnostic_capacity(h, physical + CELL);
+    OK(sfs_image_begin(h, &receipt));
+    OK(sfs_image_pin_write(h, pin, 0, "old", 3, &receipt));
+    OK(sfs_image_pin_write(h, second, 0, "old", 3, &receipt));
+    assert(h->eof == physical);
+    commit(h);
+    assert(receipt.physical_end == physical + CELL);
+    sfs_image_diagnostic_capacity(h, 0);
+    bytes(h, pin, "old", 3);
+    bytes(h, second, "old", 3);
     OK(sfs_image_close(h, &receipt));
     h = fresh(6, name, 4); pin = detached(h, "large", &id); uint64_t charged = h->pins->bytes;
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_resize(h, pin, SFS_FILE_MAX, &receipt)); commit(h);
@@ -317,6 +394,55 @@ static void abort_capacity_and_faults(void) {
         close_failure = 1; assert(sfs_image_close(h, &receipt) == SFS_IO); /* Handle consumed. */
     }
 }
+static void continued_fills(void) {
+    static uint8_t data[16 * CELL], observed[sizeof(data)];
+    for (unsigned damage = 0; damage < 2; ++damage) {
+        char name[48];
+        sfs_image *h = fresh(6, name, 4);
+        sfs_inode id;
+        sfs_pin pin = named_pin(h, "fill", &id);
+        uint64_t initial = h->eof;
+        OK(sfs_image_begin(h, &receipt));
+        memset(data, 0xb4, sizeof(data));
+        OK(sfs_image_pin_write(h, pin, 0, data, sizeof(data), &receipt));
+        assert(h->eof == initial + CELL);
+        if (damage) {
+            assert(pwrite(h->fd, "x", 1, (off_t)initial) == 1);
+            assert(sfs_image_pin_write(h, pin, sizeof(data), data, sizeof(data), &receipt) == SFS_CORRUPT);
+            assert(receipt.poisoned && !receipt.transaction_active && h->eof == initial + CELL);
+            OK(sfs_image_close(h, &receipt));
+            OK(sfs_image_open_readonly(parent, name, &h, &receipt));
+            assert(receipt.generation == 2);
+            size_t n;
+            OK(sfs_image_read(h, 0, id, 0, observed, sizeof(observed), &n, &receipt));
+            assert(n == 3 && !memcmp(observed, "old", 3));
+        } else {
+            for (unsigned call = 1; call < 17; ++call) {
+                OK(sfs_image_pin_write(h, pin, call * sizeof(data), data, sizeof(data), &receipt));
+                if (call < 16) assert(h->eof == initial + CELL);
+            }
+            uint64_t after_rollover = h->eof;
+            /* A different run followed by a distinct partial edit. */
+            memset(data, 0xcc, sizeof(data));
+            data[sizeof(data)-1] ^= 1;
+            OK(sfs_image_pin_write(h, pin, 17 * sizeof(data), data, sizeof(data), &receipt));
+            assert(h->eof == after_rollover + 2 * CELL);
+            commit(h);
+            for (unsigned i = 18; i; --i) {
+                size_t n;
+                OK(sfs_image_pin_read(h, pin, (i-1)*sizeof(data), observed, sizeof(observed), &n, &receipt));
+                assert(n == sizeof(data) && !memcmp(observed, data, n));
+                memset(data, 0xb4, sizeof(data));
+            }
+            sfs_pin_stat st;
+            OK(sfs_image_pin_stat(h, pin, &st, &receipt));
+            assert(st.metadata.referenced_data_bytes == 18 * sizeof(data));
+        }
+        verify(h);
+        OK(sfs_image_close(h, &receipt));
+    }
+}
+
 static void detached_integrity(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode id; sfs_pin pin = detached(h, "file", &id);
     /* Unrelated newer IDs/generations must not replace the captured context. */
@@ -387,6 +513,41 @@ static void no_resurrection(sfs_image *h, sfs_inode a, sfs_inode b, sfs_inode li
     assert(sfs_image_stat(h, 0, b, &e, &receipt) == SFS_NOT_FOUND);
     OK(sfs_image_lookup(h, 0, 1, "linked", 6, &e, &receipt)); assert(e.inode == linked);
 }
+/* Reuse one authenticated physical page under several traversal contexts.
+ * The incoming edge and current budgets must still be checked on cache hits. */
+static void cached_leaf_edges(reader r, const node *file, const uint8_t *root) {
+    context parent = root_context(MAP_EXTENT, 1, UINT64_MAX, file->e.size, r.a.minor);
+    unsigned index = page_count(root) - 1;
+    context valid = child_context(root, index, parent);
+    reference child;
+    assert(child_ref(row_at(root, MAP_EXTENT, index, r.a.minor), MAP_EXTENT, &child));
+    uint64_t before = file->extent.offset;
+    const uint8_t *leaf;
+    OK(page_read(&r, &child, before, valid, &leaf));
+    OK(page_read(&r, &child, before, valid, &leaf));
+    uint64_t birth = get64(leaf + 72);
+    context bad = valid;
+    bad.lower.bytes[7] ^= 1;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.upper.bytes[7] ^= 1;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.last = 0;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.eof = from_big(valid.upper.bytes) * CELL;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.map = MAP_INODE;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    assert(page_read(&r, &child, child.offset, valid, &leaf) == SFS_CORRUPT);
+    uint64_t generation = r.a.generation;
+    r.a.generation = birth - 1;
+    assert(page_read(&r, &child, before, valid, &leaf) == SFS_CORRUPT);
+    r.a.generation = generation;
+    OK(page_read(&r, &child, before, valid, &leaf));
+    sfs_verify_budget budget = {.checks=2};
+    r.budget = &budget;
+    assert(page_read(&r, &child, before, valid, &leaf) == SFS_INCOMPLETE);
+    assert(r.incomplete == SFS_INCOMPLETE_CHECKS && !budget.checks);
+}
 static void rollover_leaf_boundaries_and_target_switches(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode aid, bid, cid;
     sfs_pin a = detached(h, "wide", &aid), b = detached(h, "other", &bid), c = named_pin(h, "linked", &cid);
@@ -405,6 +566,7 @@ static void rollover_leaf_boundaries_and_target_switches(void) {
     assert(page_level(root) == 1 && page_count(root) >= 2);
     uint64_t boundary = from_big(row_at(root, MAP_EXTENT, 1, r.a.minor) + 8);
     assert(boundary > 0 && boundary < WIDE_BLOCKS);
+    cached_leaf_edges(r, &inode, root);
     uint8_t crossing[37]; memset(crossing, 0xe3, sizeof(crossing)); uint64_t offset = boundary * CELL - 9;
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_write(h, a, offset, crossing, sizeof(crossing), &receipt)); commit(h);
     memcpy(expected + offset, crossing, sizeof(crossing)); complete_bytes(h, a, expected, WIDE_SIZE);
@@ -575,6 +737,8 @@ int main(int argc, char **argv) {
     assert(argc == 2 && argv[1][0] == '/'); parent = argv[1]; umask(077);
     assert(mkdir(parent, 0700) == 0);
     contents_aliases_snapshots(); replacement_and_types(); reservations_and_limits();
+    continued_fills();
+    pin_publication_bounds();
     abort_capacity_and_faults(); detached_integrity();
     rollover_leaf_boundaries_and_target_switches();
     transaction_metadata_views();

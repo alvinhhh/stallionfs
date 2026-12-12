@@ -281,6 +281,12 @@ enum sfs_status sfs_image_pin_seek_region(sfs_image *, sfs_pin,
  * NULL after_name with zero length starts; otherwise seek strictly after it. */
 enum sfs_status sfs_image_set_xattr(sfs_image *, sfs_inode,
     const void *name, size_t name_length, const void *value, size_t length, sfs_result *);
+/* Private synchronous importer. Supply exactly the requested slice, in
+ * ascending order, without reentering the image. A nonzero callback result
+ * stops the mutation and discards the staging transaction. */
+typedef int (*sfs_xattr_read_fn)(void *, size_t offset, uint8_t *data, size_t length);
+enum sfs_status sfs_image_load_xattr(sfs_image *, sfs_inode, const void *name,
+    size_t name_length, size_t length, sfs_xattr_read_fn, void *context, sfs_result *);
 enum sfs_status sfs_image_remove_xattr(sfs_image *, sfs_inode,
     const void *name, size_t name_length, sfs_result *);
 enum sfs_status sfs_image_xattr_size(sfs_image *, sfs_view, sfs_inode,
@@ -357,6 +363,46 @@ enum sfs_status sfs_image_close(sfs_image *, sfs_result *);
 enum sfs_status sfs_image_verify(sfs_image *, const sfs_verify_budget *, sfs_result *);
 
 enum sfs_status sfs_image_begin(sfs_image *, sfs_result *);
+
+/* Private prepared-clone loader. Only a fresh, empty 0.6 transaction accepts
+ * this stream. Entries are ordered by (parent inode, name bytes), with
+ * each parent already defined. The loader assigns consecutive inodes
+ * starting at 2. Count is the number of distinct inodes. An additional
+ * name supplies only parent, name, length and alias_of (an earlier inode).
+ * It consumes no inode. For an owner with extra_names, next_alias supplies
+ * those same keys in increasing order immediately after the owner's data,
+ * before finish. Each extra key must also occur once in the main stream.
+ * Entry receives the next unused inode, including for additional names.
+ * Data arrives as increasing runs
+ * of mapped blocks, with a short block allowed only at EOF. Symlink data is a
+ * single nonempty target without embedded NUL bytes. No callbacks may
+ * reenter the handle. The caller owns all source cleanup, commit and FULL
+ * verification. Admission is incremental by run. A failed load (including
+ * a late SFS_LIMIT) never installs a partial namespace but can leave an
+ * uncommitted tail. Restart on a new image, never reuse that candidate.
+ * Cancellation is checked before each entry and data run and while
+ * validating the finished namespace. */
+typedef struct {
+    sfs_inode parent;
+    enum sfs_kind kind;
+    uint8_t name[SFS_NAME_MAX];
+    size_t length;
+    uint64_t size, blocks;
+    sfs_metadata_initial metadata;
+    sfs_inode alias_of;
+    uint64_t extra_names;
+} sfs_load_entry;
+typedef struct {
+    void *context;
+    int (*entry)(void *, sfs_inode id, sfs_load_entry *);
+    int (*data)(void *, uint64_t *offset, uint8_t *bytes, size_t capacity, size_t *length);
+    int (*finish)(void *);
+    int (*cancelled)(void *);
+    uint64_t aliases;
+    int (*next_alias)(void *, sfs_inode *parent, uint8_t *name, size_t *length);
+} sfs_load_source;
+enum sfs_status sfs_image_load_sorted(sfs_image *, uint64_t count,
+                                      const sfs_load_source *, sfs_result *);
 enum sfs_status sfs_image_abort(sfs_image *, sfs_result *);
 #ifdef SFS_IMAGE_DIAGNOSTIC_TESTING
 /* Private helper only: boundary injection, absent from ordinary objects. */

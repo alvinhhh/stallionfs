@@ -46,11 +46,11 @@ static int competing, cut, model, cut_at, events;
 static struct {
     int enabled, mode, armed, complete, fd, injections, anchor, slot_written, initialization;
     unsigned reads;
-    size_t consumed;
+    size_t consumed, length;
     uint64_t minimum;
     off_t offset;
     sfs_inode *public_out, canary;
-    unsigned char written[CELL];
+    unsigned char written[2 * CELL];
 } append_readback;
 static struct {
     int enabled, target_slot, fd, parent_fd, auxiliary_parent_fd, image_captured, calls[2], caller_unchanged[2], injections;
@@ -196,6 +196,7 @@ static void reset(const char *kind, int nth) {
     fault = kind; target = nth; reads = writes = fulls = syncs = slots = records = locks = closes = hit = events = 0;
     competing = cut = model = 0; tracked_fd = -1; order[0] = 0;
     memset(&append_readback, 0, sizeof(append_readback));
+    append_readback.length = CELL;
     memset(&creation_write, 0, sizeof(creation_write));
     free(durable); durable = NULL; durable_size = 0;
     image_read_bytes = image_read_attempts = image_append_bytes = 0;
@@ -245,12 +246,12 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
     reads++;
     image_read_attempts += n;
     int targeted_readback = append_readback.enabled && append_readback.armed && !append_readback.complete &&
-        fd == append_readback.fd && at >= append_readback.offset && at < append_readback.offset + CELL;
+        fd == append_readback.fd && at >= append_readback.offset && at < append_readback.offset + (off_t)append_readback.length;
     if (targeted_readback) {
         if (append_readback.anchor) assert(fulls == (append_readback.initialization ? 3 : 2) &&
             slots == (append_readback.initialization ? 2 : 1) && fd == locked_fd);
         if (append_readback.initialization) assert(syncs == 1);
-        assert(at == append_readback.offset + (off_t)append_readback.consumed && n == CELL - append_readback.consumed);
+        assert(at == append_readback.offset + (off_t)append_readback.consumed && n == append_readback.length - append_readback.consumed);
         if (append_readback.public_out) assert(*append_readback.public_out == append_readback.canary);
         append_readback.reads++;
         if (!append_readback.injections && append_readback.mode != 1) {
@@ -267,18 +268,35 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
             if ((target & (1 << i)) && (uint64_t)at == offset) {
                 hit++; errno = i ? ENXIO : EIO; return -1;
             }
+            /* A read spanning the fault returns only its good prefix.
+             * The continuation at the exact fault offset fails above. */
+            if ((target & (1 << i)) && (uint64_t)at < offset && offset - (uint64_t)at < n)
+                n = (size_t)(offset - (uint64_t)at);
         }
     }
     if (is("read_eintr") && !hit++) { errno = EINTR; return -1; }
     if (is("read_zero") && reads == target) { hit++; return 0; }
     if (is("read_error") && reads == target) { hit++; errno = EIO; return -1; }
+    if (is("short_group")) {
+        if (reads == 1) { assert(n == 8 * CELL); n = 2 * CELL + 31; }
+        else { hit++; errno = EIO; return -1; }
+    }
     if (is("read_short") && n > 17) n = 17;
     ssize_t result = pread(fd, p, n, at);
     if (targeted_readback && result > 0) {
-        assert((size_t)result <= CELL - append_readback.consumed &&
+        assert((size_t)result <= append_readback.length - append_readback.consumed &&
                !memcmp(p, append_readback.written + append_readback.consumed, (size_t)result));
         append_readback.consumed += (size_t)result;
-        append_readback.complete = append_readback.consumed == CELL;
+        append_readback.complete = append_readback.consumed == append_readback.length;
+    }
+    if (result > 0 && is("flip_read") && reads == target) { ((unsigned char *)p)[0] ^= 1; hit++; }
+    if (result == 8 * CELL && is("damage_append") && records && !hit) {
+        ((unsigned char *)p)[8 * CELL - 1] ^= 1;
+        hit++;
+    }
+    if (result > 0 && is("flip_group") && reads == 1) {
+        assert(result == 8 * CELL);
+        ((unsigned char *)p)[2 * CELL + 19] ^= 1; hit++;
     }
     if (result > 0) image_read_bytes += (size_t)result;
     if (result > 0) for (unsigned i = 0; i < watch_count; i++) {
@@ -325,7 +343,18 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
     if ((is("write_error") || is("write_zero") || is("enospc")) && writes == target) {
         hit++; errno = is("enospc") ? ENOSPC : EIO; return is("write_zero") ? 0 : -1;
     }
+    /* Inject by cell even when multiple cells share a single transfer. */
+    if (is("write_cell_error") && !slot) {
+        uint64_t boundary = (uint64_t)(target - 1) * CELL;
+        assert(target > 0 && image_append_bytes <= boundary);
+        if (image_append_bytes == boundary) { hit++; errno = EIO; return -1; }
+        if (boundary - image_append_bytes < n) n = (size_t)(boundary - image_append_bytes);
+    }
     if (is("record_error") && !slot) { hit++; errno = EIO; return -1; }
+    if (is("short_append") && !slot) {
+        if (!hit && n == 8 * CELL) { hit++; n = 3 * CELL + 17; }
+        else if (hit) { hit++; errno = ENOSPC; return -1; }
+    }
     if (is("slot_error") && slot && slots == target) { hit++; errno = EIO; return -1; }
     if (is("slot_torn") && slot && slots == target) {
         size_t part = n < 73 ? n : 73; raw_write(fd, p, part, at); hit++; errno = ENOSPC; return -1;
@@ -335,7 +364,7 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
     if (cut && slot) stop_at(fd, p, n < 73 ? n : 73, at);
     ssize_t result = pwrite(fd, p, n, at);
     if (append_readback.enabled && !append_readback.armed && !append_readback.slot_written &&
-        slot == append_readback.anchor && n == CELL && result == CELL &&
+        slot == append_readback.anchor && n == append_readback.length && result == (ssize_t)n &&
         (!append_readback.initialization || (uint64_t)at == append_readback.minimum)) {
         int saved = errno;
         assert(!(at % CELL));
@@ -345,7 +374,8 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
         if (append_readback.public_out) assert(*append_readback.public_out == append_readback.canary);
         append_readback.armed = !append_readback.anchor; append_readback.slot_written = append_readback.anchor;
         append_readback.fd = fd; append_readback.offset = at;
-        memcpy(append_readback.written, p, CELL); errno = saved;
+        assert(n <= sizeof(append_readback.written));
+        memcpy(append_readback.written, p, n); errno = saved;
     }
     if (result > 0 && !slot) image_append_bytes += (size_t)result;
     if (result > 0 && cut && !slot && records == 1) stop_at(fd, NULL, 0, 0);
@@ -893,11 +923,11 @@ static void append_readback_io(void) {
     reset("", 0); create(&h); initial_files(h, &a, &b); close_image(h);
     size_t n; unsigned char *baseline = bytes("image", &n); assert(n >= 4 * CELL && !(n % CELL));
     assert(rename("image", "baseline") == 0);
-    const char *operations[] = {"raw", "add", "commit"};
+    const char *operations[] = {"raw", "add", "commit", "raw-pair"};
     const char *modes[] = {"eintr", "short", "eof", "eio"};
     const char added_name[] = "readback-new";
-    unsigned char payload[2 * CELL]; memset(payload, 'N', sizeof(payload));
-    for (unsigned operation = 0; operation < 3; operation++) for (unsigned mode = 0; mode < 4; mode++) {
+    unsigned char payload[2 * CELL]; memset(payload, 'N', CELL); memset(payload + CELL, 'P', CELL);
+    for (unsigned operation = 0; operation < 4; operation++) for (unsigned mode = 0; mode < 4; mode++) {
         save("image", baseline, n); reset("", 0); int before_descriptors = descriptors(); open_image(&h);
         sfs_result prior; OK(sfs_image_verify(h, &generous, &r)); prior = r;
         assert(prior.generation == 2 && prior.committed_end == n && prior.physical_end == n);
@@ -905,15 +935,17 @@ static void append_readback_io(void) {
         sfs_inode output = UINT64_MAX;
         reset("append-readback", 0);
         append_readback.enabled = 1; append_readback.mode = (int)mode; append_readback.minimum = n;
+        size_t length = operation == 3 ? sizeof(payload) : CELL;
+        append_readback.length = length;
         append_readback.canary = output;
         if (operation == 1) append_readback.public_out = &output;
-        enum sfs_status status = operation == 0 ? sfs_image_write(h, a, 0, payload, sizeof(payload), &r) :
+        enum sfs_status status = (operation == 0 || operation == 3) ? sfs_image_write(h, a, 0, payload, length, &r) :
             operation == 1 ? sfs_image_add(h, SFS_ROOT_INODE, added_name, sizeof(added_name) - 1, SFS_FILE, &output, &r) :
                              sfs_image_commit(h, &r);
         sfs_result observed = r;
         assert(append_readback.armed && append_readback.fd == locked_fd && append_readback.offset == (off_t)n && hit);
-        assert(append_readback.reads == (mode == 0 ? 2u : mode == 1 ? (CELL + 16) / 17 : 1u));
-        assert(append_readback.injections == (mode == 1 ? (int)(CELL / 17) : 1));
+        assert(append_readback.reads == (mode == 0 ? 2u : mode == 1 ? (length + 16) / 17 : 1u));
+        assert(append_readback.injections == (mode == 1 ? (int)((length - 1) / 17) : 1));
         char label[80]; assert(snprintf(label, sizeof(label), "append-readback-%s-%s", operations[operation], modes[mode]) < (int)sizeof(label));
         receipt(label, &observed);
         printf("{\"append_readback\":\"%s\",\"operation\":\"%s\",\"mode\":\"%s\",\"armed_after_full_write\":true,\"offset\":%llu,\"reads\":%u,\"injections\":%d,\"bytes\":%zu,\"complete\":%d,\"records\":%d,\"slots\":%d,\"fulls\":%d,\"output_canary\":%s}\n",
@@ -923,7 +955,7 @@ static void append_readback_io(void) {
         fflush(stdout);
         if (mode < 2) {
             ok(status, &observed);
-            assert(append_readback.complete && append_readback.consumed == CELL && !observed.poisoned && !observed.system_errno);
+            assert(append_readback.complete && append_readback.consumed == length && !observed.poisoned && !observed.system_errno);
             if (operation == 1) assert(output != UINT64_MAX && output > b);
             if (operation != 2) {
                 assert(observed.generation == prior.generation && observed.transaction_active && !slots && !fulls &&
@@ -937,10 +969,10 @@ static void append_readback_io(void) {
             assert(status == SFS_IO && observed.status == SFS_IO && observed.phase == SFS_PHASE_RECORDS && observed.system_errno == EIO);
             assert(observed.generation == prior.generation && observed.committed_end == prior.committed_end &&
                    !memcmp(observed.root_digest, prior.root_digest, sizeof(prior.root_digest)));
-            assert(observed.poisoned && !observed.transaction_active && observed.physical_end == n + CELL &&
+            assert(observed.poisoned && !observed.transaction_active && observed.physical_end == n + length &&
                    !observed.fence_attempted && !observed.fence_succeeded);
             assert(!append_readback.complete && !append_readback.consumed && records == 1 && writes == 1 &&
-                   image_append_bytes == CELL && !slots && !fulls && !syncs);
+                   image_append_bytes == length && !slots && !fulls && !syncs);
             if (operation == 1) assert(output == UINT64_MAX);
             /* No failed cell is accepted as a next record, sealed tree or root. */
             assert(sfs_image_begin(h, &r) == SFS_POISONED && sfs_image_commit(h, &r) == SFS_POISONED);
@@ -951,17 +983,17 @@ static void append_readback_io(void) {
         if (mode >= 2) assert(records == 1 && writes == 1 && !slots && !fulls && !syncs);
         size_t retained_size; unsigned char *retained = bytes("image", &retained_size);
         if (mode < 2) assert(retained_size > n && !memcmp(retained + 8192, baseline + 8192, n - 8192));
-        else assert(retained_size == n + CELL && !memcmp(retained, baseline, n) &&
-                    !memcmp(retained + n, append_readback.written, CELL));
+        else assert(retained_size == n + length && !memcmp(retained, baseline, n) &&
+                    !memcmp(retained + n, append_readback.written, length));
         reset("", 0); open_image(&h); OK(sfs_image_verify(h, &generous, &r));
         assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE && !r.poisoned && !r.transaction_active);
         assert(r.generation == (mode < 2 ? 3u : 2u));
-        if (mode >= 2) assert(r.committed_end == prior.committed_end && r.physical_end == n + CELL &&
+        if (mode >= 2) assert(r.committed_end == prior.committed_end && r.physical_end == n + length &&
                              !memcmp(r.root_digest, prior.root_digest, sizeof(prior.root_digest)));
-        if (mode < 2 && operation == 0) {
+        if (mode < 2 && (operation == 0 || operation == 3)) {
             unsigned char actual[2 * CELL]; size_t got = 0;
             OK(sfs_image_read(h, 0, a, 0, actual, sizeof(actual), &got, &r));
-            assert(got == sizeof(payload) && !memcmp(actual, payload, sizeof(payload)));
+            assert(got == length && !memcmp(actual, payload, length));
         } else expect(h, 0, a, "old-a");
         expect(h, 0, b, "old-b");
         sfs_entry entry; enum sfs_status found = sfs_image_lookup(h, 0, SFS_ROOT_INODE, added_name, sizeof(added_name) - 1, &entry, &r);
@@ -2730,7 +2762,43 @@ static void symlink_versions(void) {
     f = indexed_fixture_version(2, 1, 0, 4); put32(f.p + 12, 3); put32(f.p + CELL + 12, 3); slot_hash(f.p); slot_hash(f.p + CELL); fixture_save(&f);
     reset("", 0); h = NULL; assert(sfs_image_open(root, "image", &h, &r) != SFS_OK && !h); image_unwritten(); retain(1306);
 }
+static int limited_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
+    assert(id == 2);
+    entry->kind = *(enum sfs_kind *)context;
+    entry->metadata = entry->kind == SFS_FILE ? metadata_input(SFS_FILE) : symlink_input();
+    entry->name[0] = 'x'; entry->length = 1; entry->parent = 1;
+    entry->size = 65; entry->blocks = 1;
+    return 0;
+}
+static int limited_data(void *context, uint64_t *at, uint8_t *data, size_t capacity, size_t *n) {
+    assert(*(enum sfs_kind *)context == SFS_SYMLINK && capacity >= 65);
+    *at = 0; *n = 65;
+    memset(data, 'y', *n);
+    return 0;
+}
+static int limited_finish(void *context) { return *(enum sfs_kind *)context != SFS_SYMLINK; }
+static void sorted_symlink_limit(void) {
+    sfs_image *h = NULL;
+    sfs_result r;
+    sfs_metadata_initial dir = metadata_input(SFS_DIRECTORY);
+    reset("", 0); metadata_clock(400);
+    OK(sfs_image_create_metadata_version(root, "image", TEST_CAPACITY, 6, &dir, &h, &r));
+    enum sfs_kind kind = SFS_FILE;
+    sfs_load_source source = {&kind, limited_entry, limited_data, limited_finish, NULL, 0, NULL};
+    OK(sfs_image_begin(h, &r));
+    assert(sfs_image_load_sorted(h, 1, &source, &r) == SFS_LIMIT);
+    assert(r.limit_reason == SFS_LIMIT_FILE_SIZE && !r.transaction_active && r.physical_end == r.committed_end);
+    kind = SFS_SYMLINK;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_load_sorted(h, 1, &source, &r));
+    metadata_commit(h); close_image(h);
+    open_image(&h);
+    unsigned char bytes[65]; memset(bytes, 'y', sizeof(bytes));
+    symlink_expect(h, 0, 2, bytes, sizeof(bytes));
+    symlink_full(h); close_image(h); retain(1307);
+}
 static void symlink_bytes(void) {
+    if (SFS_FILE_MAX == 64) sorted_symlink_limit();
     sfs_image *h; sfs_result r; symlink_create(&h, TEST_CAPACITY); OK(sfs_image_begin(h, &r));
     static const unsigned char opaque[] = {0xFF, '/', '.', '.', '/', 0x80, '/', '.'};
     const char *classes[] = {"x", "missing", "../directory", "/outside/not-present", ".", "..", "a//b/./../c", "target-7"};
@@ -3265,7 +3333,91 @@ static int xattr_name_order(const void *left, const void *right) {
     const xattr_name *a = left, *b = right; size_t n = a->n < b->n ? a->n : b->n; int order = memcmp(a->name, b->name, n);
     return order ? order : a->n < b->n ? -1 : a->n > b->n;
 }
+static void xattr_reuse(void) {
+    const size_t n = 128*CELL + 17;
+    unsigned char *original = malloc(n), *data = malloc(n);
+    assert(original && data);
+    for (size_t i = 0; i < n; ++i) data[i] = original[i] = (unsigned char)(i + i/CELL);
+    sfs_metadata_initial dir = metadata_input(SFS_DIRECTORY);
+    sfs_result r; sfs_image *h = NULL;
+    reset("", 0); metadata_clock(610);
+    OK(sfs_image_create_metadata_version(root, "image", TEST_CAPACITY, 6, &dir, &h, &r));
+    OK(sfs_image_begin(h, &r));
+    sfs_inode id = add(h, 1, "document", SFS_FILE);
+    OK(sfs_image_set_xattr(h, id, "tag", 3, original, n, &r));
+    metadata_commit(h);
+    sfs_view view;
+    OK(sfs_image_begin(h, &r)); OK(sfs_image_snapshot(h, "first", 5, &view, &r)); metadata_commit(h);
+    sfs_pin pin;
+    OK(sfs_image_pin_configure(h, 4, 65536, &r));
+    OK(sfs_image_pin_acquire(h, id, &pin, &r));
+    uint64_t before = r.physical_end;
+    OK(sfs_image_begin(h, &r));
+    metadata_clock(620);
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r));
+    assert(clock_calls == 1);
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end == before + 4*CELL && r.fence_succeeded == 3);
+    sfs_metadata_entry meta = metadata_get(h, 0, id);
+    assert(timestamp_is(meta.change, 620, 621));
+    before = r.physical_end;
+    /* Cross extent leaves and include the partial last cell. */
+    for (unsigned i = 0; i < 7; ++i) data[i*18*CELL] ^= 1;
+    data[n-1] ^= 1;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, "abc", 3, &r));
+    metadata_clock(621);
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r));
+    xattr_expect(h, 0, id, "tag", 3, original, n);
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end <= before + 32*CELL);
+    expect(h, 0, id, "abc");
+    xattr_expect(h, 0, id, "tag", 3, data, n);
+    xattr_expect(h, view, id, "tag", 3, original, n);
+    /* A ninth changed page uses the ordinary dense rebuild. */
+    for (unsigned i = 0; i < 9; ++i) data[i*CELL + 7] ^= 2;
+    before = r.physical_end;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_set_xattr(h, id, "tag", 3, data, n, &r));
+    OK(sfs_image_commit(h, &r));
+    assert(r.physical_end > before + n);
+    xattr_expect(h, 0, id, "tag", 3, data, n);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_unlink(h, 1, "document", 8, &r)); metadata_commit(h);
+    OK(sfs_image_begin(h, &r));
+    data[0] ^= 4;
+    OK(sfs_image_pin_set_xattr(h, pin, "tag", 3, data, n, &r)); metadata_commit(h);
+    size_t got = 0; unsigned char *copy = malloc(n); assert(copy);
+    OK(sfs_image_pin_read_xattr(h, pin, "tag", 3, 0, copy, n, &got, &r));
+    assert(got == n && !memcmp(copy, data, n));
+    free(copy);
+    OK(sfs_image_pin_release(h, pin, &r)); close_image(h);
+    open_image(&h); symlink_full(h);
+    xattr_expect(h, view, id, "tag", 3, original, n);
+    close_image(h); retain(2040);
+
+    xattr_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_set_xattr(h, 1, "tag", 3, original, n, &r)); metadata_commit(h);
+    for (int fault = 0; fault < 2; ++fault) {
+        reset("", 0);
+        xattr_expect(h, 0, 1, "tag", 3, original, n);
+        OK(sfs_image_begin(h, &r));
+        reset(fault ? "write_error" : "flip_group", fault ? 2 : 1);
+        original[n-1] ^= 1;
+        enum sfs_status e = sfs_image_set_xattr(h, 1, "tag", 3, original, n, &r);
+        original[n-1] ^= 1;
+        assert(e == (fault ? SFS_IO : SFS_CORRUPT) && hit == 1 && r.poisoned && !r.transaction_active);
+        if (!fault) image_unwritten();
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        reset("", 0); close_image(h); open_image(&h);
+        xattr_expect(h, 0, 1, "tag", 3, original, n);
+    }
+    symlink_full(h); close_image(h); retain(2041);
+    free(data); free(original);
+}
 static void xattr_values(void) {
+    xattr_reuse();
     sfs_image *h; sfs_result r; xattr_create(&h, TEST_CAPACITY); XEXPECT(sfs_image_begin(h, &r), SFS_OK);
     sfs_inode neighbor = add(h, 1, "neighbor", SFS_FILE);
     static const unsigned char user[] = "user attribute\0\xff", fork[] = "resource\0fork\xff", binary_name[] = {0xFF, '/', 0x80};
@@ -3290,7 +3442,7 @@ static void xattr_values(void) {
     const size_t lengths[] = {4095, 4096, 4097, 65537};
     for (unsigned which = 0; which < 4; which++) {
         size_t n = lengths[which]; unsigned char *value = malloc(n), *out = malloc(n + 2); assert(value && out);
-        for (size_t i = 0; i < n; i++) value[i] = (unsigned char)(i * 73 + 19);
+        for (size_t i = 0; i < n; i++) value[i] = (unsigned char)(i * 73 + 19 + i / CELL);
         XEXPECT(sfs_image_begin(h, &r), SFS_OK); metadata_clock(650 + which); XEXPECT(sfs_image_set_xattr(h, 1, "range", 5, value, n, &r), SFS_OK); assert(clock_calls == 1); metadata_commit(h); xattr_expect(h, 0, 1, "range", 5, value, n);
         const uint64_t offsets[] = {0, 4094, 4096, n, n + 1};
         for (unsigned j = 0; j < 5; j++) {
@@ -3298,6 +3450,25 @@ static void xattr_values(void) {
             XEXPECT(sfs_image_read_xattr(h, 0, 1, "range", 5, offsets[j], capacity ? out + 1 : NULL, capacity, &got, &r), SFS_OK);
             size_t expected = offsets[j] >= n ? 0 : n - (size_t)offsets[j]; if (expected > capacity) expected = capacity;
             assert(got == expected && (!got || !memcmp(out + 1, value + offsets[j], got)) && out[0] == 0xA5 && out[expected + 1] == 0xA5);
+        }
+        if (n == 65537) {
+            /* The warmed extent leaf describes 17 consecutive cells. Dense
+             * reads use the same verified-prefix boundary as file reads. */
+            reset("", 0);
+            xattr_expect(h, 0, 1, "range", 5, value, n);
+            assert(reads == 3 && image_read_bytes == 17*CELL);
+            for (unsigned fault = 0; fault < 2; ++fault) {
+                xattr_expect(h, 0, 1, "range", 5, value, n);
+                reset(fault ? "short_group" : "flip_group", 1);
+                size_t got = 0; memset(out, 0xA5, n + 2);
+                XEXPECT(sfs_image_read_xattr(h, 0, 1, "range", 5, 9, out, n, &got, &r), fault ? SFS_IO : SFS_CORRUPT);
+                assert(hit == 1 && r.poisoned && got == 2*CELL-9 && !memcmp(out, value+9, got));
+                XEXPECT(sfs_image_load_xattr(h, 1, "range", 5, 0, NULL, NULL, &r), SFS_POISONED);
+                for (size_t i = got; i < n+2; ++i) assert(out[i] == 0xA5);
+                reset("", 0);
+                close_image(h);
+                open_image(&h);
+            }
         }
         free(value); free(out);
     }
@@ -3637,7 +3808,7 @@ static void xattr_failures(void) {
     reset("", 0); metadata_commit(h); expect(h, 0, 4, "pending"); xattr_expect(h, 0, 2, "key", 3, "shared", 6); close_image(h); free(before); retain(2423);
     unsigned char value[4097]; for (unsigned i = 0; i < sizeof(value); i++) value[i] = (unsigned char)(i * 17 + 3);
     for (unsigned nth = 1; nth <= 6; nth++) {
-        f = xattr_fixture(1, 3, 1); fixture_save(&f); reset("", 0); open_image(&h); XEXPECT(sfs_image_begin(h, &r), SFS_OK); before = bytes("image", &n); reset("write_error", (int)nth); metadata_clock(922);
+        f = xattr_fixture(1, 3, 1); fixture_save(&f); reset("", 0); open_image(&h); XEXPECT(sfs_image_begin(h, &r), SFS_OK); before = bytes("image", &n); reset("write_cell_error", (int)nth); metadata_clock(922);
         XEXPECT(sfs_image_set_xattr(h, 2, "key", 3, value, sizeof(value), &r), SFS_IO);
         assert(hit && r.phase == SFS_PHASE_RECORDS && r.system_errno == EIO && image_append_bytes == (nth - 1) * UINT64_C(4096) && !fulls && !slots);
         receipt("xattr-producer-write-error", &r); XEXPECT(sfs_image_commit(h, &r), SFS_POISONED); reset("", 0); close_image(h);
@@ -3720,7 +3891,50 @@ static void xattr_sparse_save(fixture *f) {
     for (unsigned i = 0; i < 2; i++) { unsigned char *slot = f->p + i * CELL; mapped_ref(slot + 48, mapping, cells); put64(slot + 104, end); put64(slot + 144, UINT64_C(268435456)); slot_hash(slot); raw_write(fd, slot, CELL, i * CELL); }
     assert(!close(fd)); printf("{\"case\":\"xattr-sparse-target-memo\",\"stored_cell_bytes\":%llu,\"logical_end\":%llu,\"filesystem_allocation_claim\":false}\n", (unsigned long long)(cells * CELL), (unsigned long long)end); fflush(stdout); free(mapping); free(f->p); f->p = NULL;
 }
+/* A complete second leaf lies beyond the declared size. A comparison
+ * ending at the last byte of leaf one cannot establish tree coverage. */
+static void xattr_hidden_leaf(void) {
+    fixture f = fixture_start();
+    f.minor = 5;
+    put32(f.p + 12, 5);
+    unsigned char zero_cell[CELL] = {0}, extents[64 * 72] = {0}, attr[352];
+    fixture_node data = append_cell(&f, 6, zero_cell);
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned char *row = extents + i * 72;
+        put64(row, i);
+        memcpy(row + 8, data.ref, 56);
+        put16(row + 64, CELL);
+    }
+    fixture_node extent = tree(&f, 3, extents, 64);
+    xattr_row(attr, 1, "tag", 3, 32 * CELL, extent.ref, 32);
+    fixture_node attrs = tree(&f, 5, attr, 1), none = {0};
+    fixture_node ns = xattr_space(&f, none, none, attrs, 2, 0);
+    finish_fixture(&f, ns, none);
+    assert(xattr_guard(f.p, f.p, f.n));
+    size_t end = f.n;
+    fixture_save(&f);
+    unsigned char *value = calloc(32, CELL);
+    assert(value);
+    for (unsigned change = 0; change < 2; ++change) {
+        sfs_image *h;
+        sfs_result r;
+        reset("", 0);
+        open_image(&h);
+        OK(sfs_image_begin(h, &r));
+        value[0] = change;
+        reset("", 0);
+        assert(sfs_image_set_xattr(h, 1, "tag", 3, value, 32 * CELL, &r) == SFS_CORRUPT);
+        assert(r.poisoned && !r.transaction_active && r.generation == 1 && r.physical_end == end);
+        image_unwritten();
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        close_image(h);
+    }
+    free(value);
+    retain(2599);
+}
+
 static void xattr_verify(void) {
+    xattr_hidden_leaf();
     fixture f = xattr_fixture(3, 0, 2); size_t n = f.n; unsigned char *baseline = malloc(n); assert(baseline); memcpy(baseline, f.p, n); assert(xattr_guard(f.p, baseline, n)); fixture_save(&f);
     sfs_image *h; sfs_result r; sfs_recovery recovery; reset("", 0); open_image(&h); symlink_full(h); close_image(h); retain(2500);
     const char *cases[] = {"owner-zero", "owner-range", "owner-missing", "wrong-map", "name-nul", "row-padding", "length-count", "empty-extent", "nonempty-null", "hole", "extra", "short-visible", "raw-suffix", "raw-digest", "namespace-padding", "wrong-raw-domain"};
@@ -4623,6 +4837,272 @@ static void hardlink_conflicting_roots(void) {
 }
 static void hardlink_verify(void) { hardlink_semantic_negatives(); hardlink_touched_failures(); hardlink_verify_budgets(); hardlink_creation_collisions(); hardlink_conflicting_roots(); }
 
+
+/* A single range spans several leaves, interior holes and the final hole.
+ * Warming the metadata must never cache a successful raw-cell check. */
+static void range_reads(void) {
+    sfs_image *h; sfs_result r; sfs_inode id;
+    const size_t size = 245 * CELL + 23, start = CELL - 3;
+    unsigned char *expected = calloc(1, size), *got = malloc(size + 1);
+    assert(expected && got);
+    hardlink_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    sfs_metadata_initial mode = metadata_input(SFS_FILE);
+    OK(sfs_image_add_metadata(h, 1, "range", 5, SFS_FILE, &mode, &id, &r));
+    OK(sfs_image_resize(h, id, size, &r));
+    for (unsigned i = 0; i < 80; ++i) {
+        size_t pos = (1 + 3 * i) * CELL + 7;
+        memset(expected + pos, 1 + i, 17);
+        OK(sfs_image_write(h, id, pos, expected + pos, 17, &r));
+    }
+    OK(sfs_image_commit(h, &r));
+    /* The fixture above uses timestamped mutations. Start the read-only
+     * clock assertion after construction, before verification and reads. */
+    assert(clock_calls > 0);
+    clock_calls = 0;
+    OK(sfs_image_verify(h, &generous, &r));
+    assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    size_t count;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        reset("", 0);
+        memset(got, 0xa5, size + 1);
+        OK(sfs_image_read(h, 0, id, start, got, size, &count, &r));
+        assert(count == size - start && !memcmp(expected + start, got, count) && got[count] == 0xa5);
+        assert(!writes && (!pass || reads == 80));
+    }
+    /* Stop in the gap preceding the next block without reading its payload. */
+    reset("flip_read", 2);
+    OK(sfs_image_read(h, 0, id, CELL + 9, got, 3 * CELL - 10, &count, &r));
+    assert(!hit && reads == 1 && count == 3 * CELL - 10 && !memcmp(expected + CELL + 9, got, count));
+    reset("flip_read", 51);
+    memset(got, 0xa5, size + 1);
+    assert(sfs_image_read(h, 0, id, start, got, size, &count, &r) == SFS_CORRUPT);
+    assert(hit == 1 && reads == 51 && !writes && count == 151 * CELL - start);
+    assert(!memcmp(expected + start, got, count));
+    for (size_t i = count; i <= size; ++i) assert(got[i] == 0xa5);
+    reset("", 0);
+    close_image(h);
+    open_image(&h);
+    OK(sfs_image_read(h, 0, id, size, got, 1, &count, &r));
+    assert(!count);
+    OK(sfs_image_read(h, 0, id, size - 10, got, 10, &count, &r));
+    assert(count == 10 && !memcmp(expected + size - 10, got, count));
+    /* One leaf of consecutive data. Test both an invalid digest in the
+     * middle of a group and an I/O error partway through its third cell. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_add_metadata(h, 1, "compact", 7, SFS_FILE, &mode, &id, &r));
+    for (size_t i = 0; i < 16 * CELL; ++i) expected[i] = (unsigned char)(i / CELL + 1);
+    reset("", 0);
+    OK(sfs_image_write(h, id, 0, expected, 16 * CELL, &r));
+    assert(records == 2 && image_append_bytes == 16 * CELL && raw_hashes == 32);
+    OK(sfs_image_commit(h, &r));
+    clock_calls = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count));
+        reset("", 0);
+        OK(sfs_image_read(h, 0, id, 7, got, 16 * CELL - 12, &count, &r));
+        assert(count == 16 * CELL - 12 && !memcmp(got, expected + 7, count));
+        assert(reads == 2 && image_read_bytes == 16 * CELL);
+        reset("", 0);
+        OK(sfs_image_read(h, 0, id, 1, got, CELL, &count, &r));
+        assert(reads == 1 && image_read_bytes == 2 * CELL && count == CELL);
+        reset(pass ? "short_group" : "flip_group", 1);
+        memset(got, 0xa5, 16 * CELL);
+        assert(sfs_image_read(h, 0, id, 7, got, 16 * CELL - 7, &count, &r) == (pass ? SFS_IO : SFS_CORRUPT));
+        assert(hit == 1 && r.poisoned && count == 2 * CELL - 7 && !memcmp(got, expected + 7, count));
+        for (size_t i = count; i < 16 * CELL; ++i) assert(got[i] == 0xa5);
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+    }
+    /* Warmer than a fresh open: verify the old data again even when the
+     * replacement skips the outer bytes and all mappings can be reused. */
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        OK(sfs_image_begin(h, &r));
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count));
+        reset(pass == 0 ? "" : pass == 1 ? "flip_group" : "short_group", 1);
+        assert(!clock_calls);
+        enum sfs_status status = sfs_image_write(h, id, 7, expected + 7, 16 * CELL - 12, &r);
+        assert(clock_calls == 1);
+        clock_calls = 0;
+        image_unwritten();
+        if (!pass) {
+            assert(status == SFS_OK && reads == 2 && raw_hashes == 16);
+            OK(sfs_image_abort(h, &r));
+        } else {
+            assert(status == (pass == 1 ? SFS_CORRUPT : SFS_IO));
+            assert(hit == 1 && r.poisoned && !r.transaction_active);
+            assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        }
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+    }
+    /* A real pending edit must survive a matching disjoint save. A second
+     * edit outside that span must extend it, and an overlapping save must
+     * then compare against the staged values, even if the input is old. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, "X", 1, &r));
+    reset("", 0);
+    OK(sfs_image_write(h, id, 8 * CELL, expected + 8 * CELL, 8 * CELL, &r));
+    assert(reads == 1 && raw_hashes == 8 && !arena_allocations && !overlay_clone_calls);
+    image_unwritten();
+    memcpy(got, expected + 8 * CELL, 8 * CELL);
+    got[7 * CELL] = 'Y';
+    reset("", 0);
+    OK(sfs_image_write(h, id, 8 * CELL, got, 8 * CELL, &r));
+    assert(image_append_bytes == CELL);
+    reset("", 0);
+    OK(sfs_image_write(h, id, 0, expected, 16 * CELL, &r));
+    assert(image_append_bytes == 2 * CELL && clock_calls == 4);
+    OK(sfs_image_commit(h, &r));
+    clock_calls = 0;
+    close_image(h);
+    open_image(&h);
+    OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+    assert(count == 16 * CELL && !memcmp(got, expected, count));
+    /* No reference from a damaged group or partial physical append can be
+     * published. The second attempt starts after the first retained tail. */
+    for (unsigned short_write = 0; short_write < 2; ++short_write) {
+        OK(sfs_image_begin(h, &r));
+        uint64_t before = r.physical_end, generation = r.generation;
+        reset(short_write ? "short_append" : "damage_append", 0);
+        assert(!clock_calls);
+        enum sfs_status status = sfs_image_write(h, id, 16 * CELL, expected, 16 * CELL, &r);
+        assert(clock_calls == 1);
+        clock_calls = 0;
+        assert(status == (short_write ? SFS_IO : SFS_CORRUPT));
+        assert(hit == (short_write ? 2 : 1) && r.poisoned && !r.transaction_active);
+        assert(r.phase == SFS_PHASE_RECORDS && r.generation == generation);
+        assert(!slots && !fulls && r.physical_end == before + (short_write ? 3 * CELL + 17 : 8 * CELL));
+        if (short_write) assert(r.system_errno == ENOSPC);
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL + 1, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count) && r.generation == generation);
+    }
+    close_image(h);
+    free(expected); free(got);
+}
+
+static void metadata_rewrite(void) {
+    sfs_image *h; sfs_result r; sfs_inode id, holes; sfs_view snap;
+    const uint64_t far = 512 * CELL;
+    unsigned char original[3 * CELL], changed[3 * CELL], got[3 * CELL];
+    for (size_t i = 0; i < sizeof(original); i++) original[i] = (unsigned char)(i % 251);
+    hardlink_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    sfs_metadata_initial mode = metadata_input(SFS_FILE);
+    OK(sfs_image_add_metadata(h, 1, "data", 4, SFS_FILE, &mode, &id, &r));
+    OK(sfs_image_add_metadata(h, 1, "holes", 5, SFS_FILE, &mode, &holes, &r));
+    OK(sfs_image_resize(h, holes, 2 * CELL, &r));
+    OK(sfs_image_write(h, id, 0, original, sizeof(original), &r));
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    OK(sfs_image_commit(h, &r));
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_snapshot(h, "old", 3, &snap, &r));
+    OK(sfs_image_commit(h, &r));
+    sfs_metadata_entry old = metadata_get(h, 0, id);
+    assert(old.referenced_data_bytes == 4 * CELL);
+    uint64_t before = r.physical_end;
+    reset("", 0); metadata_clock(1400);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    metadata_clock(1401);
+    OK(sfs_image_write(h, id, 1, original + 1, sizeof(original) - 2, &r));
+    assert(!writes && r.physical_end == before && raw_hashes == 4 && clock_calls == 1);
+    sfs_metadata_entry current = metadata_get(h, 0, id);
+    metadata_equal(&old, &current);
+    OK(sfs_image_commit(h, &r));
+    assert(clock_calls == 1 && r.fence_succeeded == 3 && r.physical_end == before + 3 * CELL);
+    current = metadata_get(h, 0, id);
+    metadata_changed(&current, 1401, 1);
+    assert(current.referenced_data_bytes == old.referenced_data_bytes);
+    current = metadata_get(h, snap, id);
+    metadata_equal(&old, &current);
+
+    /* A mixed request keeps only the changed middle cell. A later identical
+     * write must compare against the pending extent, even across a large gap. */
+    memcpy(changed, original, sizeof(changed));
+    changed[CELL + 31] ^= 1;
+    reset("", 0);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, original, sizeof(original), &r));
+    OK(sfs_image_write(h, id, 0, changed, sizeof(changed), &r));
+    OK(sfs_image_write(h, id, 0, changed, sizeof(changed), &r));
+    metadata_clock(1402);
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    assert(writes == 1 && image_append_bytes == CELL);
+    metadata_commit(h);
+    size_t count;
+    current = metadata_get(h, 0, id);
+    metadata_changed(&current, 1402, 1);
+    OK(sfs_image_read(h, 0, id, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, changed, count));
+    OK(sfs_image_read(h, snap, id, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, original, count));
+
+    /* Zero data in a hole still allocates. Extending a partial mapping
+     * cannot be mistaken for overwriting already-visible zero bytes. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, holes, 5, "\0", 1, &r));
+    OK(sfs_image_write(h, id, far + 3, "\0", 1, &r));
+    OK(sfs_image_commit(h, &r));
+    /* A visible zero and the next hole have equal bytes but different
+     * allocation semantics. The second block must get a new mapping. */
+    unsigned char zeroes[2 * CELL] = {0};
+    OK(sfs_image_begin(h, &r));
+    reset("", 0);
+    OK(sfs_image_write(h, holes, 0, zeroes, sizeof(zeroes), &r));
+    assert(image_append_bytes == CELL);
+    OK(sfs_image_abort(h, &r));
+    assert(metadata_get(h, 0, holes).referenced_data_bytes == CELL);
+    assert(metadata_get(h, 0, id).entry.size == far + 4);
+    assert(metadata_get(h, snap, id).entry.size == far + 3);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, holes, 5, "\0", 1, &r));
+    OK(sfs_image_resize(h, holes, 7, &r));
+    OK(sfs_image_commit(h, &r));
+    current = metadata_get(h, 0, holes);
+    assert(current.entry.size == 7 && current.referenced_data_bytes == CELL);
+
+    /* Timestamp-only writes must remain private until commit, including
+     * after the last directory link goes away. */
+    sfs_pin pin; sfs_pin_stat status;
+    OK(sfs_image_pin_configure(h, 4, UINT64_C(65536), &r));
+    OK(sfs_image_pin_acquire(h, id, &pin, &r));
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_unlink(h, 1, "data", 4, &r));
+    OK(sfs_image_commit(h, &r));
+    OK(sfs_image_pin_stat(h, pin, &status, &r));
+    assert(!status.linked);
+    old = status.metadata;
+    for (int commit = 0; commit < 2; ++commit) {
+        reset("", 0); metadata_clock(1500 + commit);
+        OK(sfs_image_begin(h, &r));
+        OK(sfs_image_pin_write(h, pin, 0, changed, sizeof(changed), &r));
+        OK(sfs_image_pin_write(h, pin, far, "end", 3, &r));
+        assert(!writes);
+        OK(sfs_image_pin_stat_transaction(h, pin, &status, &r));
+        metadata_changed(&status.metadata, 1500 + commit, 1);
+        OK(sfs_image_pin_stat(h, pin, &status, &r));
+        assert(timestamp_equal(status.metadata.change, old.change));
+        if (commit) OK(sfs_image_commit(h, &r));
+        else OK(sfs_image_abort(h, &r));
+        OK(sfs_image_pin_stat(h, pin, &status, &r));
+        if (commit) metadata_changed(&status.metadata, 1501, 1);
+        else assert(timestamp_equal(status.metadata.change, old.change));
+    }
+    OK(sfs_image_pin_read(h, pin, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, changed, count));
+    OK(sfs_image_pin_release(h, pin, &r));
+    OK(sfs_image_verify(h, &generous, &r));
+    close_image(h);
+}
 
 /* A separate finite group lets cache changes run without replaying unrelated campaigns. */
 static uint64_t cache_handle_bytes(sfs_image *h) {
@@ -5828,6 +6308,8 @@ int main(int argc, char **argv) {
     assert(argc==2); int before=descriptors(); directory(argv[1]);
     const unsigned char sentinel[]="owned sentinel must remain unchanged"; save("sentinel",sentinel,sizeof(sentinel));
     if(!strcmp(argv[1],"basic")) basic(); else if(!strcmp(argv[1],"creation")) creation();
+    else if(!strcmp(argv[1],"range-reads")) range_reads();
+    else if(!strcmp(argv[1],"metadata-rewrite")) metadata_rewrite();
     else if(!strcmp(argv[1],"creation-success-alteration")) creation_success_alteration();
     else if(!strcmp(argv[1],"creation-corrective")) creation_corrective();
     else if(!strcmp(argv[1],"creation-readback")) creation_readback_io();

@@ -42,9 +42,21 @@ typedef struct { uint64_t count, next_inode; reference inodes, names, ref; attri
 typedef struct { uint32_t view, length; uint8_t name[SFS_NAME_MAX]; reference ns; } snapshot;
 typedef struct { uint64_t generation, end, capacity; uint8_t uuid[16]; reference root; uint32_t minor; } anchor;
 typedef struct { namespace ns; uint32_t count; snapshot snapshots[SFS_SNAPSHOT_MAX]; reference catalog; } state;
-typedef struct { reference ref; uint64_t stamp; uint8_t *bytes; } cache_entry;
-/* Only count entries are searchable; the first allocated entries own buffers. */
-typedef struct { cache_entry entries[CACHE_COUNT]; uint64_t clock; unsigned count, allocated; } cache;
+/* One-based slot IDs keep zero as the empty link. The fixed-size index never
+ * allocates on a hit or eviction. Only authenticated entries are reachable. */
+#define CACHE_BITS 10u
+#define CACHE_BUCKETS (1u << CACHE_BITS)
+_Static_assert(CACHE_COUNT < UINT16_MAX, "page index link width");
+typedef struct { uint16_t chain, older, newer; } page_link;
+typedef struct {
+    uint16_t head[CACHE_BUCKETS], oldest, newest, used, vacant;
+    page_link links[CACHE_COUNT + 1];
+} page_index;
+typedef struct {
+    reference ref; uint8_t *bytes;
+    uint64_t checked_next, checked_eof, checked_end;
+} cache_entry;
+typedef struct { page_index index; cache_entry entries[CACHE_COUNT]; unsigned allocated; } cache;
 typedef struct arena arena;
 typedef struct tree tree;
 typedef struct batch batch;
@@ -80,10 +92,10 @@ struct sfs_image {
     uint64_t diagnostic_capacity;
 #endif
 };
-typedef struct { uint64_t block, stamp; uint8_t *bytes; int valid, dirty; } aux_entry;
+typedef struct { uint64_t block; uint8_t *bytes; int dirty; } aux_entry;
 typedef struct {
-    int fd, directory, created; char name[48]; uint64_t length, clock;
-    aux_entry entries[CACHE_COUNT]; unsigned count;
+    int fd, directory, created; char name[48]; uint64_t length;
+    page_index index; aux_entry entries[CACHE_COUNT]; unsigned count;
 } auxiliary;
 typedef struct {
     sfs_image *h; anchor a; sfs_verify_budget *budget; auxiliary *aux;
@@ -110,7 +122,12 @@ static void big64(uint8_t *p, uint64_t v) { for (unsigned i = 0; i < 8; ++i) p[7
 static uint64_t from_big(const uint8_t *p) { uint64_t v = 0; for (unsigned i = 0; i < 8; ++i) v = (v << 8) | p[i]; return v; }
 static int add64(uint64_t a, uint64_t b, uint64_t *out) { if (b > UINT64_MAX - a) return 0; *out = a + b; return 1; }
 static int aligned(uint64_t n, uint64_t *out) { uint64_t v; if (!add64(n, ALIGNMENT - 1, &v)) return 0; *out = v & ~(ALIGNMENT - 1); return 1; }
-static int zero(const void *p, size_t n) { const uint8_t *b = p; for (size_t i = 0; i < n; ++i) if (b[i]) return 0; return 1; }
+static int zero(const void *p, size_t n) {
+    static const uint8_t zeros[CELL];
+    const uint8_t *b = p;
+    while (n > CELL) { if (memcmp(b, zeros, CELL)) return 0; b += CELL; n -= CELL; }
+    return !n || !memcmp(b, zeros, n);
+}
 static void encode_ref(uint8_t *p, const reference *r) { memset(p, 0, REF_SIZE); put32(p, r->type); put64(p + 8, r->offset); put64(p + 16, r->length); memcpy(p + 24, r->digest, 32); }
 static int decode_ref(const uint8_t *p, reference *r) { if (get32(p + 4)) return 0; memset(r, 0, sizeof(*r)); r->type = get32(p); r->offset = get64(p + 8); r->length = get64(p + 16); memcpy(r->digest, p + 24, 32); return r->type || zero(p, REF_SIZE); }
 static int same_ref(const reference *a, const reference *b) { return a->type == b->type && a->offset == b->offset && a->length == b->length && !memcmp(a->digest, b->digest, 32); }
@@ -166,7 +183,7 @@ static enum sfs_status mutation_start(sfs_image *, sfs_result *);
 static enum sfs_status mutation_failure(sfs_image *, enum sfs_status, enum sfs_phase, int, int, sfs_result *);
 static void cache_clear(sfs_image *h) { if (!h->cache) return; for (unsigned i = 0; i < h->cache->allocated; ++i) free(h->cache->entries[i].bytes); free(h->cache); h->cache = NULL; }
 /* Invalidate content so commit keeps its existing rereads and checks. */
-static void cache_invalidate(sfs_image *h) { if (h->cache) { h->cache->count = 0; h->cache->clock = 0; } }
+static void cache_invalidate(sfs_image *h) { if (h->cache) memset(&h->cache->index, 0, sizeof(page_index)); }
 void sfs_image_clear_read_cache(sfs_image *h) { if (h) cache_clear(h); }
 static enum sfs_status result(sfs_image *h, enum sfs_status status, enum sfs_phase phase, int error, sfs_result *r) {
     if (r) { memset(r, 0, sizeof(*r)); r->status = status; r->phase = phase; r->system_errno = error;
@@ -188,8 +205,18 @@ static enum sfs_status read_result(sfs_image *h, enum sfs_status code, enum sfs_
     if (h && h->policy != RECOVERY && (code == SFS_IO || code == SFS_CORRUPT || code == SFS_RECOVERY_REQUIRED || code == SFS_UNSUPPORTED)) { h->poisoned = 1; h->phase = phase; discard(h); }
     return result(h, code, phase, error, r);
 }
+static size_t read_prefix(int fd, void *buffer, size_t n, uint64_t at) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t k = pread(fd, (uint8_t *)buffer + done, n - done, (off_t)(at + done));
+        if (k < 0) { if (errno == EINTR) continue; break; }
+        if (!k || (size_t)k > n - done) { errno = EIO; break; }
+        done += (size_t)k;
+    }
+    return done;
+}
 static int read_exact(int fd, void *buffer, size_t n, uint64_t at) {
-    uint8_t *p = buffer; while (n) { ssize_t k = pread(fd, p, n, (off_t)at); if (k < 0 && errno == EINTR) continue; if (k <= 0) { if (!k) errno = EIO; return -1; } if ((size_t)k > n) { errno = EIO; return -1; } p += k; n -= (size_t)k; at += (uint64_t)k; } return 0;
+    return read_prefix(fd, buffer, n, at) == n ? 0 : -1;
 }
 static int write_exact(int fd, const void *buffer, size_t n, uint64_t at) {
     const uint8_t *p = buffer; while (n) { ssize_t k = pwrite(fd, p, n, (off_t)at); if (k < 0 && errno == EINTR) continue; if (k <= 0) { if (!k) errno = EIO; return -1; } if ((size_t)k > n) { errno = EIO; return -1; } p += k; n -= (size_t)k; at += (uint64_t)k; } return 0;
@@ -325,23 +352,69 @@ static enum sfs_status aux_finish(reader *r, enum sfs_status first) {
     if (!first && error) { r->error = error; r->phase = SFS_PHASE_VERIFY_AUX; return SFS_IO; }
     return first;
 }
+static unsigned page_bucket(uint64_t block) {
+    /* Mix the high bits too. Some sparse images place cells a power of two apart. */
+    return (unsigned)((block * UINT64_C(0x9e3779b97f4a7c15)) >> (64u - CACHE_BITS));
+}
+static void page_unlink(page_index *p, uint16_t id) {
+    page_link *v = &p->links[id];
+    if (v->older) p->links[v->older].newer = v->newer;
+    else p->oldest = v->newer;
+    if (v->newer) p->links[v->newer].older = v->older;
+    else p->newest = v->older;
+}
+static void page_recent(page_index *p, uint16_t id) {
+    if (id == p->newest) return;
+    if (id != p->vacant) page_unlink(p, id);
+    p->links[id].older = p->newest;
+    p->links[id].newer = 0;
+    if (p->newest) p->links[p->newest].newer = id;
+    else p->oldest = id;
+    p->newest = id;
+}
+static uint16_t page_victim(const page_index *p) {
+    if (p->vacant) return p->vacant;
+    return p->used == CACHE_COUNT ? p->oldest : (uint16_t)(p->used + 1);
+}
+/* Write back dirty data first, then remove the victim before overwriting its
+ * buffer. An interrupted fill leaves one reusable, unsearchable slot. */
+static void page_reserve(page_index *p, uint16_t id, uint64_t old_block) {
+    if (p->vacant) return;
+    if (id <= p->used) {
+        uint16_t *link = &p->head[page_bucket(old_block)];
+        while (*link != id) link = &p->links[*link].chain;
+        *link = p->links[id].chain;
+        page_unlink(p, id);
+    } else p->used++;
+    p->vacant = id;
+}
+static void page_insert(page_index *p, uint16_t id, unsigned bucket) {
+    p->links[id].chain = p->head[bucket];
+    p->head[bucket] = id;
+    page_recent(p, id);
+    p->vacant = 0;
+}
 static enum sfs_status aux_bytes(reader *r, uint64_t at, aux_entry **out) {
     auxiliary *a = r->aux; uint64_t block = at / CELL;
-    for (unsigned i = 0; i < a->count; ++i) if (a->entries[i].valid && a->entries[i].block == block) { a->entries[i].stamp = ++a->clock; *out = &a->entries[i]; return SFS_OK; }
-    unsigned slot = a->count;
-    if (slot == CACHE_COUNT) { slot = 0; for (unsigned i = 1; i < a->count; ++i) if (a->entries[i].stamp < a->entries[slot].stamp) slot = i; }
-    else { a->entries[slot].bytes = calloc(1, CELL); if (!a->entries[slot].bytes) return SFS_NOMEM; a->count++; }
-    aux_entry *v = &a->entries[slot]; enum sfs_status e;
-    if (v->valid && v->dirty) { uint64_t offset = v->block * CELL; size_t n = a->length - offset < CELL ? (size_t)(a->length - offset) : CELL;
+    unsigned bucket = page_bucket(block);
+    for (uint16_t id = a->index.head[bucket]; id; id = a->index.links[id].chain) {
+        aux_entry *v = &a->entries[id - 1];
+        if (v->block == block) { page_recent(&a->index, id); *out = v; return SFS_OK; }
+    }
+    uint16_t id = page_victim(&a->index);
+    aux_entry *v = &a->entries[id - 1]; enum sfs_status e;
+    if (id > a->count) { v->bytes = calloc(1, CELL); if (!v->bytes) return SFS_NOMEM; a->count++; }
+    if (v->dirty) { uint64_t offset = v->block * CELL; size_t n = a->length - offset < CELL ? (size_t)(a->length - offset) : CELL;
         e = charge(r, SFS_INCOMPLETE_AUX_IO, n); if (e) return e;
         if (write_exact(a->fd, v->bytes, n, offset)) return io_failure(r, SFS_PHASE_VERIFY_AUX);
     }
-    v->valid = v->dirty = 0;
+    page_reserve(&a->index, id, v->block);
+    v->dirty = 0;
     uint64_t offset = block * CELL; if (offset >= a->length || at > a->length - 128) return SFS_CORRUPT;
     size_t n = a->length - offset < CELL ? (size_t)(a->length - offset) : CELL;
     e = charge(r, SFS_INCOMPLETE_AUX_IO, n); if (e) return e;
     memset(v->bytes, 0, CELL); if (read_exact(a->fd, v->bytes, n, offset)) return io_failure(r, SFS_PHASE_VERIFY_AUX);
-    v->block = block; v->stamp = ++a->clock; v->valid = 1; *out = v; return SFS_OK;
+    v->block = block; page_insert(&a->index, id, bucket); *out = v; return SFS_OK;
 }
 static enum sfs_status memo(reader *r, const reference *ref, uint8_t entry[128], int writing) {
     if (!r->aux) { if (!writing) memset(entry, 0, 128); return SFS_OK; }
@@ -358,27 +431,32 @@ static enum sfs_status metadata(reader *r, const reference *ref, unsigned type, 
     if (r->aux && !get32(entry + 4)) { put32(entry + 4, type); memcpy(entry + 8, ref->digest, 32); e = memo(r, ref, entry, 1); if (e) return e; }
     if (!r->h->cache) { r->h->cache = calloc(1, sizeof(cache)); if (!r->h->cache) return SFS_NOMEM; }
     cache *c = r->h->cache;
-    for (unsigned i = 0; i < c->count; ++i) if (same_ref(&c->entries[i].ref, ref)) { if (memcmp(c->entries[i].bytes, record_magic(r->a.minor), 8)) return SFS_CORRUPT; c->entries[i].stamp = ++c->clock; *out = c->entries[i].bytes; return SFS_OK; }
+    unsigned bucket = page_bucket(ref->offset / CELL);
+    for (uint16_t id = c->index.head[bucket]; id; id = c->index.links[id].chain) {
+        cache_entry *v = &c->entries[id - 1];
+        if (!same_ref(&v->ref, ref)) continue;
+        if (memcmp(v->bytes, record_magic(r->a.minor), 8)) return SFS_CORRUPT;
+        page_recent(&c->index, id); *out = v->bytes; return SFS_OK;
+    }
     e = charge(r, SFS_INCOMPLETE_METADATA_READ, CELL); if (e) return e;
     e = charge(r, SFS_INCOMPLETE_METADATA_HASH, CELL); if (e) return e;
-    unsigned slot = c->count;
-    if (slot == CACHE_COUNT) { slot = 0; for (unsigned i = 1; i < c->count; ++i) if (c->entries[i].stamp < c->entries[slot].stamp) slot = i; }
-    else {
-        if (slot == c->allocated) { uint8_t *bytes = malloc(CELL); if (!bytes) return SFS_NOMEM; c->entries[slot].bytes = bytes; c->allocated++; }
-        c->count++;
-    }
-    cache_entry *v = &c->entries[slot]; memset(&v->ref, 0, sizeof(v->ref));
+    uint16_t id = page_victim(&c->index);
+    cache_entry *v = &c->entries[id - 1];
+    if (id > c->allocated) { v->bytes = malloc(CELL); if (!v->bytes) return SFS_NOMEM; c->allocated++; }
+    page_reserve(&c->index, id, v->ref.offset / CELL);
+    v->checked_end = 0;
     if (read_exact(r->h->fd, v->bytes, CELL, ref->offset)) return io_failure(r, SFS_PHASE_READ);
     uint8_t digest[32]; hash_cell(v->bytes, type, r->a.uuid, digest, r->a.minor);
     if (memcmp(digest, ref->digest, 32) || memcmp(v->bytes, record_magic(r->a.minor), 8) || get32(v->bytes + 8) != type || get32(v->bytes + 12) || get64(v->bytes + 16) != 4032 || memcmp(v->bytes + 24, r->a.uuid, 16) || !zero(v->bytes + 40, 24)) return SFS_CORRUPT;
-    v->ref = *ref; v->stamp = ++c->clock; *out = v->bytes; return SFS_OK;
+    v->ref = *ref; page_insert(&c->index, id, bucket); *out = v->bytes; return SFS_OK;
 }
 static enum sfs_status raw_read(reader *r, const reference *ref, uint64_t before, unsigned visible, int require_no_nul, uint8_t *out) {
     enum sfs_status e = bounds(r, ref, RAW, before); if (e) return e;
     if (!visible || visible > CELL || (require_no_nul && !symlink_capable(r->a.minor))) return SFS_CORRUPT;
     if (require_no_nul) { e = charge(r, SFS_INCOMPLETE_CHECKS, 1); if (e) return e; }
-    uint8_t entry[128]; e = memo(r, ref, entry, 0); if (e) return e;
-    if (!zero(entry, sizeof(entry))) {
+    uint8_t entry[128];
+    if (r->aux) { e = memo(r, ref, entry, 0); if (e) return e; }
+    if (r->aux && !zero(entry, sizeof(entry))) {
         uint64_t first_zero = get64(entry + 40), nonzero = get64(entry + 56);
         if (get32(entry) != 2 || get32(entry + 4) != RAW || memcmp(entry + 8, ref->digest, 32) || get64(entry + 48) || nonzero > CELL ||
             (symlink_capable(r->a.minor) ? first_zero > CELL || first_zero > nonzero : first_zero != 0)) return SFS_CORRUPT;
@@ -388,9 +466,19 @@ static enum sfs_status raw_read(reader *r, const reference *ref, uint64_t before
     e = charge(r, SFS_INCOMPLETE_RAW, 1); if (e) return e;
     uint8_t bytes[CELL], digest[32]; if (read_exact(r->h->fd, bytes, CELL, ref->offset)) return io_failure(r, SFS_PHASE_READ);
     hash_cell(bytes, RAW, r->a.uuid, digest, r->a.minor); if (memcmp(digest, ref->digest, 32)) return SFS_CORRUPT;
-    unsigned first_zero = CELL, nonzero = 0;
-    if (symlink_capable(r->a.minor)) { for (unsigned i = 0; i < CELL; ++i) { if (bytes[i]) nonzero = i + 1; else if (first_zero == CELL) first_zero = i; } }
-    else { nonzero = CELL; while (nonzero && !bytes[nonzero - 1]) nonzero--; }
+    /* Ordinary reads need only this reference's tail and link constraints.
+     * A full verifier also needs both extrema for other uses of this cell. */
+    if (!r->aux) {
+        if (!zero(bytes + visible, CELL - visible) || (require_no_nul && memchr(bytes, 0, visible))) return SFS_CORRUPT;
+        if (out) memcpy(out, bytes, CELL);
+        return SFS_OK;
+    }
+    unsigned first_zero = CELL, nonzero = CELL;
+    if (symlink_capable(r->a.minor)) {
+        const uint8_t *first = memchr(bytes, 0, CELL);
+        if (first) first_zero = (unsigned)(first - bytes);
+    }
+    while (nonzero && !bytes[nonzero - 1]) nonzero--;
     if (nonzero > visible || (require_no_nul && first_zero < visible)) return SFS_CORRUPT;
     memset(entry, 0, sizeof(entry)); put32(entry, 2); put32(entry + 4, RAW); memcpy(entry + 8, ref->digest, 32);
     if (symlink_capable(r->a.minor)) put64(entry + 40, first_zero); put64(entry + 56, nonzero);
@@ -415,14 +503,41 @@ static int child_ref(const uint8_t *v, unsigned map, reference *ref) { return de
 static void put_child_ref(uint8_t *v, unsigned map, const reference *ref) { encode_ref(v + (variable_key(map) ? 271 : 16), ref); }
 static context root_context(unsigned map, unsigned level, uint64_t next, uint64_t eof, unsigned minor) { context c; memset(&c, 0, sizeof(c)); c.map = map; c.level = level; c.minor = minor; c.root = 1; c.next_inode = next; c.eof = eof; return c; }
 static context child_context(const uint8_t *b, unsigned i, context c) { c.root = 0; c.level--; c.lower = row_key(row_at(b, c.map, i, c.minor), c.map, c.level + 1); c.last = i + 1 == page_count(b); c.upper = c.last ? page_max(b) : row_key(row_at(b, c.map, i + 1, c.minor), c.map, c.level + 1); return c; }
-static enum sfs_status page_read(reader *r, const reference *ref, uint64_t before, context c, const uint8_t **out) {
-    if (c.minor != r->a.minor) return SFS_CORRUPT;
-    enum sfs_status e = metadata(r, ref, INDEX, before, out); if (e) return e;
-    e = charge(r, SFS_INCOMPLETE_CHECKS, 1); if (e) return e;
-    const uint8_t *b = *out; unsigned n = page_count(b), level = page_level(b); key min = page_min(b), max = page_max(b);
-    if (c.map < MAP_INODE || c.map > MAP_BACKREF || (c.map == MAP_BACKREF && r->a.minor != 6) || (c.map == MAP_XATTR && !xattr_capable(r->a.minor)) || get32(b + 64) != c.map || level != c.level || level >= MAX_HEIGHT || !n || n > maximum(c.map, level, r->a.minor) || n < (c.root ? (level ? 2 : 1) : minimum(c.map, level, r->a.minor)) || !get64(b + 72) || get64(b + 72) > r->a.generation || !zero(b + 80, 8) || !zero(b + 92, 20) || !zero(b + 638, 2)) return SFS_CORRUPT;
-    if (min.length < (variable_key(c.map) ? 9 : 8) || min.length > (variable_key(c.map) ? 263 : 8) || max.length < (variable_key(c.map) ? 9 : 8) || max.length > (variable_key(c.map) ? 263 : 8) || !zero(b + 112 + min.length, 263 - min.length) || !zero(b + 375 + max.length, 263 - max.length) || keycmp(&min, &max) > 0) return SFS_CORRUPT;
-    if (!c.root && (keycmp(&min, &c.lower) || (c.last ? keycmp(&max, &c.upper) != 0 : keycmp(&max, &c.upper) >= 0))) return SFS_CORRUPT;
+static int bytes_compare(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    int cmp = memcmp(a, b, an < bn ? an : bn);
+    return cmp ? cmp : (an > bn) - (an < bn);
+}
+static enum sfs_status check_page(reader *r, const reference *ref, context c, const uint8_t *b) {
+    enum sfs_status e = charge(r, SFS_INCOMPLETE_CHECKS, 1); if (e) return e;
+    unsigned n = page_count(b), level = page_level(b);
+    if (c.map < MAP_INODE || c.map > MAP_BACKREF || (c.map == MAP_BACKREF && r->a.minor != 6) ||
+        (c.map == MAP_XATTR && !xattr_capable(r->a.minor)) || get32(b + 64) != c.map ||
+        level != c.level || level >= MAX_HEIGHT || !n || n > maximum(c.map, level, r->a.minor) ||
+        n < (c.root ? (level ? 2 : 1) : minimum(c.map, level, r->a.minor)) ||
+        !get64(b + 72) || get64(b + 72) > r->a.generation) return SFS_CORRUPT;
+    unsigned lo = get16(b + 88), hi = get16(b + 90);
+    if (variable_key(c.map) ? (lo < 9 || lo > 263 || hi < 9 || hi > 263) : (lo != 8 || hi != 8))
+        return SFS_CORRUPT;
+    if (!c.root) {
+        int upper = bytes_compare(b + 375, hi, c.upper.bytes, c.upper.length);
+        if (bytes_compare(b + 112, lo, c.lower.bytes, c.lower.length) ||
+            (c.last ? upper != 0 : upper >= 0)) return SFS_CORRUPT;
+    }
+    /* metadata made this immutable, full-reference hit the most recent page.
+     * Recheck incoming fences, occupancy and generation above on every edge.
+     * Reuse the row proof only in the exact same counter and size context.
+     * Budgeted walks still visit and charge every row and outgoing edge. */
+    cache_entry *proof = NULL;
+    if (!r->budget && !r->aux) {
+        cache *pages = r->h->cache;
+        proof = &pages->entries[pages->index.newest - 1];
+        if (proof->checked_end == r->a.end && proof->checked_next == c.next_inode && proof->checked_eof == c.eof) return SFS_OK;
+    }
+    /* Padding and row order depend only on these immutable bytes. */
+    key min = page_min(b), max = page_max(b);
+    if (!zero(b + 80, 8) || !zero(b + 92, 20) || !zero(b + 638, 2) ||
+        !zero(b + 112 + lo, 263 - lo) || !zero(b + 375 + hi, 263 - hi) ||
+        keycmp(&min, &max) > 0) return SFS_CORRUPT;
     unsigned step = stride(c.map, level, r->a.minor); if (!zero(b + PAGE_HEAD + step * n, CELL - PAGE_HEAD - step * n)) return SFS_CORRUPT;
     key previous = {0};
     for (unsigned i = 0; i < n; ++i) {
@@ -453,11 +568,21 @@ static enum sfs_status page_read(reader *r, const reference *ref, uint64_t befor
             e = bounds(r, &ns, NAMESPACE, ref->offset); if (e) return e;
         } else return SFS_CORRUPT;
     }
-    if (!level && keycmp(&previous, &max)) return SFS_CORRUPT; return SFS_OK;
+    if (!level && keycmp(&previous, &max)) return SFS_CORRUPT;
+    if (proof) { proof->checked_next = c.next_inode; proof->checked_eof = c.eof; proof->checked_end = r->a.end; }
+    return SFS_OK;
+}
+static enum sfs_status page_read(reader *r, const reference *ref, uint64_t before, context c, const uint8_t **out) {
+    if (c.minor != r->a.minor) return SFS_CORRUPT;
+    enum sfs_status e = metadata(r, ref, INDEX, before, out);
+    return e ? e : check_page(r, ref, c, *out);
 }
 static enum sfs_status root_page(reader *r, const reference *ref, unsigned map, uint64_t next, uint64_t eof, const uint8_t **out) {
-    const uint8_t *b; enum sfs_status e = metadata(r, ref, INDEX, r->a.end, &b); if (e) return e;
-    unsigned level = page_level(b); if (level >= MAX_HEIGHT) return SFS_CORRUPT; return page_read(r, ref, r->a.end, root_context(map, level, next, eof, r->a.minor), out);
+    enum sfs_status e = metadata(r, ref, INDEX, r->a.end, out); if (e) return e;
+    unsigned level = page_level(*out); if (level >= MAX_HEIGHT) return SFS_CORRUPT;
+    context c = root_context(map, level, next, eof, r->a.minor);
+    if (r->budget || r->aux) return page_read(r, ref, r->a.end, c, out);
+    return check_page(r, ref, c, *out);
 }
 
 /* Link shape and byte semantics are per-reference checks, never generic memo success. */
@@ -474,41 +599,107 @@ static enum sfs_status link_target(reader *r, const node *n, uint8_t *out) {
 typedef struct { reference ref; uint64_t before; context context; unsigned index; } cursor_frame;
 typedef struct { reader *reader; cursor_frame frames[MAX_HEIGHT]; unsigned depth, map; uint64_t next_inode, eof; } cursor;
 _Static_assert(sizeof(cursor) == 10272, "bounded reusable cursor");
-static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek) {
-    memset(c, 0, sizeof(*c)); c->reader = r; c->map = map; c->next_inode = next; c->eof = eof;
+/* Compare keys directly in a checked row. Branch keys are big endian,
+ * leaf numbers are little endian, and names have no terminator on disk. */
+static int row_compare(const uint8_t *row, unsigned map, unsigned level, const key *seek) {
+    if (level) return bytes_compare(row+8, get32(row), seek->bytes, seek->length);
+    if (seek->length < 8) {
+        key actual = row_key(row, map, 0);
+        return keycmp(&actual, seek);
+    }
+    uint64_t n = map == MAP_SNAPSHOT ? get32(row) : get64(row);
+    uint64_t target = from_big(seek->bytes);
+    if (n != target) return n < target ? -1 : 1;
+    if (!variable_key(map)) return seek->length == 8 ? 0 : -1;
+    return bytes_compare(row+12, get32(row+8), seek->bytes+8, seek->length-8);
+}
+/* Borrowed rows are valid only until the next metadata lookup. */
+typedef struct { const uint8_t *rows; unsigned count; } leaf_window;
+static enum sfs_status cursor_seek(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek, leaf_window *match) {
+    if (match) *match = (leaf_window){0};
+    /* Frames are fully initialized as they enter the active prefix. */
+    c->depth = 0; c->reader = r; c->map = map; c->next_inode = next; c->eof = eof;
     if (!root.type) return SFS_OK;
     const uint8_t *b; enum sfs_status e = root_page(r, &root, map, next, eof, &b); if (e) return e;
     c->frames[0] = (cursor_frame){ .ref = root, .before = r->a.end, .context = root_context(map, page_level(b), next, eof, r->a.minor) }; c->depth = 1;
     if (!seek) return SFS_OK;
     for (;;) {
-        cursor_frame *f = &c->frames[c->depth - 1]; e = page_read(r, &f->ref, f->before, f->context, &b); if (e) return e;
-        unsigned n = page_count(b), i = 0;
-        if (!f->context.level) { while (i < n) { key k = row_key(row_at(b, map, i, r->a.minor), map, 0); if (keycmp(&k, seek) >= 0) break; i++; } f->index = i; return SFS_OK; }
-        while (i + 1 < n) { key k = row_key(row_at(b, map, i + 1, r->a.minor), map, f->context.level); if (keycmp(&k, seek) > 0) break; i++; }
+        cursor_frame *f = &c->frames[c->depth - 1];
+        if (c->depth > 1 || r->budget) { e = page_read(r, &f->ref, f->before, f->context, &b); if (e) return e; }
+        /* Lower bound in a leaf. In a branch, take the child preceding
+         * the first strictly greater fence, clamping to the first child. */
+        unsigned level = f->context.level, i = level ? 1u : 0u, limit = page_count(b);
+        while (i < limit) {
+            unsigned mid = i + (limit - i) / 2;
+            int cmp = row_compare(row_at(b, map, mid, r->a.minor), map, level, seek);
+            if (cmp < 0 || (level && !cmp)) i = mid + 1;
+            else limit = mid;
+        }
+        if (!level) {
+            f->index = i;
+            if (match && i < page_count(b) && !r->budget && !r->aux)
+                *match = (leaf_window){row_at(b, map, i, r->a.minor), page_count(b) - i};
+            return SFS_OK;
+        }
+        i--;
         if (c->depth == MAX_HEIGHT) return SFS_CORRUPT;
         reference child; if (!child_ref(row_at(b, map, i, r->a.minor), map, &child)) return SFS_CORRUPT;
         context ctx = child_context(b, i, f->context); f->index = i + 1;
         c->frames[c->depth++] = (cursor_frame){ .ref = child, .before = f->ref.offset, .context = ctx };
     }
 }
-static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) {
-    *found = 0;
+static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek) {
+    return cursor_seek(c, r, root, map, next, eof, seek, NULL);
+}
+/* Borrow a checked leaf until the next metadata access on this handle. */
+static enum sfs_status cursor_window(cursor *c, const uint8_t **rows, unsigned *count) {
+    *count = 0;
     while (c->depth) {
         cursor_frame *f = &c->frames[c->depth - 1]; const uint8_t *b;
         enum sfs_status e = page_read(c->reader, &f->ref, f->before, f->context, &b); if (e) return e;
         unsigned n = page_count(b); if (f->index > n) return SFS_CORRUPT;
         if (f->index == n) { c->depth--; continue; }
+        if (!f->context.level) {
+            *rows = row_at(b, c->map, f->index, c->reader->a.minor);
+            *count = n - f->index;
+            return SFS_OK;
+        }
         unsigned i = f->index++;
-        if (!f->context.level) { memset(out, 0, MAX_ROW); memcpy(out, row_at(b, c->map, i, c->reader->a.minor), stride(c->map, 0, c->reader->a.minor)); *found = 1; return SFS_OK; }
         if (c->depth == MAX_HEIGHT) return SFS_CORRUPT;
         reference child; if (!child_ref(row_at(b, c->map, i, c->reader->a.minor), c->map, &child)) return SFS_CORRUPT;
         context ctx = child_context(b, i, f->context);
         c->frames[c->depth++] = (cursor_frame){ .ref = child, .before = f->ref.offset, .context = ctx };
     } return SFS_OK;
 }
+static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) {
+    const uint8_t *rows; unsigned count; *found = 0;
+    enum sfs_status e = cursor_window(c, &rows, &count);
+    if (e || !count) return e;
+    c->frames[c->depth-1].index++;
+    memset(out, 0, MAX_ROW);
+    memcpy(out, rows, stride(c->map, 0, c->reader->a.minor));
+    *found = 1;
+    return SFS_OK;
+}
 static enum sfs_status index_get(reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *k, uint8_t out[MAX_ROW], int *found) {
-    cursor c; enum sfs_status e = cursor_start(&c, r, root, map, next, eof, k); if (e) return e;
-    e = cursor_next(&c, out, found); if (!e && *found) { key actual = row_key(out, map, 0); if (keycmp(&actual, k)) *found = 0; } return e;
+    cursor c;
+    leaf_window leaf;
+    enum sfs_status e = cursor_seek(&c, r, root, map, next, eof, k, &leaf);
+    if (e) return e;
+    const uint8_t *row = leaf.rows;
+    if (row) {
+        *found = !row_compare(row, map, 0, k);
+        if (*found) {
+            unsigned bytes = stride(map, 0, r->a.minor);
+            memcpy(out, row, bytes); memset(out+bytes, 0, MAX_ROW-bytes);
+        }
+        return SFS_OK;
+    }
+    /* Preserve successor validation across leaf boundaries and every
+     * verification charge on budgeted paths. */
+    e = cursor_next(&c, out, found);
+    if (!e && *found && row_compare(out, map, 0, k)) *found = 0;
+    return e;
 }
 static enum sfs_status namespace_read(reader *r, reference ref, uint64_t before, namespace *ns) {
     const uint8_t *b; enum sfs_status e = metadata(r, &ref, NAMESPACE, before, &b); if (e) return e;
@@ -574,13 +765,42 @@ static enum sfs_status reverse_first(reader *r, const namespace *ns, const node 
     key k = page_min(b); int found; e = index_get(r, n->reverse, MAP_BACKREF, ns->next_inode, n->e.inode, &k, row, &found);
     return e ? e : found && get64(row + 267) == n->e.inode ? SFS_OK : SFS_CORRUPT;
 }
+static enum sfs_status canonical_name(reader *r, const namespace *ns, const node *n) {
+    key k = name_key(n->e.parent, n->e.name, n->e.name_length);
+    uint8_t row[MAX_ROW]; int found;
+    if (r->a.minor != 6) {
+        enum sfs_status e = index_get(r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, &k, row, &found);
+        return e ? e : found && get64(row+267) == n->e.inode ? SFS_OK : SFS_CORRUPT;
+    }
+    enum sfs_status e = name_member(r, ns, n, &k);
+    if (e || n->nlink == 1) return e;
+    e = reverse_first(r, ns, n, row);
+    if (e) return e;
+    key first = row_key(row, MAP_BACKREF, 0);
+    return keycmp(&first, &k) ? SFS_CORRUPT : SFS_OK;
+}
 static enum sfs_status node_get(reader *r, const namespace *ns, sfs_inode id, int canonical, node *out) {
     if (id == 1) { memset(out, 0, sizeof(*out)); out->e.inode = out->e.parent = 1; out->e.kind = SFS_DIRECTORY; out->attributes = ns->attributes; out->nlink = 1; return SFS_OK; }
     key k = number_key(id); uint8_t row[MAX_ROW]; int found; enum sfs_status e = index_get(r, ns->inodes, MAP_INODE, ns->next_inode, ns->name_count, &k, row, &found); if (e) return e; if (!found) return SFS_NOT_FOUND;
     decode_node(row, out, r->a.minor);
-    if (canonical) { k = name_key(out->e.parent, out->e.name, out->e.name_length);
-        if (r->a.minor == 6) { e = name_member(r, ns, out, &k); if (e) return e; if (out->nlink > 1) { e = reverse_first(r, ns, out, row); if (e) return e; key first = row_key(row, MAP_BACKREF, 0); if (keycmp(&first, &k)) return SFS_CORRUPT; } }
-        else { e = index_get(r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, &k, row, &found); if (e) return e; if (!found || get64(row + 267) != id) return SFS_CORRUPT; }
+    return canonical ? canonical_name(r, ns, out) : SFS_OK;
+}
+/* The caller has checked the parent directory and holds the exact forward
+ * name row from that namespace. Its sole owner must point straight back.
+ * Multiple links still require both the representative and reverse index. */
+static enum sfs_status named_node(reader *r, const namespace *ns, const uint8_t row[MAX_ROW], node *out) {
+    enum sfs_status e = node_get(r, ns, get64(row+267), 0, out);
+    if (e) return e == SFS_NOT_FOUND ? SFS_CORRUPT : e;
+    if (out->nlink == 1) {
+        if (out->reverse.type || out->e.parent != get64(row) || out->e.name_length != get32(row+8) ||
+            memcmp(out->e.name, row+12, out->e.name_length)) return SFS_CORRUPT;
+    } else {
+        e = canonical_name(r, ns, out);
+        if (e) return e;
+        key k = row_key(row, MAP_NAME, 0);
+        e = name_member(r, ns, out, &k);
+        if (e) return e;
+        entry_name(out, row);
     }
     return SFS_OK;
 }
@@ -786,24 +1006,55 @@ static int reserve_cells(sfs_image *h, uint64_t cells) {
     }
     return 1;
 }
-static enum sfs_status append_prepared(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining, const reference *prepared) {
-    if (!*remaining || !reserve_cells(h, 1)) return SFS_LIMIT;
-    uint64_t at; if (!aligned(h->eof < DATA_START ? DATA_START : h->eof, &at)) return SFS_LIMIT;
+enum { RAW_RUN = 8 };
+/* One append followed by one mandatory descriptor readback. A run is a
+ * contiguous slice of private, already prepared bytes, never caller memory.
+ * Each cell keeps its own sealed reference. Publish none until all match. */
+static enum sfs_status append_run(sfs_image *h, unsigned type, const uint8_t *bytes, unsigned cells,
+                                  reference *out, uint64_t *remaining, const reference *prepared) {
+    if (!cells || cells > RAW_RUN || (cells > 1 && type != RAW)) return SFS_CORRUPT;
+    if (*remaining < cells || !reserve_cells(h, cells)) return SFS_LIMIT;
+    uint64_t start = h->eof < DATA_START ? DATA_START : h->eof, at;
+    if (!aligned(start, &at)) return SFS_LIMIT;
     if (stable(h)) return SFS_IO;
     const anchor domain = h->current;
-    reference ref = { .type = type, .offset = at, .length = CELL }; if (prepared) { if (prepared->type != type || prepared->offset != at || prepared->length != CELL) return SFS_CORRUPT; ref = *prepared; } else hash_cell(b, type, domain.uuid, ref.digest, domain.minor);
-    const reference expected = ref;
-    uint8_t padding[CELL] = {0}; uint64_t gap = h->eof < DATA_START ? DATA_START : h->eof;
-    while (gap < at) { size_t n = at - gap < CELL ? (size_t)(at - gap) : CELL; if (write_exact(h->fd, padding, n, gap)) goto failed; gap += n; }
-    if (write_exact(h->fd, b, CELL, at)) goto failed;
-    h->eof = at + CELL;
-    /* Accept the sealed reference only after descriptor bytes match it. */
-    uint8_t observed[CELL], digest[32];
-    if (read_exact(h->fd, observed, CELL, at)) goto failed;
-    hash_cell(observed, expected.type, domain.uuid, digest, domain.minor);
-    if (memcmp(digest, expected.digest, sizeof(digest))) return SFS_CORRUPT;
-    (*remaining)--; *out = expected; return SFS_OK;
-failed: { int error = errno; struct stat st; if (!fstat(h->fd, &st) && st.st_size >= 0) h->eof = (uint64_t)st.st_size; errno = error; return SFS_IO; }
+    reference expected[RAW_RUN];
+    for (unsigned i = 0; i < cells; ++i) {
+        uint64_t offset = at + i * CELL;
+        if (prepared) {
+            if (prepared[i].type != type || prepared[i].offset != offset || prepared[i].length != CELL)
+                return SFS_CORRUPT;
+            expected[i] = prepared[i];
+        } else {
+            expected[i] = (reference){ .type = type, .offset = offset, .length = CELL };
+            hash_cell(bytes + i * CELL, type, domain.uuid, expected[i].digest, domain.minor);
+        }
+    }
+    static const uint8_t padding[CELL];
+    size_t length = cells * CELL;
+    if (start < at && write_exact(h->fd, padding, (size_t)(at - start), start)) goto failed;
+    if (write_exact(h->fd, bytes, length, at)) goto failed;
+    h->eof = at + length;
+    uint8_t observed[RAW_RUN * CELL];
+    if (read_exact(h->fd, observed, length, at)) goto failed;
+    for (unsigned i = 0; i < cells; ++i) {
+        uint8_t digest[32];
+        hash_cell(observed + i * CELL, type, domain.uuid, digest, domain.minor);
+        if (memcmp(digest, expected[i].digest, sizeof(digest))) return SFS_CORRUPT;
+    }
+    *remaining -= cells;
+    if (out) memcpy(out, expected, cells * sizeof(*out));
+    return SFS_OK;
+failed: {
+        int error = errno;
+        struct stat st;
+        if (!fstat(h->fd, &st) && st.st_size >= 0) h->eof = (uint64_t)st.st_size;
+        errno = error;
+        return SFS_IO;
+    }
+}
+static enum sfs_status append_prepared(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining, const reference *prepared) {
+    return append_run(h, type, b, 1, out, remaining, prepared);
 }
 static enum sfs_status append_cell(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining) { return append_prepared(h, type, b, out, remaining, NULL); }
 static enum sfs_status seal_page(tree *t, unsigned id, reference *out, uint64_t *remaining) {
@@ -1573,8 +1824,91 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
     reader r = current_reader(h, 0); namespace ns; e = selected_namespace(&r, view, &ns); if (!e) e = directory_check(&r, &ns, parent);
     uint8_t row[MAX_ROW]; int found; key k = name_key(parent, name, length); node n;
     if (!e) { e = index_get(&r, ns.names, MAP_NAME, ns.next_inode, UINT64_MAX, &k, row, &found); if (!e && !found) e = SFS_NOT_FOUND; }
-    if (!e) { e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT; if (!e) { e = r.a.minor == 6 ? name_member(&r, &ns, &n, &k) : (n.e.parent != parent || n.e.name_length != length || memcmp(n.e.name, name, length)) ? SFS_CORRUPT : SFS_OK; if (!e) { n.e.parent = parent; n.e.name_length = length; memset(n.e.name, 0, sizeof(n.e.name)); memcpy(n.e.name, name, length); } } }
+    if (!e) e = named_node(&r, &ns, row, &n);
     if (!e) *out = n.e; return touched_result(&r, e, result_out);
+}
+/* A leaf has already authenticated all row fields and bounds. Borrow its
+ * bytes only while doing raw I/O (no intervening metadata cache accesses).
+ * Combine adjacent logical AND physical cells, within the requested range.
+ * A short transfer can expose only its independently verified whole cells. */
+static enum sfs_status read_cells(cursor *c, leaf_window *leaf,
+                                  uint64_t position, uint64_t end, uint64_t dense_size,
+                                  uint8_t *out, size_t *count, uint16_t *visibility) {
+    reader *r = c->reader;
+    const uint8_t *row = leaf->rows;
+    unsigned available = leaf->count;
+    enum { CELLS = 8 };
+    uint8_t bytes[CELLS * CELL];
+    uint64_t block = get64(row), physical = get64(row + 16);
+    if (block != position / CELL) return SFS_CORRUPT;
+    unsigned run = 1;
+    int repeat = available > 1 && (block+1) * CELL < end && get64(row+72+16) == physical;
+    while (run < available && (repeat || run < CELLS) && (block + run) * CELL < end) {
+        const uint8_t *next = row + run * 72;
+        if (get64(next) != block + run || get64(next + 16) != physical + (repeat ? 0 : run * CELL)) break;
+        run++;
+    }
+    size_t got = read_prefix(r->h->fd, bytes, (repeat ? 1 : run) * CELL, physical);
+    int error = errno;
+    uint8_t digest[32];
+    for (unsigned i = 0; i < run; ++i, row += 72) {
+        unsigned index = repeat ? 0 : i;
+        if (got < (index+1) * CELL) { r->error = error; r->phase = SFS_PHASE_READ; return SFS_IO; }
+        const uint8_t *data = bytes + index * CELL;
+        unsigned visible = get16(row + 64);
+        if (dense_size) {
+            uint64_t left = dense_size - (block + i) * CELL;
+            if (visible != (left < CELL ? left : CELL)) return SFS_CORRUPT;
+        }
+        /* Repeated mappings may share one physical read within this call.
+         * Enforce each row's own digest and visibility independently. */
+        if (!repeat || !i) hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
+        if (memcmp(digest, row + 32, sizeof(digest)) || !zero(data + visible, CELL - visible)) return SFS_CORRUPT;
+        if (visibility) visibility[*count / CELL] = (uint16_t)visible;
+        size_t first = position % CELL;
+        size_t n = CELL - first;
+        if (n > end - position) n = (size_t)(end - position);
+        memcpy(out + *count, data + first, n);
+        *count += n;
+        position += n;
+    }
+    c->frames[c->depth-1].index += run;
+    leaf->rows = row;
+    leaf->count -= run;
+    return SFS_OK;
+}
+static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, int dense,
+                                    uint64_t offset, uint64_t end, void *data, size_t *read_count,
+                                    uint16_t *visibility) {
+    if (offset >= end) return SFS_OK;
+    /* A write merge starts at a cell boundary. Zero marks a hole and
+     * positive lengths identify the authenticated portion of each cell. */
+    if (visibility && (offset % CELL || *read_count || end-offset > 17 * CELL)) return SFS_CORRUPT;
+    /* Seek once. The next validated mapping also bounds a whole hole. Do
+     * not fetch the following mapping after satisfying the caller's range. */
+    cursor extents;
+    key start = number_key(offset / CELL);
+    leaf_window leaf;
+    enum sfs_status e = cursor_seek(&extents, r, extent, MAP_EXTENT, UINT64_MAX, size, &start, &leaf);
+    while (!e && offset + *read_count < end) {
+        uint64_t position = offset + *read_count;
+        if (!leaf.count) {
+            e = cursor_window(&extents, &leaf.rows, &leaf.count);
+            if (e) break;
+        }
+        uint64_t mapped = leaf.count ? get64(leaf.rows) * CELL : end;
+        if (mapped > position) {
+            if (dense) return SFS_CORRUPT;
+            size_t gap = (size_t)((mapped < end ? mapped : end) - position);
+            memset((uint8_t *)data + *read_count, 0, gap);
+            *read_count += gap;
+            position += gap;
+            if (position == end) break;
+        }
+        if (!leaf.count) return SFS_CORRUPT;
+        e = read_cells(&extents, &leaf, position, end, dense ? size : 0, data, read_count, visibility);
+    }
+    return e;
 }
 static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, const sfs_pin *pin, uint64_t offset, void *data, size_t capacity, size_t *read_count, sfs_result *result_out) {
     enum sfs_status e = pin ? pin_gate(h, 0, 0, result_out) : ready(h, 0, 0, result_out); if (e) return e; if (!read_count || (capacity && !data)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out); *read_count = 0;
@@ -1584,13 +1918,9 @@ static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, co
     if (pin) { reference attrs; uint64_t next; e = pin_committed(&r, *pin, &n, &attrs, &next); }
     else { e = selected_namespace(&r, view, &ns); if (!e) e = node_get(&r, &ns, id, 1, &n); }
     if (!e && n.e.kind != SFS_FILE) e = SFS_INVALID;
-    while (!e && *read_count < capacity && offset + *read_count < n.e.size) {
-        uint64_t position = offset + *read_count; size_t amount = CELL - position % CELL; if (amount > capacity - *read_count) amount = capacity - *read_count; if (amount > n.e.size - position) amount = (size_t)(n.e.size - position);
-        uint8_t row[MAX_ROW], bytes[CELL] = {0}; int found; key k = number_key(position / CELL);
-        e = index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found); if (e) break;
-        if (found) { reference raw; if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; break; } e = raw_read(&r, &raw, r.a.end, get16(row + 64), 0, bytes); if (e) break; }
-        memcpy((uint8_t *)data + *read_count, bytes + position % CELL, amount); *read_count += amount;
-    }
+    if (e || !capacity || offset >= n.e.size) return touched_result(&r, e, result_out);
+    if (end > n.e.size) end = n.e.size;
+    e = read_extents(&r, n.extent, n.e.size, 0, offset, end, data, read_count, NULL);
     return touched_result(&r, e, result_out);
 }
 
@@ -1648,15 +1978,7 @@ static enum sfs_status read_xattr_target(sfs_image *h, sfs_view view, sfs_inode 
     e = xattr_read_target(&r, view, id, pin, name, length, row); if (e) return touched_result(&r, e, result_out);
     uint64_t size = get64(row + 272); if (!decode_ref(row + 280, &extent)) return touched_result(&r, SFS_CORRUPT, result_out);
     if (end > size) end = size;
-    while (offset < end) {
-        uint64_t block = offset / CELL; key k = number_key(block); int found;
-        e = index_get(&r, extent, MAP_EXTENT, UINT64_MAX, size, &k, row, &found); if (e) break;
-        unsigned visible = block + 1 == dense_count(size) && size % CELL ? (unsigned)(size % CELL) : CELL;
-        reference raw; if (!found || get64(row) != block || get16(row + 64) != visible || !decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; break; }
-        uint8_t bytes[CELL]; e = raw_read(&r, &raw, extent.offset, visible, 0, bytes); if (e) break;
-        size_t start = (size_t)(offset % CELL), count = visible - start; if (count > end - offset) count = (size_t)(end - offset);
-        memcpy((uint8_t *)data + *read_count, bytes + start, count); *read_count += count; offset += count;
-    }
+    e = read_extents(&r, extent, size, 1, offset, end, data, read_count, NULL);
     return touched_result(&r, e, result_out);
 }
 enum sfs_status sfs_image_read_xattr(sfs_image *h, sfs_view v, sfs_inode id, const void *n, size_t len, uint64_t offset, void *data, size_t size, size_t *count, sfs_result *r) { return read_xattr_target(h, v, id, NULL, n, len, offset, data, size, count, r); }
@@ -1682,6 +2004,11 @@ enum sfs_status sfs_image_next_xattr(sfs_image *h, sfs_view v, uint64_t generati
 enum sfs_status sfs_image_pin_next_xattr(sfs_image *h, sfs_pin pin, uint64_t generation, const uint8_t digest[32], const void *n, size_t len, sfs_xattr_entry *out, int *found, sfs_result *r) { return next_xattr_target(h, 0, generation, digest, 0, &pin, n, len, out, found, r); }
 static enum sfs_status index_height(reader *r, reference ref, unsigned map, uint64_t next, uint64_t eof, unsigned *height) {
     *height = 0; if (!ref.type) return SFS_OK; const uint8_t *b; enum sfs_status e = root_page(r, &ref, map, next, eof, &b); if (!e) *height = page_level(b) + 1; return e;
+}
+/* Primary edits, resizes and attributes all need one commit root. Only
+ * linked targets also publish a namespace and a nonroot inode path. */
+static uint64_t publication_cells(mutation_target target, unsigned inode_height) {
+    return target.detached ? 1 : 2 + (target.id == SFS_ROOT_INODE ? 0 : inode_height);
 }
 static enum sfs_status batch_cost(reader *r, uint64_t *cost) {
     *cost = 0; if (!r->h->batch) return SFS_OK;
@@ -2305,6 +2632,16 @@ static enum sfs_status tree_growth(tree *t, uint64_t old_size) {
     if (last == boundary) { uint8_t row[MAX_ROW]; int found; key k = number_key(boundary); e = tree_get(t, &k, row, &found); if (e) return e; if (!found || get16(row + 64) > old_size % CELL) return SFS_CORRUPT; }
     return SFS_OK;
 }
+static arena *clone_extents(batch *pending, reader *r, tree *ext) {
+    arena *a = arena_clone(pending->arena);
+    if (a) {
+        *ext = pending->extent;
+        ext->arena = a;
+        ext->reader = r;
+        ext->eof = pending->inode.e.size;
+    }
+    return a;
+}
 static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64_t offset, const void *data, size_t length, sfs_result *result_out) {
     sfs_inode id = target.id;
     enum sfs_status e = mutation_start(h, result_out); if (e) return e;
@@ -2317,52 +2654,157 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     if (!length) return result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out);
     sfs_timestamp operation_time = {0}; if (metadata_capable(h->current.minor)) { int error; e = clock_sample(&operation_time, &error); if (e) return result(h, e, SFS_PHASE_NONE, error, result_out); }
     uint64_t extent_count = n.attributes.extents;
-    uint64_t low = offset / CELL, high = (end - 1) / CELL, next_low = low, next_high = high; unsigned count = (unsigned)(high - low + 1);
-    if (same) { if (h->batch->low < next_low) next_low = h->batch->low; if (h->batch->high > next_high) next_high = h->batch->high; a = arena_clone(h->batch->arena); if (!a) { e = SFS_NOMEM; goto failed; } ext = h->batch->extent; ext.arena = a; ext.reader = &r; ext.eof = n.e.size; }
-    int rollover = h->batch && (!same || next_high - next_low >= 256);
-    if (end > n.e.size) { e = same ? tree_growth(&ext, n.e.size) : extent_growth(&r, n.extent, n.e.size); if (e) goto failed; }
+    uint64_t low = offset / CELL, high = (end - 1) / CELL; unsigned count = (unsigned)(high - low + 1);
+    /* A timestamp-only batch has no shadowed mappings or dirty span. */
+    int overlay = same && h->batch->extent.root >= 0;
+    /* Outside the edited span the original tree still describes every
+     * mapping. Defer copying dirty pages until we know another edit is needed.
+     * Growth must always check the most recent logical end in the overlay. */
+    int shadowed = overlay && low <= h->batch->high && high >= h->batch->low;
+    if (overlay && (shadowed || end > n.e.size)) {
+        a = clone_extents(h->batch, &r, &ext);
+        if (!a) { e = SFS_NOMEM; goto failed; }
+    }
+    if (end > n.e.size) { e = overlay ? tree_growth(&ext, n.e.size) : extent_growth(&r, n.extent, n.e.size); if (e) goto failed; }
     merge = calloc(count, CELL); if (!merge) { e = SFS_NOMEM; goto failed; }
     uint64_t new_size = end > n.e.size ? end : n.e.size;
+    unsigned changed[17], changes = 0;
+    uint16_t visibility[17] = {0};
+    /* One cursor authenticates the old range including partial ends. */
+    int grouped = !shadowed && count > 1 && low * CELL < n.e.size;
+    if (grouped) {
+        uint64_t first = low * CELL, limit = (high + 1) * CELL;
+        if (limit > n.e.size) limit = n.e.size;
+        size_t got = 0;
+        e = read_extents(&r, n.extent, n.e.size, 0, first, limit, merge, &got, visibility);
+        if (e) goto failed;
+        if (got != limit - first) { e = SFS_CORRUPT; goto failed; }
+    }
     for (unsigned i = 0; i < count; ++i) {
-        uint64_t block = low + i, base = block * CELL; uint8_t row[MAX_ROW]; int found = 0; key k = number_key(block);
-        if (base < n.e.size) { e = same ? tree_get(&ext, &k, row, &found) : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found); if (e) goto failed; }
-        if (metadata_capable(h->current.minor) && !found && !add64(extent_count, 1, &extent_count)) { e = SFS_LIMIT; goto failed; }
-        if (found) { reference raw; if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; goto failed; } e = raw_read(&r, &raw, r.a.end, get16(row + 64), 0, merge + i * CELL); if (e) goto failed; }
+        uint64_t block = low + i, base = block * CELL;
+        unsigned visible = visibility[i];
+        if (!grouped && base < n.e.size) {
+            uint8_t row[MAX_ROW];
+            int found = 0;
+            key k = number_key(block);
+            e = shadowed ? tree_get(&ext, &k, row, &found)
+                         : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found);
+            if (e) goto failed;
+            if (found) {
+                reference raw;
+                visible = get16(row + 64);
+                if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; goto failed; }
+                e = raw_read(&r, &raw, r.a.end, visible, 0, merge + i * CELL);
+                if (e) goto failed;
+            }
+        }
+        if (metadata_capable(h->current.minor) && !visible && !add64(extent_count, 1, &extent_count)) { e = SFS_LIMIT; goto failed; }
         uint64_t begin = offset > base ? offset : base, finish = end < base + CELL ? end : base + CELL;
-        memcpy(merge + i * CELL + (size_t)(begin - base), (const uint8_t *)data + (size_t)(begin - offset), (size_t)(finish - begin));
+        uint8_t *part = merge + i * CELL + (size_t)(begin - base);
+        const uint8_t *input = (const uint8_t *)data + (size_t)(begin - offset);
+        /* Reuse only authenticated, already visible bytes. A zero write
+         * into a hole must still allocate a mapping and count as data. */
+        if (finish - base <= visible && !memcmp(part, input, (size_t)(finish - begin))) continue;
+        memcpy(part, input, (size_t)(finish - begin));
+        changed[changes++] = i;
     }
     if (metadata_capable(h->current.minor) && extent_count > new_size / CELL + !!(new_size % CELL)) { e = SFS_CORRUPT; goto failed; }
+    if (!changes && same) {
+        /* No new liability. Keep any earlier staged changes and the existing
+         * extent span, including for an unlinked but pinned inode. */
+        if (metadata_capable(h->current.minor)) h->batch->inode.attributes.modification = h->batch->inode.attributes.change = operation_time;
+        arena_free(a); free(merge);
+        result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out); if (result_out) result_out->coverage = SFS_COVERAGE_TOUCHED; return SFS_OK;
+    }
+    if (overlay && !a) {
+        a = clone_extents(h->batch, &r, &ext);
+        if (!a) { e = SFS_NOMEM; goto failed; }
+    }
+    /* The batch window describes dirty cells, independent of the caller's
+     * buffer boundaries. Do not charge an authenticated, unchanged edge. */
+    uint64_t dirty_low = changes ? low + changed[0] : 0;
+    uint64_t dirty_high = changes ? low + changed[changes-1] : 0;
+    uint64_t next_low = overlay && h->batch->low < dirty_low ? h->batch->low : dirty_low;
+    uint64_t next_high = overlay && h->batch->high > dirty_high ? h->batch->high : dirty_high;
+    int rollover = h->batch && (!same || next_high - next_low >= 256);
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
+    /* Compact the private payload from left to right. A 0.6 write can
+     * share one immutable RAW reference across a run of equal cells.
+     * Compare the complete padded bytes. Each logical block keeps its
+     * own extent row, visibility and allocation charge. */
+    unsigned payload[17], raw_count = 0;
+    for (unsigned j = 0; j < changes; ++j) {
+        uint8_t *source = merge + changed[j] * CELL;
+        if (!raw_count || h->current.minor != 6 || memcmp(source, merge + (raw_count-1) * CELL, CELL)) {
+            if (raw_count != changed[j]) memcpy(merge + raw_count * CELL, source, CELL);
+            ++raw_count;
+        }
+        payload[j] = raw_count - 1;
+    }
+    /* A sequential fill can continue the previous call's last run. Only
+     * consider an adjacent full cell in this pending batch, and read and
+     * authenticate it again before relying on a byte-for-byte match. */
+    reference refs[17];
+    unsigned reused = 0;
+    if (overlay && changes > 1 && payload[1] == 0 && offset == n.e.size &&
+        !(offset % CELL) && low == h->batch->high + 1) {
+        uint8_t row[MAX_ROW], previous[CELL];
+        key k = number_key(low - 1);
+        int found;
+        e = tree_get(&ext, &k, row, &found);
+        if (e) goto failed;
+        if (!found || get16(row + 64) != CELL || !decode_ref(row + 8, &refs[0])) { e = SFS_CORRUPT; goto failed; }
+        e = raw_read(&r, &refs[0], r.a.end, CELL, 0, previous);
+        if (e) goto failed;
+        reused = !memcmp(previous, merge, CELL);
+    }
+    uint64_t publish = publication_cells(target, hi);
     if (rollover) {
-        unsigned he; if (same) { e = tree_root(&ext); if (e) goto failed; he = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1; }
+        unsigned he; if (overlay) { e = tree_root(&ext); if (e) goto failed; he = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1; }
         else { e = index_height(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &he); if (e) goto failed; }
         if (he < MAX_HEIGHT) he++; uint64_t old; e = batch_cost(&r, &old); if (e) goto failed;
-        uint64_t required = old + count + (uint64_t)count * (3u * he + 3u) + hi + 2;
+        uint64_t required = old + (raw_count - reused) + (uint64_t)changes * (3u * he + 3u) + publish;
         if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
-        transition_bound = (uint64_t)count * (3u * he + 3u);
+        transition_bound = (uint64_t)changes * (3u * he + 3u);
         if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
         /* Check all insertion/split paths, including the height cap, before sealing. */
-        for (unsigned i = 0; i < count; ++i) {
+        for (unsigned j = 0; j < changes; ++j) {
+            unsigned i = changed[j];
             uint8_t row[MAX_ROW] = {0}; reference provisional = { .type = RAW, .length = CELL }; put64(row, low + i); encode_ref(row + 8, &provisional);
             uint64_t visible = new_size - (low + i) * CELL; put16(row + 64, visible < CELL ? (unsigned)visible : CELL); e = tree_put(&ext, row); if (e) goto failed;
         }
-        transition_height = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1;
+        if (changes) transition_height = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1;
         arena_free(a); a = NULL; e = flush_batch(&r, &late); if (e) goto failed;
-        e = target_get(&r, target, &n); if (e) goto failed; same = 0; next_low = low; next_high = high;
+        e = target_get(&r, target, &n); if (e) goto failed; same = 0; next_low = dirty_low; next_high = dirty_high;
     }
     if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
     candidate = calloc(1, sizeof(*candidate)); if (!candidate) { e = SFS_NOMEM; goto failed; }
-    uint64_t at; if (!aligned(h->eof, &at)) { e = SFS_LIMIT; goto failed; } reference refs[17];
-    for (unsigned i = 0; i < count; ++i) {
-        refs[i] = (reference){ .type = RAW, .offset = at + i * CELL, .length = CELL }; hash_cell(merge + i * CELL, RAW, h->current.uuid, refs[i].digest, h->current.minor);
-        uint8_t row[MAX_ROW] = {0}; put64(row, low + i); encode_ref(row + 8, &refs[i]); uint64_t visible = new_size - (low + i) * CELL; put16(row + 64, visible < CELL ? (unsigned)visible : CELL);
+    uint64_t at; if (!aligned(h->eof, &at)) { e = SFS_LIMIT; goto failed; }
+    for (unsigned i = reused; i < raw_count; ++i) {
+        refs[i] = (reference){ .type = RAW, .offset = at + (i - reused) * CELL, .length = CELL };
+        hash_cell(merge + i * CELL, RAW, h->current.uuid, refs[i].digest, h->current.minor);
+    }
+    for (unsigned j = 0; j < changes; ++j) {
+        unsigned i = changed[j];
+        uint8_t row[MAX_ROW] = {0};
+        put64(row, low + i);
+        encode_ref(row + 8, &refs[payload[j]]);
+        uint64_t visible = new_size - (low + i) * CELL;
+        put16(row + 64, visible < CELL ? (unsigned)visible : CELL);
         e = tree_put(&ext, row); if (e) goto failed;
     }
-    ext.eof = new_size; e = prune_clean(&ext, (unsigned)ext.root); if (e) goto failed;
+    ext.eof = new_size;
+    if (ext.root >= 0) { e = prune_clean(&ext, (unsigned)ext.root); if (e) goto failed; }
     if (transition_height && (page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1 != transition_height || pending_cells(&ext) > transition_bound)) { e = SFS_CORRUPT; goto failed; }
-    if (!reserve_cells(h, count + pending_cells(&ext) + hi + 2)) { e = SFS_LIMIT; goto failed; }
-    uint64_t remaining = count; late = 1; r.phase = SFS_PHASE_RECORDS;
-    for (unsigned i = 0; i < count; ++i) { reference appended; e = append_prepared(h, RAW, merge + i * CELL, &appended, &remaining, &refs[i]); if (e) { if (e == SFS_IO) r.error = errno; goto failed; } }
+    if (!reserve_cells(h, raw_count - reused + pending_cells(&ext) + publish)) { e = SFS_LIMIT; goto failed; }
+    uint64_t remaining = raw_count - reused; r.phase = SFS_PHASE_RECORDS;
+    for (unsigned i = reused; i < raw_count;) {
+        unsigned run = raw_count - i < RAW_RUN ? raw_count - i : RAW_RUN;
+        late = 1;
+        e = append_run(h, RAW, merge + i * CELL, run, NULL, &remaining, refs + i);
+        if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
+        i += run;
+    }
     if (metadata_capable(h->current.minor)) { n.attributes.extents = extent_count; n.attributes.modification = n.attributes.change = operation_time; }
     n.e.size = new_size; candidate->arena = a; candidate->extent = ext; candidate->extent.reader = NULL; candidate->inode = n; candidate->low = next_low; candidate->high = next_high; candidate->number = a->batch;
     candidate->detached = target.detached; candidate->incarnation = target.detached ? target.detached->incarnation : 0;
@@ -2400,30 +2842,414 @@ static enum sfs_status extent_stream_next(extent_stream *c, uint8_t row[MAX_ROW]
         extent_frame next = { .shadow = shadow, .ref = child, .before = f->shadow >= 0 ? c->reader->a.end : f->ref.offset, .context = child_context(b, at, f->context) }; c->frames[c->depth++] = next;
     } return SFS_OK;
 }
-typedef struct { uint8_t cells[MAX_HEIGHT][CELL]; uint64_t pages[MAX_HEIGHT], input[MAX_HEIGHT], emitted[MAX_HEIGHT]; unsigned rows[MAX_HEIGHT], levels; sfs_image *h; uint64_t generation; reference root; } prefix_builder;
-static enum sfs_status prefix_shape(uint64_t rows, uint64_t pages[MAX_HEIGHT], unsigned *levels, uint64_t *total) {
-    *levels = 0; *total = 0; while (rows) { if (*levels == MAX_HEIGHT) return SFS_LIMIT; rows = rows / 48 + (rows % 48 != 0); pages[(*levels)++] = rows; if (!add64(*total, rows, total)) return SFS_LIMIT; if (rows == 1) break; } return SFS_OK;
+typedef struct { uint8_t cells[MAX_HEIGHT][CELL]; uint64_t pages[MAX_HEIGHT], input[MAX_HEIGHT], emitted[MAX_HEIGHT]; unsigned rows[MAX_HEIGHT], levels, map; sfs_image *h; uint64_t generation; reference root; } prefix_builder;
+/* Fill every level evenly, including the final page. One open cell per
+ * level suffices, even for a tree much larger than the metadata cache. */
+static enum sfs_status prefix_shape(unsigned map, unsigned minor, uint64_t rows,
+                                    uint64_t pages[MAX_HEIGHT], unsigned *levels, uint64_t *total) {
+    *levels = 0; *total = 0;
+    while (rows) {
+        if (*levels == MAX_HEIGHT) return SFS_LIMIT;
+        unsigned capacity = maximum(map, *levels, minor);
+        rows = rows / capacity + (rows % capacity != 0);
+        pages[(*levels)++] = rows;
+        if (!add64(*total, rows, total)) return SFS_LIMIT;
+        if (rows == 1) break;
+    }
+    return SFS_OK;
 }
 static enum sfs_status prefix_feed(prefix_builder *p, unsigned level, const uint8_t *row, key min, key max, uint64_t *remaining) {
     if (level >= p->levels || p->emitted[level] >= p->pages[level]) return SFS_CORRUPT;
-    uint8_t *b = p->cells[level]; unsigned n = p->rows[level];
-    if (!n) { envelope(b, INDEX, p->h->current.uuid, p->h->current.minor); put32(b + 64, MAP_EXTENT); put16(b + 68, level); put64(b + 72, p->generation); set_page_range(b, min, max); }
+    uint8_t *b = p->cells[level]; unsigned n = p->rows[level], minor = p->h->current.minor;
+    unsigned step = stride(p->map, level, minor);
+    if (n >= maximum(p->map, level, minor)) return SFS_CORRUPT;
+    if (!n) { envelope(b, INDEX, p->h->current.uuid, p->h->current.minor); put32(b + 64, p->map); put16(b + 68, level); put64(b + 72, p->generation); set_page_range(b, min, max); }
     else set_page_range(b, page_min(b), max);
-    memcpy(b + PAGE_HEAD + n * 72, row, 72); put16(b + 70, ++n); p->rows[level] = n;
+    memcpy(b + PAGE_HEAD + n * step, row, step); put16(b + 70, ++n); p->rows[level] = n;
     uint64_t target = p->input[level] / p->pages[level] + (p->emitted[level] < p->input[level] % p->pages[level]);
-    if (n < target) return SFS_OK; if (n != target || target > 48 || (p->pages[level] > 1 && target < 16)) return SFS_CORRUPT;
+    if (n < target) return SFS_OK;
+    if (n != target || (p->pages[level] > 1 && target < minimum(p->map, level, minor))) return SFS_CORRUPT;
     reference child; enum sfs_status e = append_cell(p->h, INDEX, b, &child, remaining); if (e) return e; min = page_min(b); max = page_max(b); p->rows[level] = 0; p->emitted[level]++;
     if (level + 1 == p->levels) { p->root = child; return SFS_OK; }
-    uint8_t parent[72] = {0}; put32(parent, 8); memcpy(parent + 8, min.bytes, 8); encode_ref(parent + 16, &child); return prefix_feed(p, level + 1, parent, min, max, remaining);
+    uint8_t parent[328] = {0};
+    put32(parent, min.length); memcpy(parent + 8, min.bytes, min.length); put_child_ref(parent, p->map, &child);
+    return prefix_feed(p, level + 1, parent, min, max, remaining);
 }
+static enum sfs_status load_shape(prefix_builder *p, sfs_image *h, unsigned map, uint64_t count, uint64_t *remaining) {
+    uint64_t pages;
+    enum sfs_status e = prefix_shape(map, h->current.minor, count, p->pages, &p->levels, &pages);
+    if (e || !add64(*remaining, pages, remaining)) return SFS_LIMIT;
+    p->map = map; p->h = h; p->generation = h->current.generation + 1;
+    p->root = (reference){0};
+    for (unsigned i = 0; i < p->levels; ++i) {
+        p->input[i] = i ? p->pages[i-1] : count;
+        p->rows[i] = 0; p->emitted[i] = 0;
+    }
+    return SFS_OK;
+}
+static enum sfs_status emit_extent_rows(prefix_builder *p, uint64_t block, const reference *refs,
+                                        size_t length, uint64_t *remaining) {
+    for (size_t i = 0; i < length; i += CELL, ++block) {
+        uint8_t row[72] = {0};
+        put64(row, block);
+        encode_ref(row + 8, refs++);
+        put16(row + 64, length - i < CELL ? (unsigned)(length - i) : CELL);
+        key k = number_key(block);
+        enum sfs_status e = prefix_feed(p, 0, row, k, k, remaining);
+        if (e) return e;
+    }
+    return SFS_OK;
+}
+static int load_complete(const prefix_builder *p) {
+    for (unsigned i = 0; i < p->levels; ++i)
+        if (p->rows[i] || p->emitted[i] != p->pages[i]) return 0;
+    return p->root.type == INDEX;
+}
+/* This table lives only while creating a fresh image. The sampled bytes
+ * choose a slot, never identity. Only an exact comparison of an entire
+ * dense file can reuse a sealed extent tree. Eviction just loses a hit. */
+typedef struct { unsigned start, length; reference root; } saved_file;
+typedef struct {
+    unsigned used;
+    saved_file slots[256];
+    uint8_t bytes[128 * 1024];
+} load_files;
+static saved_file *load_candidate(load_files *table, const uint8_t *data, size_t length) {
+    unsigned slot = (unsigned)length;
+    for (unsigned i = 0; i < 8; ++i) slot = slot * 31 + data[length * i / 8];
+    return &table->slots[slot % 256];
+}
+static void remember_file(load_files *table, saved_file *slot, const uint8_t *data, unsigned length, reference root) {
+    if (length > sizeof(table->bytes) - table->used) {
+        memset(table->slots, 0, sizeof(table->slots));
+        table->used = 0;
+    }
+    memcpy(table->bytes + table->used, data, length);
+    *slot = (saved_file){table->used, length, root};
+    table->used += length;
+}
+static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source, prefix_builder *extents,
+                                 node *n, uint64_t reserved, load_files *copies, reference *blank) {
+    uint64_t left = n->attributes.extents, remaining = 0, required;
+    enum sfs_status e = load_shape(extents, h, MAP_EXTENT, left, &remaining);
+    if (e) return e;
+    saved_file *slot = NULL;
+    uint8_t bytes[65536];
+    uint64_t next = 0;
+    while (left) {
+        if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
+        uint64_t at = 0; size_t length = 0;
+        if (source->data(source->context, &at, bytes, sizeof(bytes), &length)) return SFS_INCOMPLETE;
+        if (!length || length > sizeof(bytes) || at < next || at % CELL || at >= n->e.size ||
+            length > n->e.size-at || (length % CELL && length != n->e.size-at) ||
+            dense_count(length) > left || (n->e.kind == SFS_SYMLINK && memchr(bytes, 0, length)))
+            return SFS_INVALID;
+        next = at + length;
+        if (copies && n->e.kind == SFS_FILE && !at && length == n->e.size) {
+            slot = load_candidate(copies, bytes, length);
+            if (slot->length == length && !memcmp(copies->bytes + slot->start, bytes, length)) {
+                n->extent = slot->root;
+                return SFS_OK;
+            }
+        }
+        if (length % CELL) memset(bytes + length, 0, CELL - length % CELL);
+        /* A zero cell is still allocated data. Emit its mapping and charge
+         * the complete extent index, but store its bytes once per import. */
+        static const uint8_t zeros[CELL];
+        unsigned blank_mask = 0, add = 0;
+        for (size_t i = 0; i < length; i += CELL) {
+            if (memcmp(bytes+i, zeros, CELL)) add++;
+            else blank_mask |= 1u << (i / CELL);
+        }
+        if (blank_mask && !blank->type) add++;
+        if (!add64(remaining, add, &remaining) || !add64(reserved, remaining, &required) ||
+            !reserve_cells(h, required)) return SFS_LIMIT;
+        for (size_t i = 0; i < length;) {
+            unsigned run = 1;
+            reference refs[RAW_RUN];
+            int empty = !!(blank_mask & (1u << (i / CELL)));
+            if (empty && blank->type) refs[0] = *blank;
+            else {
+                while (!empty && run < RAW_RUN && i + run * CELL < length &&
+                       !(blank_mask & (1u << (i / CELL + run)))) ++run;
+                e = append_run(h, RAW, bytes + i, run, refs, &remaining, NULL);
+                if (e) return e;
+                if (empty) *blank = refs[0];
+            }
+            size_t nbytes = length - i < run * CELL ? length - i : run * CELL;
+            e = emit_extent_rows(extents, (at+i) / CELL, refs, nbytes, &remaining);
+            if (e) return e;
+            left -= run;
+            i += nbytes;
+        }
+    }
+    if (remaining || !load_complete(extents)) return SFS_CORRUPT;
+    n->extent = extents->root;
+    if (slot) remember_file(copies, slot, bytes, (unsigned)n->e.size, n->extent);
+    return SFS_OK;
+}
+/* The extent builder is idle between files. Reuse its pages for the
+ * current inode's reverse index. Every primary name sorts before its aliases. */
+static enum sfs_status load_backrefs(sfs_image *h, const sfs_load_source *source, prefix_builder *builder,
+                                      node *n, uint64_t next_inode, uint64_t reserved) {
+    uint64_t cells = 0, required;
+    enum sfs_status e = load_shape(builder, h, MAP_BACKREF, n->nlink, &cells);
+    if (e || !add64(reserved, cells, &required) || !reserve_cells(h, required)) return SFS_LIMIT;
+    node item = *n;
+    key previous = {0};
+    for (uint64_t i = 0; i < n->nlink; ++i) {
+        if (i) {
+            if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
+            size_t length = 0;
+            item.e.parent = 0;
+            if (source->next_alias(source->context, &item.e.parent, item.e.name, &length)) return SFS_INCOMPLETE;
+            if (!item.e.parent || item.e.parent >= next_inode || !valid_name(item.e.name, length)) return SFS_INVALID;
+            item.e.name_length = length;
+        }
+        key current = name_key(item.e.parent, item.e.name, item.e.name_length);
+        if (i && keycmp(&previous, &current) >= 0) return SFS_INVALID;
+        uint8_t row[MAX_ROW];
+        encode_name(row, &item);
+        e = prefix_feed(builder, 0, row, current, current, &cells);
+        if (e) return e;
+        previous = current;
+    }
+    if (cells || !load_complete(builder)) return SFS_CORRUPT;
+    n->reverse = builder->root;
+    return SFS_OK;
+}
+/* Parents precede children, so a cycle is impossible. Check the type once
+ * per consecutive parent group against the finished indexes before staging. */
+static enum sfs_status load_parents(reader *r, const namespace *ns, const sfs_load_source *source) {
+    cursor names;
+    enum sfs_status e = cursor_start(&names, r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, NULL);
+    if (e) return e;
+    uint64_t parent = SFS_ROOT_INODE, next = 2;
+    uint8_t row[MAX_ROW]; int found;
+    for (uint64_t i = 0; i < ns->name_count; ++i) {
+        if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
+        e = cursor_next(&names, row, &found);
+        if (e) return e;
+        if (!found) return SFS_CORRUPT;
+        sfs_inode id = get64(row+267);
+        if (id == next) ++next;
+        else {
+            /* Both streams are strictly sorted and have the same number
+             * of aliases. Checking each forward alias proves equality. */
+            if (id >= next) return SFS_CORRUPT;
+            node owner;
+            e = node_get(r, ns, id, 0, &owner);
+            if (e) return e;
+            if (owner.nlink < 2 || owner.e.kind == SFS_DIRECTORY) return SFS_INVALID;
+            key k = row_key(row, MAP_NAME, 0);
+            uint8_t member[MAX_ROW];
+            e = index_get(r, owner.reverse, MAP_BACKREF, ns->next_inode, id, &k, member, &found);
+            if (e) return e;
+            if (!found || get64(member+267) != id) return SFS_INVALID;
+        }
+        if (parent != get64(row)) {
+            parent = get64(row);
+            e = directory_check(r, ns, parent);
+            if (e) return e;
+        }
+    }
+    if (next != ns->next_inode) return SFS_CORRUPT;
+    e = cursor_next(&names, row, &found);
+    return e ? e : found ? SFS_CORRUPT : SFS_OK;
+}
+enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_load_source *source, sfs_result *out) {
+    enum sfs_status e = mutation_start(h, out);
+    if (e) return e;
+    if (!source || !source->entry || !source->data || !source->finish || !count ||
+        (source->aliases && !source->next_alias))
+        return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    namespace ns = h->staged.ns;
+    if (h->current.minor != 6 || h->current.generation != 1 || h->batch || h->pins ||
+        h->eof != h->current.end || ns.count || ns.next_inode != 2 || ns.xattrs.type || h->staged.count)
+        return result(h, SFS_STATE, SFS_PHASE_NONE, 0, out);
+    if (!add64(count, source->aliases, &ns.name_count) || ns.name_count > SFS_ENTRY_MAX ||
+        !add64(count, 2, &ns.next_inode))
+        return mutation_failure(h, SFS_LIMIT, SFS_PHASE_ADMISSION, 0, 0, out);
+    ns.count = count;
+    prefix_builder *builders = calloc(3, sizeof(*builders));
+    if (!builders) return result(h, SFS_NOMEM, SFS_PHASE_NONE, ENOMEM, out);
+    prefix_builder *inodes = builders, *names = builders+1, *extents = builders+2;
+    /* Reserve both namespace indexes, the namespace cell and the commit
+     * root. Each file separately reserves its data and extent index. */
+    uint64_t remaining = 2;
+    e = load_shape(inodes, h, MAP_INODE, count, &remaining);
+    if (!e) e = load_shape(names, h, MAP_NAME, ns.name_count, &remaining);
+    if (!e && !reserve_cells(h, remaining)) e = SFS_LIMIT;
+    load_files *copies = !e && count > 2 ? calloc(1, sizeof(*copies)) : NULL;
+    reference blank = {0};
+    key previous = {0}; int error = 0, input_error = 0;
+    sfs_timestamp now = {0};
+    enum sfs_phase phase = SFS_PHASE_RECORDS;
+    sfs_inode id = 2;
+    uint64_t aliases = source->aliases;
+    for (uint64_t i = 0; !e && i < ns.name_count; ++i) {
+        if (source->cancelled && source->cancelled(source->context)) { e = SFS_INCOMPLETE; break; }
+        sfs_load_entry input = {0};
+        if (source->entry(source->context, id, &input)) { e = SFS_INCOMPLETE; break; }
+        if (!input.parent || input.parent >= id || !valid_name(input.name, input.length)) {
+            e = SFS_INVALID; break;
+        }
+        if (input.alias_of) {
+            if (input.alias_of < 2 || input.alias_of >= id || input.kind || input.size || input.blocks ||
+                input.extra_names || !source->aliases) { e = SFS_INVALID; break; }
+        } else if (id >= ns.next_inode || input.extra_names > aliases ||
+                   (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY && input.kind != SFS_SYMLINK) ||
+                   (input.kind == SFS_SYMLINK && (!input.size || input.size > SFS_SYMLINK_MAX || input.blocks != 1)) ||
+                   (input.kind == SFS_DIRECTORY && (input.size || input.extra_names)) ||
+                   input.blocks > dense_count(input.size)) {
+            e = SFS_INVALID; break;
+        }
+        if (input.kind == SFS_FILE && input.size > SFS_FILE_MAX) {
+            h->limit_reason = SFS_LIMIT_FILE_SIZE; e = SFS_LIMIT; break;
+        }
+        key name = name_key(input.parent, input.name, input.length);
+        if (keycmp(&previous, &name) >= 0) { e = SFS_INVALID; break; }
+        previous = name;
+        if (!input.alias_of) e = initial_valid(&input.metadata, input.kind);
+        if (!e) e = clock_sample(&now, &error);
+        if (e) { input_error = 1; break; }
+        node n = {.nlink=1 + input.extra_names};
+        n.e.inode = input.alias_of ? input.alias_of : id;
+        n.e.parent = input.parent; n.e.kind = input.kind;
+        n.e.size = input.size; n.e.name_length = input.length;
+        memcpy(n.e.name, input.name, input.length);
+        if (!input.alias_of) {
+            aliases -= input.extra_names;
+            n.attributes = initial_attributes(&input.metadata, now);
+            n.attributes.extents = input.blocks;
+            if (input.blocks) e = load_file(h, source, extents, &n, remaining, copies, &blank);
+            if (!e && input.extra_names) e = load_backrefs(h, source, extents, &n, ns.next_inode, remaining);
+            if (e) break;
+        }
+        if (source->finish(source->context)) { e = SFS_INCOMPLETE; break; }
+        uint8_t row[MAX_ROW];
+        if (!input.alias_of) {
+            key number = number_key(id++);
+            encode_node(row, &n, h->current.minor);
+            e = prefix_feed(inodes, 0, row, number, number, &remaining);
+        }
+        if (!e) {
+            encode_name(row, &n);
+            e = prefix_feed(names, 0, row, name, name, &remaining);
+        }
+    }
+    if (!e && (id != ns.next_inode || aliases)) e = SFS_INVALID;
+    if (!e && (remaining != 2 || !load_complete(names) || !load_complete(inodes))) e = SFS_CORRUPT;
+    if (!e) {
+        ns.inodes = inodes->root; ns.names = names->root;
+        ns.attributes.modification = ns.attributes.change = now;
+        reader r = current_reader(h, 1);
+        e = load_parents(&r, &ns, source);
+        if (e) { phase = r.phase; error = r.error; }
+        else e = write_namespace(h, &ns, &remaining);
+    }
+    if (e == SFS_IO && !error) error = errno;
+    free(copies);
+    free(builders);
+    /* Unsupported caller flags are independent of the stored format. */
+    if (input_error) { discard(h); return result(h, e, SFS_PHASE_NONE, error, out); }
+    if (e) return mutation_failure(h, e, phase, error, 1, out);
+    h->staged.ns = ns;
+    return result(h, SFS_OK, SFS_PHASE_NONE, 0, out);
+}
+
 static void encode_xattr(uint8_t row[MAX_ROW], sfs_inode owner, const void *name, size_t name_length, uint64_t size, reference extent) {
     memset(row, 0, MAX_ROW); put64(row, owner); put32(row + 8, (uint32_t)name_length); memcpy(row + 12, name, name_length);
     put64(row + 272, size); encode_ref(row + 280, &extent); put64(row + 336, dense_count(size));
 }
-static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, const void *name, size_t name_length, const void *value, size_t length, int remove, sfs_result *result_out) {
+/* The whole-value API often receives an unchanged fork, or an edit to
+ * just its header. Bound the list of replacements and the overlay. When
+ * either fills, stop comparing and use the ordinary dense builder. */
+typedef struct {
+    reference source;
+    unsigned count, page_bound;
+    uint64_t blocks[8];
+} xattr_delta;
+static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uint8_t *value,
+                                        size_t length, xattr_delta *delta) {
+    reference source;
+    if (!decode_ref(row+280, &source) || source.type != INDEX) return SFS_CORRUPT;
+    /* The last requested byte can be in a nonfinal leaf. Verify the
+     * authenticated tree bounds before reusing even an unchanged root. */
+    const uint8_t *root;
+    enum sfs_status e = root_page(r, &source, MAP_EXTENT, UINT64_MAX, length, &root);
+    if (e) return e;
+    key first = page_min(root), last = page_max(root);
+    key zero_key = number_key(0), end_key = number_key(dense_count(length)-1);
+    if (keycmp(&first, &zero_key) || keycmp(&last, &end_key)) return SFS_CORRUPT;
+    unsigned height = page_level(root) + 1;
+    uint8_t bytes[8 * CELL];
+    unsigned count = 0;
+    for (size_t at = 0; at < length;) {
+        size_t n = length-at < sizeof(bytes) ? length-at : sizeof(bytes), got = 0;
+        e = read_extents(r, source, length, 1, at, at+n, bytes, &got, NULL);
+        if (e) return e;
+        if (got != n) return SFS_CORRUPT;
+        for (size_t i = 0; i < n; i += CELL) {
+            if (!memcmp(bytes+i, value+at+i, n-i < CELL ? n-i : CELL)) continue;
+            if (count == sizeof(delta->blocks)/sizeof(delta->blocks[0]) ||
+                (count+1) * height > MAX_HEIGHT || (count+1) * (height+1) >= dense_count(length))
+                return SFS_OK;
+            delta->blocks[count++] = (at+i) / CELL;
+        }
+        at += n;
+    }
+    delta->source = source;
+    delta->count = count;
+    delta->page_bound = count * height;
+    return SFS_OK;
+}
+/* The comparison proved every key exists. Replacing one row cannot
+ * split a page. Keep the old tree immutable even for a detached pin. */
+static enum sfs_status apply_xattr_delta(reader *r, sfs_inode id, const xattr_delta *delta,
+                                         const uint8_t *value, size_t length, reference *extent,
+                                         int *late) {
+    if (!delta->count) { *extent = delta->source; return SFS_OK; }
+    arena *a = arena_new(r->h, 0);
+    if (!a) return SFS_NOMEM;
+    tree t = make_tree(a, r, delta->source, MAP_EXTENT, id, UINT64_MAX, length);
+    enum sfs_status e = SFS_OK;
+    uint64_t remaining = delta->count;
+    for (unsigned i = 0; !e && i < delta->count; ++i) {
+        uint64_t block = delta->blocks[i];
+        key k = number_key(block);
+        uint8_t row[MAX_ROW], bytes[CELL] = {0};
+        int found;
+        r->phase = SFS_PHASE_READ;
+        e = tree_get(&t, &k, row, &found);
+        if (e) break;
+        size_t pos = (size_t)block * CELL, n = length-pos < CELL ? length-pos : CELL;
+        if (!found || get64(row) != block || get16(row+64) != n) { e = SFS_CORRUPT; break; }
+        memcpy(bytes, value+pos, n);
+        reference raw;
+        *late = 1; r->phase = SFS_PHASE_RECORDS;
+        e = append_cell(r->h, RAW, bytes, &raw, &remaining);
+        if (e) { if (e == SFS_IO) r->error = errno; break; }
+        encode_ref(row+8, &raw);
+        e = tree_put(&t, row);
+    }
+    if (!e) {
+        uint64_t pages = pending_cells(&t);
+        if (remaining || !pages || pages > delta->page_bound) e = SFS_CORRUPT;
+        else {
+            e = seal_tree(&t, extent, &pages);
+            if (e == SFS_IO) r->error = errno;
+            if (!e && pages) e = SFS_CORRUPT;
+        }
+    }
+    arena_free(a);
+    return e;
+}
+static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, const void *name, size_t name_length, const void *value, size_t length,
+                                      int remove, sfs_xattr_read_fn read_value, void *context, sfs_result *result_out) {
     sfs_inode id = target.id;
     enum sfs_status e = ready(h, 1, 1, result_out); if (e) return e;
-    if (!valid_xattr_name(name, name_length) || (!remove && length && !value)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
+    if (!valid_xattr_name(name, name_length) || (!remove && length && !value && !read_value)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
     if (!xattr_capable(h->current.minor)) return result(h, SFS_UNSUPPORTED, SFS_PHASE_NONE, 0, result_out);
     e = mutation_start(h, result_out); if (e) return e;
     reader r = current_reader(h, 1); namespace ns = h->staged.ns; node before, owner;
@@ -2440,20 +3266,27 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
     unsigned hi, ha, levels; uint64_t pages[MAX_HEIGHT] = {0}, page_total, count = remove ? 0 : dense_count(length), old_cost;
     hi = 0; if (!target.detached) e = index_height(&r, ns.inodes, MAP_INODE, ns.next_inode, ns.name_count, &hi);
     if (!e) e = index_height(&r, attr_source, MAP_XATTR, attr_next, UINT64_MAX, &ha);
-    if (!e) e = prefix_shape(count, pages, &levels, &page_total);
+    if (!e) e = prefix_shape(MAP_EXTENT, h->current.minor, count, pages, &levels, &page_total);
     if (!e) e = batch_cost(&r, &old_cost); if (e) goto failed;
+    xattr_delta delta = {0};
+    if (found && !remove && !read_value && length >= 16*CELL && length == get64(row+272)) {
+        e = plan_xattr_delta(&r, row, value, length, &delta);
+        if (e) goto failed;
+        if (delta.source.type) { count = delta.count; page_total = delta.page_bound; }
+    }
     uint64_t attr_bound = remove ? 3u * ha + 3u : found ? ha : 3u * (ha < MAX_HEIGHT ? ha + 1 : ha) + 3u;
     uint64_t inode_bound = id == 1 ? 0 : hi, total = old_cost, start;
-    if (!add64(total, count, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) || !add64(total, inode_bound, &total) || !add64(total, 2, &total) || !reserve_cells(h, total) || !aligned(h->eof, &start)) { e = SFS_LIMIT; goto failed; }
-    if (count) {
+    if (!add64(total, count, &total) || !add64(total, page_total, &total) || !add64(total, attr_bound, &total) ||
+        !add64(total, publication_cells(target, hi), &total) || !reserve_cells(h, total) || !aligned(h->eof, &start)) { e = SFS_LIMIT; goto failed; }
+    if (count && !delta.source.type) {
         builder = calloc(1, sizeof(*builder)); if (!builder) { e = SFS_NOMEM; goto failed; }
-        builder->h = h; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = count;
+        builder->h = h; builder->map = MAP_EXTENT; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = count;
         for (unsigned i = 1; i < levels; ++i) builder->input[i] = pages[i - 1];
     }
     a = arena_new(h, 0); if (!a) { e = SFS_NOMEM; goto failed; }
     tree attrs = make_tree(a, &r, attr_source, MAP_XATTR, 0, attr_next, UINT64_MAX);
     /* A structural probe only: this placeholder is never sealed or read. */
-    reference extent = count ? (reference){ .type = INDEX, .length = CELL } : (reference){0};
+    reference extent = length ? (reference){ .type = INDEX, .length = CELL } : (reference){0};
     if (remove) e = tree_delete(&attrs, &k);
     else { encode_xattr(row, id, name, name_length, length, extent); e = tree_put(&attrs, row); }
     if (!e && pending_cells(&attrs) > attr_bound) e = SFS_CORRUPT;
@@ -2467,14 +3300,32 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
     e = target_get(&r, target, &owner); if (e) goto failed;
     if (!same_logical_node(&owner, &before)) { e = SFS_CORRUPT; goto failed; }
     ns = h->staged.ns; owner.attributes.change = t; extent = (reference){0};
-    if (count) {
+    if (delta.source.type) {
+        e = apply_xattr_delta(&r, id, &delta, value, length, &extent, &late);
+        if (e) goto failed;
+    } else if (count) {
         uint64_t remaining; if (!add64(count, page_total, &remaining)) { e = SFS_LIMIT; goto failed; }
-        size_t consumed = 0; uint64_t raw_count = 0; uint8_t bytes[CELL];
-        for (; raw_count < count; ++raw_count) {
-            size_t chunk = length - consumed < CELL ? length - consumed : CELL; memset(bytes, 0, CELL); memcpy(bytes, (const uint8_t *)value + consumed, chunk);
-            reference raw; late = 1; r.phase = SFS_PHASE_RECORDS; e = append_cell(h, RAW, bytes, &raw, &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
-            memset(row, 0, sizeof(row)); put64(row, raw_count); encode_ref(row + 8, &raw); put16(row + 64, (unsigned)chunk);
-            e = prefix_feed(builder, 0, row, number_key(raw_count), number_key(raw_count), &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; } consumed += chunk;
+        size_t consumed = 0;
+        uint64_t raw_count = 0;
+        while (raw_count < count) {
+            reference refs[RAW_RUN];
+            uint8_t bytes[RAW_RUN * CELL];
+            size_t nbytes = length - consumed < sizeof(bytes) ? length - consumed : sizeof(bytes);
+            unsigned run = (unsigned)dense_count(nbytes);
+            if (nbytes % CELL) memset(bytes + nbytes, 0, CELL - nbytes % CELL);
+            if (read_value) {
+                memset(bytes, 0, nbytes);
+                for (size_t i = 0; i < nbytes; i += CELL) {
+                    size_t chunk = nbytes-i < CELL ? nbytes-i : CELL;
+                    if (read_value(context, consumed+i, bytes+i, chunk)) { e = SFS_INCOMPLETE; late = 1; goto failed; }
+                }
+            } else memcpy(bytes, (const uint8_t *)value + consumed, nbytes);
+            late = 1; r.phase = SFS_PHASE_RECORDS;
+            e = append_run(h, RAW, bytes, run, refs, &remaining, NULL);
+            if (!e) e = emit_extent_rows(builder, raw_count, refs, nbytes, &remaining);
+            if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
+            consumed += nbytes;
+            raw_count += run;
         }
         if (consumed != length || raw_count != count || remaining || builder->root.type != INDEX) { e = SFS_CORRUPT; goto failed; }
         for (unsigned i = 0; i < levels; ++i) if (builder->rows[i] || builder->emitted[i] != pages[i]) { e = SFS_CORRUPT; goto failed; }
@@ -2511,13 +3362,21 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
 failed:
     free(builder); arena_free(a); return mutation_failure(h, e, r.phase, r.error, late, result_out);
 }
-enum sfs_status sfs_image_set_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, const void *value, size_t length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, value, length, 0, result_out); }
-enum sfs_status sfs_image_remove_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, 0, 1, result_out); }
+enum sfs_status sfs_image_load_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length,
+                                      size_t length, sfs_xattr_read_fn read_value, void *context, sfs_result *out) {
+    if (!read_value) {
+        enum sfs_status e = ready(h, 1, 1, out);
+        return e ? e : result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    }
+    return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, length, 0, read_value, context, out);
+}
+enum sfs_status sfs_image_set_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, const void *value, size_t length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, value, length, 0, NULL, NULL, result_out); }
+enum sfs_status sfs_image_remove_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, 0, 1, NULL, NULL, result_out); }
 enum sfs_status sfs_image_pin_set_xattr(sfs_image *h, sfs_pin pin, const void *name, size_t length, const void *value, size_t size, sfs_result *r) {
-    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, value, size, 0, r);
+    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, value, size, 0, NULL, NULL, r);
 }
 enum sfs_status sfs_image_pin_remove_xattr(sfs_image *h, sfs_pin pin, const void *name, size_t length, sfs_result *r) {
-    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, NULL, 0, 1, r);
+    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, NULL, 0, 1, NULL, NULL, r);
 }
 
 static enum sfs_status replace_inode(reader *r, mutation_target target, node *n, int *late) {
@@ -2545,13 +3404,14 @@ static enum sfs_status resize_target(sfs_image *h, mutation_target target, uint6
             uint64_t block = get64(row); if (block >= (size + CELL - 1) / CELL) break; retained++;
             if (size % CELL && block == size / CELL) { memcpy(boundary_row, row, MAX_ROW); reference raw; if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; goto failed; } e = raw_read(&r, &raw, r.a.end, get16(row + 64), 0, boundary_bytes); if (e) goto failed; memset(boundary_bytes + size % CELL, 0, CELL - size % CELL); boundary = 1; }
         }
-        if (e) goto failed; e = prefix_shape(retained, pages, &levels, &total); if (e) goto failed;
-        if (retained) { builder = calloc(1, sizeof(*builder)); if (!builder) { e = SFS_NOMEM; goto failed; } builder->h = h; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = retained; for (unsigned i = 1; i < levels; ++i) builder->input[i] = pages[i - 1]; }
+        if (e) goto failed; e = prefix_shape(MAP_EXTENT, h->current.minor, retained, pages, &levels, &total); if (e) goto failed;
+        if (retained) { builder = calloc(1, sizeof(*builder)); if (!builder) { e = SFS_NOMEM; goto failed; } builder->h = h; builder->map = MAP_EXTENT; builder->generation = r.a.generation; builder->levels = levels; memcpy(builder->pages, pages, sizeof(pages)); builder->input[0] = retained; for (unsigned i = 1; i < levels; ++i) builder->input[i] = pages[i - 1]; }
     }
     if (metadata_capable(h->current.minor) && size < old_size && retained > n.attributes.extents) { e = SFS_CORRUPT; goto failed; }
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
     uint64_t old; e = batch_cost(&r, &old); if (e) goto failed;
-    uint64_t required = old + (size == old_size ? 1 : total + boundary + hi + 2); if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
+    uint64_t required = old + (size == old_size ? 1 : total + boundary + publication_cells(target, hi));
+    if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
     e = flush_batch(&r, &late); if (e) goto failed; if (size == old_size) { free(builder); return result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out); }
     e = target_get(&r, target, &n); if (e) goto failed;
     if (size < old_size) {
@@ -2681,9 +3541,8 @@ static enum sfs_status position_cursor(reader *r, const namespace *ns, uint64_t 
     if (get64(row) != parent) return SFS_INVALID;
     /* Copy before indexed membership reads can reuse cache storage. */
     uint8_t saved[MAX_ROW]; memset(saved, 0, sizeof(saved)); memcpy(saved, row, stride(MAP_NAME, 0, r->a.minor));
-    node n; e = node_get(r, ns, get64(saved + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT;
-    if (!e) { key k = row_key(saved, MAP_NAME, 0); e = r->a.minor == 6 ? name_member(r, ns, &n, &k) : (n.e.parent != parent || n.e.name_length != get32(saved + 8) || memcmp(n.e.name, saved + 12, n.e.name_length)) ? SFS_CORRUPT : SFS_OK; }
-    return e;
+    node n;
+    return named_node(r, ns, saved, &n);
 }
 enum sfs_status sfs_image_resume_after_position(sfs_image *h, sfs_view view, uint64_t expected_generation, const uint8_t expected_root_digest[32], sfs_inode parent, uint64_t position, sfs_cookie *out, sfs_result *result_out) {
     enum sfs_status e = ready(h, 0, 0, result_out); if (e) return e;
@@ -2707,8 +3566,7 @@ enum sfs_status sfs_image_resume_after_name(sfs_image *h, sfs_view view, uint64_
     cursor *c = malloc(sizeof(*c)); if (!c) return touched_result(&r, SFS_NOMEM, result_out);
     key k = name_key(parent, previous_name, previous_length); e = cursor_start(c, &r, ns.names, MAP_NAME, ns.next_inode, UINT64_MAX, &k); if (!e) e = cursor_next(c, row, &found);
     if (!e) { key actual = found ? row_key(row, MAP_NAME, 0) : (key){0}; if (!found || keycmp(&actual, &k)) e = SFS_NOT_FOUND; }
-    if (!e) { e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT; }
-    if (!e) e = name_member(&r, &ns, &n, &k);
+    if (!e) e = named_node(&r, &ns, row, &n);
     if (!e) { sfs_cookie cookie; save_cookie(&cookie, &ns, parent, c); *out = cookie; } free(c); return touched_result(&r, e, result_out);
 }
 enum sfs_status sfs_image_resume_after(sfs_image *h, sfs_view view, uint64_t expected_generation,
@@ -2744,8 +3602,7 @@ static enum sfs_status next_entry(sfs_image *h, sfs_view view, sfs_inode parent,
     if (!e) e = cookie_cursor(&r, &ns, parent, cookie, &c); uint8_t row[MAX_ROW]; int exists = 0;
     if (!e) e = cursor_next(&c, row, &exists);
     if (!e && exists && get64(row) != parent) { c.depth = 0; exists = 0; }
-    if (!e && exists) { node n; e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT;
-        if (!e) { key k = row_key(row, MAP_NAME, 0); e = r.a.minor == 6 ? name_member(&r, &ns, &n, &k) : (n.e.parent != parent || n.e.name_length != get32(row + 8) || memcmp(n.e.name, row + 12, n.e.name_length)) ? SFS_CORRUPT : SFS_OK; if (!e) entry_name(&n, row); }
+    if (!e && exists) { node n; e = named_node(&r, &ns, row, &n);
         uint64_t encoded = 0; if (!e && position) e = cursor_position(&c, &encoded);
         if (!e) { *out = n.e; *found = 1; if (position) *position = encoded; }
     }
