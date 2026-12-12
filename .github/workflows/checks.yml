@@ -67,6 +67,7 @@ jobs:
         working-directory: candidate
         run: |
           python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
+          python -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py -k test_phase_coverage_and_legacy_context_convergence -v
           python -I -B -m unittest discover -s tests -p test_image.py -v
 
   test-execution:

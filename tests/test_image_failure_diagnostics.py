@@ -1586,10 +1586,10 @@ class WorkflowTests(unittest.TestCase):
         image = ast.parse((Path(__file__).with_name('test_image.py')).read_text())
         core = next(n for n in image.body if isinstance(n, ast.ClassDef) and n.name == 'ImageCore')
         methods = [n.name for n in core.body if isinstance(n, ast.FunctionDef) and n.name.startswith('test_')]
-        self.assertEqual(len(methods), 50)
+        self.assertEqual(len(methods), 53)
         coverage = {(os, python, mode, method) for os, python, _, phase in rows if phase == 'sanitizer'
                     for mode in ast.literal_eval(loop.iter) for method in [*names[:2], *methods]}
-        self.assertEqual(len(coverage), 312)
+        self.assertEqual(len(coverage), 330)
 
     def test_legacy_gate_runs_actual_success_only_command(self):
         _, gate = self.workflow()

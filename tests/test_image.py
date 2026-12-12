@@ -444,6 +444,22 @@ class ImageCore(unittest.TestCase):
     def test_authenticated_rewrite_preserves_times_snapshots_holes_and_pins(self):
         self.scenario('metadata-rewrite')
 
+    def test_inventory_sorted_runs_order_errors_and_import_work_bounds(self):
+        try:
+            executable = self.base / 'inventory'
+            command = [*self.common, str(self.source / 'tests/image_inventory.c'),
+                       str(self.source / 'filesystem/image.c'), '-o', str(executable)]
+            result = _owned_command(command, cwd=None, timeout=60,
+                                    stem=self.base / 'command-inventory-compile')
+            _exclusive(self.base / 'inventory-compile.txt', result.stdout + result.stderr)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.executables['inventory'] = executable
+            self.scenario('inventory', 'inventory', argument=self.base / 'inventory-fixture', timeout=180)
+        except BaseException as error:
+            type(self).failed = True
+            _latch_command('inventory', repr(error))
+            raise
+
     def test_restore_committed_views_metadata_aliases_and_recovery(self):
         self.scenario('restore-basic')
 

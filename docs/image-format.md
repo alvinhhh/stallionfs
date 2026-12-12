@@ -1013,7 +1013,16 @@ The synthetic volume root is mode 0700 with current-user ownership, zero flags
 and fresh timestamps. Source-root attributes belong to `/repo`.
 
 The importer uses descriptor-relative nofollow traversal and retained sequential
-scratch inventory. It preserves regular files, directories, exact symlink text,
+scratch inventory. Each directory's children occupy one sorted interval in that
+inventory. Capture and both comparisons each enumerate the host directory once.
+The importer sorts up to 256 names in a 64 KiB buffer. Larger directories use
+external merges in the private name scratch file between xattr operations,
+with two 256-byte slots per name at peak. The reported scratch bound includes
+the larger of directory sort space and xattr name space. The two comparisons
+match each ordered name, identity and image inode, including aliases. A link
+component is looked up within its recorded parent's interval.
+
+The importer preserves regular files, directories, exact symlink text,
 complete internal hardlink groups, logical EOF and mapped logical 4096-byte
 positions, including allocated zero blocks. It preserves mode, UID/GID,
 `UF_NODUMP|UF_HIDDEN`, birth/access/modification times and opaque xattr bytes,

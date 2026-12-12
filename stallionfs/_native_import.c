@@ -21,7 +21,11 @@
  * tables resident while growing. Directory enumeration remains constant RAM. */
 typedef struct {
     struct stat captured;
-    uint64_t parent, depth, first, inode, attributes, attributes_end, ranges, range_count;
+    uint64_t parent, depth, first, inode, attributes, attributes_end;
+    union {
+        struct { uint64_t ranges, range_count; };
+        struct { uint64_t child_start, child_count; };
+    };
     uint32_t length;
     char name[256];
 } record;
@@ -32,7 +36,7 @@ typedef struct {
     const sfs_import_options *options;
     sfs_import_report *report;
     int root, destination, stage, inventory, values, ranges, names;
-    uint64_t count, value_end, range_end, current;
+    uint64_t count, value_end, range_end, current, directory_scratch;
     identity_slot *identities;
     size_t identity_capacity, identity_used;
     sfs_image *image;
@@ -317,27 +321,107 @@ static int sparse_ranges(importer *c,int fd,record *r,int capture) {
     else if (count!=r->range_count) return fail(c,"source-changed",ESTALE);
     return 0;
 }
-/* A repeated directory scan selects one exact raw-byte name at a time. It uses
- * constant memory even for a very wide directory; membership is rechecked. */
-static int next_name(importer *c,int fd,const char *after,char out[256],int *found) {
+/* Read a directory once in arbitrary host order. Small directories stay in
+ * one 64 KiB page. For wider directories, merge sorted runs in the existing
+ * private name scratch file between xattr operations. No mapping is live here. */
+enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4 };
+typedef char raw_name[256];
+typedef struct {
+    raw_name names[NAME_PAGE];
+    uint64_t count, source;
+} directory_names;
+typedef struct { uint64_t at, end; unsigned next, used; raw_name *buffer; } name_run;
+
+static int name_order(const void *a,const void *b) { return memcmp(a,b,sizeof(raw_name)); }
+static int name_io(importer *c,raw_name *buffer,unsigned count,uint64_t at,int writing) {
+    if (at>(uint64_t)INT64_MAX/sizeof(raw_name)-count) return fail(c,"representation-limit",EOVERFLOW);
+    return transfer(c,c->names,buffer,count*sizeof(raw_name),at*sizeof(raw_name),writing);
+}
+static int refill(importer *c,name_run *run) {
+    if (run->next!=run->used || run->at==run->end) return 0;
+    uint64_t left=run->end-run->at;
+    run->next=0; run->used=left<INPUT_RUN ? (unsigned)left : INPUT_RUN;
+    if (name_io(c,run->buffer,run->used,run->at,0)) return -1;
+    run->at+=run->used;
+    return 0;
+}
+static int merge_names(importer *c,directory_names *list) {
+    uint64_t count=list->count;
+    if (count>(uint64_t)INT64_MAX/(2*sizeof(raw_name))) return fail(c,"representation-limit",EOVERFLOW);
+    uint64_t scratch=count*2*sizeof(raw_name);
+    if (scratch>c->directory_scratch) c->directory_scratch=scratch;
+    raw_name *output=list->names+2*INPUT_RUN;
+    for (uint64_t width=NAME_PAGE;width<count;width*=2) {
+        uint64_t dest=count-list->source;
+        for (uint64_t start=0;start<count;start+=2*width) {
+            uint64_t mid=start+width<count ? start+width : count;
+            uint64_t end=mid+width<count ? mid+width : count;
+            name_run a={.at=list->source+start,.end=list->source+mid,.buffer=list->names};
+            name_run b={.at=list->source+mid,.end=list->source+end,.buffer=list->names+INPUT_RUN};
+            unsigned used=0;
+            for (uint64_t i=start;i<end;i++) {
+                if (refill(c,&a) || refill(c,&b)) return -1;
+                name_run *take=b.next==b.used || (a.next<a.used && name_order(a.buffer[a.next],b.buffer[b.next])<0) ? &a : &b;
+                memcpy(output[used++],take->buffer[take->next++],sizeof(raw_name));
+                if (used==2*INPUT_RUN || i+1==end) {
+                    if (name_io(c,output,used,dest+i+1-used,1)) return -1;
+                    used=0;
+                }
+            }
+        }
+        list->source=dest;
+    }
+    return 0;
+}
+static int list_directory(importer *c,int fd,directory_names *list) {
     int duplicate=openat(fd,".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (duplicate<0) return fail(c,"io",errno);
     DIR *dir=fdopendir(duplicate);
     if (!dir) { int error=errno; close_fd(c,duplicate); return fail(c,"io",error); }
-    *found=0; errno=0; struct dirent *entry;
-    while ((entry=readdir(dir))) {
+    list->count=list->source=0;
+    unsigned used=0;
+    for (;;) {
         if (poll(c)) break;
+        errno=0;
+        struct dirent *entry=readdir(dir);
+        if (!entry) { if (errno) fail(c,"io",errno); break; }
         const char *name=entry->d_name;
         if (!strcmp(name,".") || !strcmp(name,"..")) continue;
         size_t n=strlen(name);
         if (!n || n>255 || strchr(name,'/')) { fail(c,"representation-limit",EOVERFLOW); break; }
-        if ((!after || strcmp(name,after)>0) && (!*found || strcmp(name,out)<0)) { memcpy(out,name,n+1); *found=1; }
-        errno=0;
+        if (used==NAME_PAGE) {
+            qsort(list->names,used,sizeof(raw_name),name_order);
+            if (name_io(c,list->names,used,list->count-used,1)) break;
+            used=0;
+        }
+        memset(list->names[used],0,sizeof(raw_name));
+        memcpy(list->names[used++],name,n);
+        list->count++;
     }
-    int error=errno;
-    if (closedir(dir)) { if (!error) error=errno; if (!c->report->cleanup_error) c->report->cleanup_error=errno; }
-    if (error) fail(c,"io",error);
-    return c->report->reason ? -1 : 0;
+    if (closedir(dir)) {
+        int error=errno;
+        if (!c->report->cleanup_error) c->report->cleanup_error=error;
+        fail(c,"io",error);
+    }
+    if (c->report->reason) return -1;
+    qsort(list->names,used,sizeof(raw_name),name_order);
+    if (list->count<=NAME_PAGE) return 0;
+    if (name_io(c,list->names,used,list->count-used,1)) return -1;
+    return merge_names(c,list);
+}
+/* Calls are sequential. Copy each name out before loading the next page. */
+static int listed_name(importer *c,directory_names *list,uint64_t at,raw_name previous) {
+    if (poll(c)) return -1;
+    if (list->count>NAME_PAGE && !(at%NAME_PAGE)) {
+        uint64_t left=list->count-at;
+        if (name_io(c,list->names,left<NAME_PAGE ? (unsigned)left : NAME_PAGE,list->source+at,0)) return -1;
+    }
+    const char *name=list->names[at%NAME_PAGE];
+    if (!*name || !memchr(name,0,sizeof(raw_name)) || strchr(name,'/') ||
+        !strcmp(name,".") || !strcmp(name,"..") || strcmp(name,previous)<=0)
+        return fail(c,"source-changed",ESTALE);
+    memcpy(previous,name,sizeof(raw_name));
+    return 0;
 }
 static int read_target(importer *,const record *,char [4097],size_t *);
 static int inventory(importer *c) {
@@ -360,10 +444,12 @@ static int inventory(importer *c) {
                 if (!failed) c->value_end=end;
             }
         }
-        if (!failed) failed=put_record(c,i,&r);
         if (!failed && S_ISDIR(r.captured.st_mode)) {
-            char previous[256]={0},name[256]; int found;
-            while (!(failed=next_name(c,fd,previous,name,&found)) && found) {
+            directory_names list; raw_name name={0};
+            failed=list_directory(c,fd,&list);
+            r.child_start=c->count;
+            for (uint64_t j=0;!failed && j<list.count;j++) {
+                if (listed_name(c,&list,j,name)) { failed=1; break; }
                 if (i && !strcmp(name,".git")) { failed=fail(c,"unsafe-path",EINVAL); break; }
                 record child={.parent=i,.depth=r.depth+1,.first=c->count,.length=(uint32_t)strlen(name)};
                 memcpy(child.name,name,child.length+1);
@@ -373,9 +459,11 @@ static int inventory(importer *c) {
                 if (supported_stat(c,&child.captured)) { failed=1; break; }
                 failed=identity_capture(c,child_index,&child);
                 if (failed || put_record(c,child_index,&child)) { failed=1; break; }
-                c->current=i; memcpy(previous,name,child.length+1);
+                c->current=i;
             }
+            r.child_count=c->count-r.child_start;
         }
+        if (!failed) failed=put_record(c,i,&r);
         if (!failed) failed=check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
@@ -391,8 +479,34 @@ static int inventory(importer *c) {
     }
     c->report->entries=c->count;
     uint64_t bytes;
-    if (add_size(c,c->count*sizeof(record),c->value_end,&bytes) || add_size(c,bytes,c->range_end,&bytes) || add_size(c,bytes,c->report->xattr_names_scratch_high_water,&bytes)) return -1;
+    uint64_t names=c->report->xattr_names_scratch_high_water;
+    if (c->directory_scratch>names) names=c->directory_scratch;
+    if (add_size(c,c->count*sizeof(record),c->value_end,&bytes) || add_size(c,bytes,c->range_end,&bytes) || add_size(c,bytes,names,&bytes)) return -1;
     c->report->scratch_bytes=bytes;
+    return 0;
+}
+/* Breadth-first capture appends each directory's sorted children together.
+ * The slice belongs to this parent even when siblings share a file inode. */
+static int child_bounds(importer *c,uint64_t index,const record *parent) {
+    if (!S_ISDIR(parent->captured.st_mode) || parent->child_start<=index ||
+        parent->child_start>c->count || parent->child_count>c->count-parent->child_start)
+        return fail(c,"source-changed",ESTALE);
+    return 0;
+}
+static int child_named(importer *c,uint64_t index,const char *name,size_t length,uint64_t *child,record *out) {
+    record parent;
+    if (get_record(c,index,&parent) || child_bounds(c,index,&parent)) return -1;
+    *child=NONE;
+    uint64_t lo=parent.child_start,hi=lo+parent.child_count;
+    while (lo<hi) {
+        uint64_t mid=lo+(hi-lo)/2;
+        if (get_record(c,mid,out)) return -1;
+        if (out->parent!=index || !out->length || out->length>255) return fail(c,"source-changed",ESTALE);
+        int cmp=memcmp(out->name,name,out->length<length ? out->length : length);
+        if (!cmp && out->length==length) { *child=mid; return 0; }
+        if (cmp<0 || (!cmp && out->length<length)) lo=mid+1;
+        else hi=mid;
+    }
     return 0;
 }
 /* Resolve relative link targets in the captured namespace. No target is opened
@@ -421,12 +535,8 @@ static int validate_link(importer *c,const record *link) {
             if (missing_depth==UINT64_MAX) { failed=fail(c,"representation-limit",EOVERFLOW); break; }
             missing_depth++; memmove(pending,rest,strlen(rest)+1); continue;
         }
-        uint64_t child=NONE; record node;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&node)) { failed=1; break; }
-            if (node.parent==parent && node.length==n && !memcmp(node.name,pending,n)) { child=i; break; }
-        }
-        if (failed) break;
+        uint64_t child; record node;
+        if (child_named(c,parent,pending,n,&child,&node)) { failed=1; break; }
         if (child==NONE) { missing_depth=1; memmove(pending,rest,strlen(rest)+1); continue; }
         if (S_ISLNK(node.captured.st_mode)) {
             if (followed++>=limit) { failed=fail(c,"unsafe-path",ELOOP); break; }
@@ -576,36 +686,24 @@ static int verify_attributes(importer *c,const record *r) {
     return seen==expected ? 0 : fail(c,"verification-mismatch",EIO);
 }
 static int verify_directory(importer *c,uint64_t index,int fd,const record *r) {
-    uint64_t expected=0,seen=0; record child;
-    for (uint64_t i=1;i<c->count;i++) { if (get_record(c,i,&child)) return -1; if (child.parent==index) expected++; }
-    char after[256]={0},name[256]; int found;
-    while (!next_name(c,fd,after,name,&found) && found) {
-        int matched=0;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&child)) return -1;
-            if (child.parent==index && !strcmp(child.name,name)) { matched=1; break; }
-        }
-        if (!matched) return fail(c,"source-changed",ESTALE);
+    directory_names list; raw_name name={0};
+    if (child_bounds(c,index,r) || list_directory(c,fd,&list)) return -1;
+    if (list.count!=r->child_count) return fail(c,"source-changed",ESTALE);
+    sfs_cookie cookie={0}; sfs_entry entry; int found;
+    for (uint64_t j=0;j<list.count;j++) {
+        record child;
+        if (listed_name(c,&list,j,name) || get_record(c,r->child_start+j,&child)) return -1;
+        if (child.parent!=index || child.length!=strlen(name) || memcmp(child.name,name,child.length))
+            return fail(c,"source-changed",ESTALE);
         struct stat st;
         if (fstatat(fd,name,&st,AT_SYMLINK_NOFOLLOW)) return fail(c,"io",errno);
         if (!stable_stat(&child.captured,&st)) return fail(c,"source-changed",ESTALE);
-        strcpy(after,name); seen++;
-    }
-    if (c->report->reason) return -1;
-    if (seen!=expected) return fail(c,"source-changed",ESTALE);
-    seen=0; sfs_cookie cookie={0}; sfs_entry entry;
-    for (;;) {
         if (core(c,sfs_image_next(c->image,0,r->inode,&cookie,&entry,&found,&c->report->original))) return -1;
-        if (!found) break;
-        int matched=0;
-        for (uint64_t i=1;i<c->count;i++) {
-            if (get_record(c,i,&child)) return -1;
-            if (child.parent==index && child.length==entry.name_length && !memcmp(child.name,entry.name,child.length) && child.inode==entry.inode) { matched=1; break; }
-        }
-        if (!matched) return fail(c,"verification-mismatch",EIO);
-        seen++;
+        if (!found || child.length!=entry.name_length || memcmp(child.name,entry.name,child.length) ||
+            child.inode!=entry.inode) return fail(c,"verification-mismatch",EIO);
     }
-    return seen==expected ? 0 : fail(c,"verification-mismatch",EIO);
+    if (core(c,sfs_image_next(c->image,0,r->inode,&cookie,&entry,&found,&c->report->original))) return -1;
+    return found ? fail(c,"verification-mismatch",EIO) : 0;
 }
 static int read_target(importer *c,const record *r,char target[4097],size_t *length) {
     int parent=open_record(c,r->parent);
