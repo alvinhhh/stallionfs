@@ -244,7 +244,7 @@ def work_bounds(case, reference, candidate, corpus):
     elif case == 'export':
         limits['writes'] = reference['writes'] // 4
     elif case == 'update':
-        limits['growth'] = reference['growth'] // 4
+        limits.update(growth=reference['growth'] // 4, reads=reference['reads'] // 4)
     elif case in FORK_CASES:
         # Dense comparison can visit old leaves plus a bounded probe on fallback.
         limits['read_bytes'] += 128 * 1024

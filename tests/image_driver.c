@@ -343,6 +343,13 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
     if ((is("write_error") || is("write_zero") || is("enospc")) && writes == target) {
         hit++; errno = is("enospc") ? ENOSPC : EIO; return is("write_zero") ? 0 : -1;
     }
+    /* Inject by cell even when multiple cells share a single transfer. */
+    if (is("write_cell_error") && !slot) {
+        uint64_t boundary = (uint64_t)(target - 1) * CELL;
+        assert(target > 0 && image_append_bytes <= boundary);
+        if (image_append_bytes == boundary) { hit++; errno = EIO; return -1; }
+        if (boundary - image_append_bytes < n) n = (size_t)(boundary - image_append_bytes);
+    }
     if (is("record_error") && !slot) { hit++; errno = EIO; return -1; }
     if (is("short_append") && !slot) {
         if (!hit && n == 8 * CELL) { hit++; n = 3 * CELL + 17; }
@@ -3801,7 +3808,7 @@ static void xattr_failures(void) {
     reset("", 0); metadata_commit(h); expect(h, 0, 4, "pending"); xattr_expect(h, 0, 2, "key", 3, "shared", 6); close_image(h); free(before); retain(2423);
     unsigned char value[4097]; for (unsigned i = 0; i < sizeof(value); i++) value[i] = (unsigned char)(i * 17 + 3);
     for (unsigned nth = 1; nth <= 6; nth++) {
-        f = xattr_fixture(1, 3, 1); fixture_save(&f); reset("", 0); open_image(&h); XEXPECT(sfs_image_begin(h, &r), SFS_OK); before = bytes("image", &n); reset("write_error", (int)nth); metadata_clock(922);
+        f = xattr_fixture(1, 3, 1); fixture_save(&f); reset("", 0); open_image(&h); XEXPECT(sfs_image_begin(h, &r), SFS_OK); before = bytes("image", &n); reset("write_cell_error", (int)nth); metadata_clock(922);
         XEXPECT(sfs_image_set_xattr(h, 2, "key", 3, value, sizeof(value), &r), SFS_IO);
         assert(hit && r.phase == SFS_PHASE_RECORDS && r.system_errno == EIO && image_append_bytes == (nth - 1) * UINT64_C(4096) && !fulls && !slots);
         receipt("xattr-producer-write-error", &r); XEXPECT(sfs_image_commit(h, &r), SFS_POISONED); reset("", 0); close_image(h);
@@ -4933,6 +4940,29 @@ static void range_reads(void) {
         close_image(h);
         open_image(&h);
     }
+    /* A real pending edit must survive a matching disjoint save. A second
+     * edit outside that span must extend it, and an overlapping save must
+     * then compare against the staged values, even if the input is old. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, "X", 1, &r));
+    reset("", 0);
+    OK(sfs_image_write(h, id, 8 * CELL, expected + 8 * CELL, 8 * CELL, &r));
+    assert(reads == 1 && raw_hashes == 8 && !arena_allocations && !overlay_clone_calls);
+    image_unwritten();
+    memcpy(got, expected + 8 * CELL, 8 * CELL);
+    got[7 * CELL] = 'Y';
+    reset("", 0);
+    OK(sfs_image_write(h, id, 8 * CELL, got, 8 * CELL, &r));
+    assert(image_append_bytes == CELL);
+    reset("", 0);
+    OK(sfs_image_write(h, id, 0, expected, 16 * CELL, &r));
+    assert(image_append_bytes == 2 * CELL && clock_calls == 4);
+    OK(sfs_image_commit(h, &r));
+    clock_calls = 0;
+    close_image(h);
+    open_image(&h);
+    OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+    assert(count == 16 * CELL && !memcmp(got, expected, count));
     /* No reference from a damaged group or partial physical append can be
      * published. The second attempt starts after the first retained tail. */
     for (unsigned short_write = 0; short_write < 2; ++short_write) {

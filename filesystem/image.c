@@ -2594,6 +2594,16 @@ static enum sfs_status tree_growth(tree *t, uint64_t old_size) {
     if (last == boundary) { uint8_t row[MAX_ROW]; int found; key k = number_key(boundary); e = tree_get(t, &k, row, &found); if (e) return e; if (!found || get16(row + 64) > old_size % CELL) return SFS_CORRUPT; }
     return SFS_OK;
 }
+static arena *clone_extents(batch *pending, reader *r, tree *ext) {
+    arena *a = arena_clone(pending->arena);
+    if (a) {
+        *ext = pending->extent;
+        ext->arena = a;
+        ext->reader = r;
+        ext->eof = pending->inode.e.size;
+    }
+    return a;
+}
 static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64_t offset, const void *data, size_t length, sfs_result *result_out) {
     sfs_inode id = target.id;
     enum sfs_status e = mutation_start(h, result_out); if (e) return e;
@@ -2609,18 +2619,21 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     uint64_t low = offset / CELL, high = (end - 1) / CELL; unsigned count = (unsigned)(high - low + 1);
     /* A timestamp-only batch has no shadowed mappings or dirty span. */
     int overlay = same && h->batch->extent.root >= 0;
-    if (overlay) {
-        a = arena_clone(h->batch->arena); if (!a) { e = SFS_NOMEM; goto failed; }
-        ext = h->batch->extent; ext.arena = a; ext.reader = &r; ext.eof = n.e.size;
+    /* Outside the edited span the original tree still describes every
+     * mapping. Defer copying dirty pages until we know another edit is needed.
+     * Growth must always check the most recent logical end in the overlay. */
+    int shadowed = overlay && low <= h->batch->high && high >= h->batch->low;
+    if (overlay && (shadowed || end > n.e.size)) {
+        a = clone_extents(h->batch, &r, &ext);
+        if (!a) { e = SFS_NOMEM; goto failed; }
     }
     if (end > n.e.size) { e = overlay ? tree_growth(&ext, n.e.size) : extent_growth(&r, n.extent, n.e.size); if (e) goto failed; }
     merge = calloc(count, CELL); if (!merge) { e = SFS_NOMEM; goto failed; }
     uint64_t new_size = end > n.e.size ? end : n.e.size;
     unsigned changed[17], changes = 0;
     uint16_t visibility[17] = {0};
-    /* With no staged mappings to shadow the immutable tree, authenticate
-     * the entire old range using a single cursor, including partial ends. */
-    int grouped = !overlay && count > 1 && low * CELL < n.e.size;
+    /* One cursor authenticates the old range including partial ends. */
+    int grouped = !shadowed && count > 1 && low * CELL < n.e.size;
     if (grouped) {
         uint64_t first = low * CELL, limit = (high + 1) * CELL;
         if (limit > n.e.size) limit = n.e.size;
@@ -2636,8 +2649,8 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
             uint8_t row[MAX_ROW];
             int found = 0;
             key k = number_key(block);
-            e = overlay ? tree_get(&ext, &k, row, &found)
-                        : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found);
+            e = shadowed ? tree_get(&ext, &k, row, &found)
+                         : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found);
             if (e) goto failed;
             if (found) {
                 reference raw;
@@ -2664,6 +2677,10 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
         if (metadata_capable(h->current.minor)) h->batch->inode.attributes.modification = h->batch->inode.attributes.change = operation_time;
         arena_free(a); free(merge);
         result(h, SFS_OK, SFS_PHASE_NONE, 0, result_out); if (result_out) result_out->coverage = SFS_COVERAGE_TOUCHED; return SFS_OK;
+    }
+    if (overlay && !a) {
+        a = clone_extents(h->batch, &r, &ext);
+        if (!a) { e = SFS_NOMEM; goto failed; }
     }
     /* The batch window describes dirty cells, independent of the caller's
      * buffer boundaries. Do not charge an authenticated, unchanged edge. */
