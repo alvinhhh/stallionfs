@@ -8,7 +8,7 @@ on:
       mode:
         description: Hosted action
         type: choice
-        options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan]
+        options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan, image-workloads]
         default: compare
       expected-source-sha:
         description: Reviewed full source SHA for manual qualification, image diagnostics, or native scans
@@ -19,9 +19,95 @@ on:
         type: string
         default: '1'
         required: false
+      workload-platform:
+        description: Runner for offline image measurements
+        type: choice
+        options: [macos-15, xcode-27, macos-26-intel]
+        default: macos-15
+        required: false
+      workload-set:
+        description: Offline image workloads to measure
+        type: choice
+        options: [all, image, workspace, sparse, resource, storage, attributes]
+        default: all
+        required: false
 permissions:
   contents: read
 jobs:
+  image-workloads:
+    name: Offline image workloads
+    if: github.event_name == 'workflow_dispatch' && inputs.mode == 'image-workloads'
+    runs-on: ${{ inputs.workload-platform == 'macos-26-intel' && 'macos-26-intel' || inputs.workload-platform == 'xcode-27' && 'xcode-27' || 'macos-15' }}
+    timeout-minutes: ${{ inputs.workload-platform == 'macos-26-intel' && 60 || 40 }}
+    steps:
+      - name: Require the selected revision
+        env:
+          EXPECTED: ${{ inputs.expected-source-sha }}
+        run: test "$EXPECTED" = "$GITHUB_SHA"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: a708e110d6163b12bc7786b3af5092a1b71c91bb
+          path: reference
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.13'
+      - name: Measure paired workloads on one host
+        env:
+          SUITE: ${{ inputs.workload-set }}
+        run: |
+          test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
+          python -I -B candidate/tests/perf/image_workloads.py --suite "${SUITE:-all}" --expected-source-sha "$GITHUB_SHA" --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: image-workloads-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/image-workloads.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Check image correctness and workflow routing
+        if: always() && !cancelled()
+        working-directory: candidate
+        run: |
+          python -I -B -m unittest discover -s tests -p test_perf_image_workloads.py -v
+          python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
+          python -I -B -m unittest discover -s tests -p test_image.py -v
+      - name: Check the native importer and diagnostic routing in isolation
+        if: always() && !cancelled()
+        working-directory: candidate
+        run: |
+          # These tests import both extensions. Build the bridge without the Git payload.
+          python -I -B -m venv --without-pip "$RUNNER_TEMP/image-env"
+          py="$RUNNER_TEMP/image-env/bin/python"
+          pkg=$("$py" -I -B -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/stallionfs
+          mkdir "$pkg"
+          cp stallionfs/*.py "$pkg/"
+          include=$("$py" -I -B -c 'import sysconfig; print(sysconfig.get_path("include"))')
+          version=$("$py" -I -B -c 'import stallionfs; print(stallionfs.__version__)')
+          clang -O2 -bundle -undefined dynamic_lookup -I"$include" stallionfs/{_scan,_tree,_walk}.c -o "$pkg/_scan.so"
+          clang -O2 -bundle -undefined dynamic_lookup -I"$include" -Ifilesystem stallionfs/{_image,_native_import}.c filesystem/image.c -o "$pkg/_image.so"
+          clang -O2 -DSTALLIONFS_VERSION="\"$version\"" stallionfs/{_main,_tree,_walk}.c -o "$RUNNER_TEMP/image-env/bin/sfs"
+          "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py \
+            -k test_phase_coverage_and_legacy_context_convergence -k test_sanitizer_process_requires -v
+          "$py" -I -B -m unittest discover -s tests -p test_ci_build.py \
+            -k WorkflowContractRegression -k test_workflow_fetch_budget_artifacts_and_sanitizer_coverage \
+            -k test_workflow_manual_modes_remain_disjoint -v
+          "$py" -I -B -m unittest discover -s tests -p test_cli.py -k test_native_import -v
+      - name: Check bulk imports and range reads with native sanitizers
+        if: always() && !cancelled()
+        working-directory: candidate
+        env:
+          CFLAGS: -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          python -I -B -m unittest discover -s tests -p test_image.py -v \
+            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_live_inode_pins \
+            -k test_xattr_exact_binary -k test_xattr_full_semantics
+
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})
     if: github.event_name != 'workflow_dispatch'
@@ -534,9 +620,9 @@ jobs:
                   print('Sanitizers:', sanitizers, flush=True)
                   os.environ['CFLAGS'] = f'-g -fno-omit-frame-pointer -fsanitize={sanitizers} -fno-sanitize-recover=all'
                   suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-                  assert suite.countTestCases() == 52
+                  assert suite.countTestCases() == 55
                   result = unittest.TextTestRunner(verbosity=2).run(suite)
-                  if not result.wasSuccessful() or result.skipped or result.testsRun != 52:
+                  if not result.wasSuccessful() or result.skipped or result.testsRun != 55:
                       sys.exit(1)
           finally:
               admitted['check']()
