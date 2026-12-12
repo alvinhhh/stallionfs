@@ -612,6 +612,16 @@ class Store(Lifecycle):
                 if (info.st_dev, info.st_ino) in references:
                     raise StallionError(f'Registered native backing must remain at {item}')
 
+    @staticmethod
+    def _guard_folder_layout(path, metadata):
+        image = path / 'workspace.sparseimage'
+        if metadata.get('backend', 'folder') == 'folder' and entry_exists(image):
+            raise StallionError(f'Unexpected workspace.sparseimage in folder workspace: {image}')
+
+    def _guard_workspace_transition(self, path, metadata):
+        self._guard_native_tree(path)
+        self._guard_folder_layout(path, metadata)
+
     def register_native_image(self, source, *, name=''):
         with lock(self.root / '.lock'):
             return self._register_native_image(source, name=name)
@@ -1116,11 +1126,22 @@ class Store(Lifecycle):
         try:
             with lock(self.root / ".lock"), self._workspace_lock(workspace, reconcile=False, native_result=native_result):
                 journal = self.root / "journals" / (workspace + ".json")
-                if entry_exists(journal) and read_json(journal).get("operation") in ("native-retire", "native-return"):
+                pending = read_json(journal) if entry_exists(journal) else None
+                operation = pending.get("operation") if pending is not None else None
+                if operation in ("native-retire", "native-return"):
                     self._no_pending_restore(workspace)
                     from ._native_recovery import move_locked
                     native_result[0] = move_locked(self, workspace, restore=restore)
                     return native_result[0]
+                if operation in (None, "rollback-finalized"):
+                    # Reconciliation can finish a rollback at the active location
+                    # even when this move was requested in the opposite direction.
+                    collections = (source, destination) if pending is not None else (source,)
+                    for kind in collections:
+                        path = self.root / kind / workspace
+                        if entry_exists(path):
+                            private_directory(path)
+                            self._guard_folder_layout(path, read_json(path / "meta.json"))
                 self._reconcile(workspace)
                 path, metadata = self.object(source, workspace)
                 if metadata.get('backend') == 'native-image':
@@ -1136,7 +1157,7 @@ class Store(Lifecycle):
                 if metadata.get("backend") == "image":
                     from . import images
                     images.detach(path / "workspace.sparseimage", path / "volume")
-                self._guard_native_tree(path)
+                self._guard_workspace_transition(path, metadata)
                 self._open(workspace, path, metadata, retiring=not restore)
                 if not restore:
                     # Set trash age before the rename can expose an old workspace to GC.
@@ -1178,7 +1199,7 @@ class Store(Lifecycle):
                 path, metadata = self.object("trash", entry.name)
                 if time.time() - path.stat().st_mtime < older_than:
                     return None
-                self._guard_native_tree(path)
+                self._guard_workspace_transition(path, metadata)
                 if yes:
                     if metadata.get("backend") == "image":
                         from . import images

@@ -423,6 +423,212 @@ with (patch.object(core.json, 'dump', interrupt_dump),
             self.assert_exchanged_payloads(current, old, record)
             self.assertEqual(list((store.root / 'staging').iterdir()), [])
 
+    def test_folder_gc_refuses_reserved_image_at_trash_root(self):
+        from stallionfs import images
+        for kind in ('file', 'dangling symlink'):
+            with self.subTest(kind=kind):
+                store, workspace, repo = self.workspace_fixture('folder')
+                (repo / 'workspace.sparseimage').write_bytes(b'user payload')
+                store.move(workspace)
+                trash = store.root / 'trash' / workspace
+                repo = trash / 'repo'
+                image = trash / 'workspace.sparseimage'
+                if kind == 'file':
+                    image.write_bytes(b'stray image')
+                    image.chmod(0o644)
+                else:
+                    image.symlink_to('missing-image')
+
+                paths = (trash, repo, repo / 'file', repo / 'workspace.sparseimage', image)
+                identities = {path: path.lstat() for path in paths}
+                staging = store.root / 'staging'
+                with (patch.object(images, 'mounted', side_effect=AssertionError('unexpected image probe')),
+                      patch.object(_scan, 'mounts', return_value=[])):
+                    for yes in (False, True):
+                        with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage'):
+                            store.gc(older_than=0, yes=yes)
+                        for path, original in identities.items():
+                            self.assertTrue(os.path.samestat(path.lstat(), original), path)
+                        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+                        self.assertEqual((repo / 'workspace.sparseimage').read_bytes(), b'user payload')
+                        if kind == 'file':
+                            self.assertEqual(image.read_bytes(), b'stray image')
+                        else:
+                            self.assertEqual(os.readlink(image), 'missing-image')
+                        self.assertEqual(list(staging.iterdir()), [])
+
+                    image.unlink()
+                    self.assertEqual(store.gc(older_than=0), [workspace])
+                    self.assertEqual((repo / 'workspace.sparseimage').read_bytes(), b'user payload')
+                    self.assertEqual(store.gc(older_than=0, yes=True), [workspace])
+                    self.assertFalse(os.path.lexists(trash))
+                    self.assertEqual(list(staging.iterdir()), [])
+
+    def test_folder_gc_stops_on_inconclusive_image_lookup(self):
+        store, workspace, _ = self.workspace_fixture('folder')
+        store.move(workspace)
+        trash = store.root / 'trash' / workspace
+        image = trash / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        original = trash.stat(), image.stat()
+        fspath = Path.__fspath__
+
+        def lookup(path):
+            if path == image:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), fspath(path))
+            return fspath(path)
+
+        for yes in (False, True):
+            with (self.subTest(yes=yes), patch.object(Path, '__fspath__', lookup),
+                  patch.object(_scan, 'mounts', return_value=[])):
+                with self.assertRaises(PermissionError) as refused:
+                    store.gc(older_than=0, yes=yes)
+                self.assertEqual(refused.exception.errno, errno.EACCES)
+            self.assertTrue(os.path.samestat(trash.stat(), original[0]))
+            self.assertTrue(os.path.samestat(image.stat(), original[1]))
+            self.assertEqual(image.read_bytes(), b'stray image')
+            self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+            self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
+    @contextlib.contextmanager
+    def folder_with_unexpected_image(self, store, source, destination, *, symlink=False):
+        from stallionfs import images
+        image = source / 'workspace.sparseimage'
+        if symlink:
+            image.symlink_to('missing-image')
+        else:
+            image.write_bytes(b'stray image')
+        state = store._state(source.name)
+        protected = store.root / 'protected'
+
+        def records():
+            return {p: (lifecycle.identity(p), p.read_bytes()) for p in (state, *protected.iterdir())}
+
+        before = records()
+        original = source.stat()
+        image_stat = image.lstat()
+        with (patch.object(_scan, 'mounts', return_value=[]),
+              patch.object(images, 'mounted', side_effect=AssertionError('unexpected image probe'))):
+            yield image
+        self.assertEqual(records(), before)
+        self.assertTrue(os.path.samestat(source.stat(), original))
+        self.assertEqual(source.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual((source / 'repo/file').read_bytes(), b'old workspace')
+        self.assertTrue(os.path.samestat(image.lstat(), image_stat))
+        if symlink:
+            self.assertEqual(os.readlink(image), 'missing-image')
+        else:
+            self.assertEqual(image.read_bytes(), b'stray image')
+        self.assertEqual([item['path'] for item in store.list(source.parent.name)], [str(source / 'repo')])
+        image.unlink()
+
+    def test_folder_remove_and_restore_refuse_unexpected_image(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        active = repo.parent
+        trash = store.root / 'trash' / workspace
+        metadata = read_json(active / 'meta.json')
+        del metadata['backend']  # Older folder workspaces omit the backend.
+        lifecycle.replace_json(active / 'meta.json', metadata)
+
+        for source, destination, restore in ((active, trash, False), (trash, active, True)):
+            with self.subTest(restore=restore):
+                with self.folder_with_unexpected_image(store, source, destination, symlink=restore) as image:
+                    with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+                        store.move(workspace, restore=restore)
+                    self.assertIn(str(image), str(refused.exception))
+                self.assertEqual(store.move(workspace, restore=restore)['path'], str(destination / 'repo'))
+                self.assertEqual((destination / 'repo/file').read_bytes(), b'old workspace')
+
+    def test_folder_move_preserves_pending_rollback_and_protection_with_unexpected_image(self):
+        store, journal, retained, current, old, record = self.pending_exchange('folder')
+        workspace = record['workspace']
+        active = current.parent
+        trash = store.root / 'trash' / workspace
+        state = store._state(workspace)
+        metadata = read_json(active / 'meta.json')
+        del metadata['backend']
+        lifecycle.replace_json(active / 'meta.json', metadata)
+        marker = store.root / 'protected' / f'{workspace}.json'
+        object_id = lifecycle.identity(active)
+        write_json(marker, {'id': workspace, 'object': object_id, 'generation': read_json(state)['generation']})
+        image = active / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        files = (journal, retained, state, marker, image, current / 'file', old / 'file')
+
+        def evidence():
+            return {p: (lifecycle.identity(p), p.read_bytes()) for p in files}
+
+        before = evidence()
+        with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+            store.move(workspace)
+        self.assertIn(str(image), str(refused.exception))
+        self.assertEqual(evidence(), before)
+        self.assertEqual(lifecycle.identity(active), object_id)
+        self.assert_exchanged_payloads(current, old, record)
+        self.assertFalse(os.path.lexists(marker.with_suffix('.restored')))
+        self.assertFalse(os.path.lexists(trash))
+
+        image.unlink()
+        self.assertEqual(store.move(workspace)['path'], str(trash / 'repo'))
+        self.assertEqual(lifecycle.identity(trash), object_id)
+        self.assertFalse(os.path.lexists(active))
+        self.assert_exchanged_payloads(trash / 'repo', old, record)
+        self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+        self.assertFalse(os.path.lexists(journal))
+        self.assertEqual(list(marker.parent.iterdir()), [])
+        self.assertEqual(read_json(state)['payload'], record['candidate'])
+
+    def test_folder_cleanup_and_protected_restore_refuse_unexpected_image(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        active = repo.parent
+        trash = store.root / 'trash' / workspace
+        state = store._state(workspace)
+        lifecycle.replace_json(state, {**read_json(state), 'status': 'closed', 'enrolled': True,
+                                       'closed_at': time.time() - lifecycle.STALE_SECONDS - 10})
+        store.cleanup_config(enabled=True)
+
+        with self.folder_with_unexpected_image(store, active, trash, symlink=True) as image:
+            for apply, key in ((False, 'would_retire'), (True, 'retired')):
+                result = store.cleanup(apply=apply)
+                self.assertEqual(result[key], [])
+                self.assertEqual([item['id'] for item in result['skipped']], [workspace])
+                self.assertIn(str(image), result['skipped'][0]['reason'])
+        with patch.object(_scan, 'mounts', return_value=[]):
+            self.assertEqual(store.cleanup()['would_retire'], [workspace])
+            self.assertEqual(store.cleanup(apply=True)['retired'], [workspace])
+
+        marker = store.root / 'protected' / f'{workspace}.json'
+        self.assertTrue(marker.is_file())
+        with self.folder_with_unexpected_image(store, trash, active) as image:
+            with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+                store.move(workspace, restore=True)
+            self.assertIn(str(image), str(refused.exception))
+        self.assertEqual(store.move(workspace, restore=True)['path'], str(repo))
+        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+        self.assertEqual(list(marker.parent.iterdir()), [])
+
+    def test_folder_trash_purge_refuses_attached_unmounted_image(self):
+        from stallionfs import images
+        store, workspace, _ = self.workspace_fixture('folder')
+        store.move(workspace)
+        trash = store.root / 'trash' / workspace
+        image = trash / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        image.chmod(0o600)
+        attached = {'image-path': str(image), 'owner-uid': os.getuid(),
+                    'system-entities': [{'dev-entry': '/dev/disk999'}]}
+        with (patch.object(_scan, 'mounts', return_value=[]),
+              patch.object(images, '_plist', return_value={'images': [attached]}) as inventory):
+            for yes in (False, True):
+                with self.assertRaisesRegex(StallionError, 'Retained image is still attached'):
+                    store.purge('trash', workspace, yes=yes)
+                inventory.assert_called_once_with('/usr/bin/hdiutil', 'info', '-plist')
+                inventory.reset_mock()
+                self.assertEqual(image.read_bytes(), b'stray image')
+                self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+                self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
     def test_restored_protection_blocks_cleanup_gc_and_purge_until_synced(self):
         store, workspace, repo = self.workspace_fixture('folder')
         active = repo.parent

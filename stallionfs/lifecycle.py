@@ -690,7 +690,7 @@ class Lifecycle:
             if generation is not None and state.get('generation') != generation:
                 return None
             return eligible(self, path, meta, state, now, observe=observe)
-        self._guard_native_tree(path)
+        self._guard_workspace_transition(path, meta)
         state = core.read_json(self._state(workspace))
         if not self._valid_state(workspace, path, meta, state, now):
             return None

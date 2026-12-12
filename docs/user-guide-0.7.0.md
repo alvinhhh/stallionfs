@@ -89,6 +89,11 @@ Rollback leaves the snapshot unchanged. The returned `recovery` ID locates
 the previous workspace contents in `recovery/RECOVERY_ID` under the store.
 Keep separate backups of work you need.
 
+An interrupted rollback can block purge of unrelated snapshots, recovery
+entries and ordinary trash in the same store. Leave all journals in place,
+even if the workspace looks usable. Save the store path, any known IDs and
+the error for recovery help.
+
 ### Native images
 
 Use the snapshot name as the rollback ID. Native snapshots and rollback
@@ -131,6 +136,12 @@ to bring it back. Restoring an owned native workspace leaves it unmounted.
 If restore reports that the workspace is active but trash protection could
 not be updated, resolve the storage error and reopen the workspace at the
 reported location.
+
+Removal, restore, retirement and GC refuse a folder workspace with
+`workspace.sparseimage` next to `repo/`. The same filename inside `repo/` is
+ordinary content. Stop writers, leave both in place and save the workspace
+ID and error. Do not use purge to bypass the refusal. Once the image is
+detached, a confirmed purge can permanently delete both.
 
 ### Enable cleanup
 
