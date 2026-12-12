@@ -2738,7 +2738,8 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source,
         if (source->data(source->context, &at, bytes, sizeof(bytes), &length)) return SFS_INCOMPLETE;
         if (!length || length > sizeof(bytes) || at < next || at % CELL || at >= n->e.size ||
             length > n->e.size-at || (length % CELL && length != n->e.size-at) ||
-            dense_count(length) > left) return SFS_INVALID;
+            dense_count(length) > left || (n->e.kind == SFS_SYMLINK && memchr(bytes, 0, length)))
+            return SFS_INVALID;
         next = at + length;
         if (length % CELL) memset(bytes + length, 0, CELL - length % CELL);
         for (size_t i = 0; i < length; i += CELL) {
@@ -2808,7 +2809,8 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
         sfs_load_entry input = {0};
         if (source->entry(source->context, id, &input)) { e = SFS_INCOMPLETE; break; }
         if (!input.parent || input.parent >= id || !valid_name(input.name, input.length) ||
-            (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY) ||
+            (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY && input.kind != SFS_SYMLINK) ||
+            (input.kind == SFS_SYMLINK && (!input.size || input.size > SFS_SYMLINK_MAX || input.blocks != 1)) ||
             (input.kind == SFS_DIRECTORY && input.size) || input.blocks > dense_count(input.size)) {
             e = SFS_INVALID; break;
         }

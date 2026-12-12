@@ -1025,18 +1025,19 @@ the larger of directory sort space and xattr name space. The two comparisons
 match each ordered name, identity and image inode, including aliases. A link
 component is looked up within its recorded parent's interval.
 
-When a prepared tree contains only uniquely linked regular files and
-directories without attributes, the inventory is already ordered by both
-assigned inode and (parent inode, name). Above one name leaf, the fresh
+The first occurrence of each file, directory and symlink in the inventory
+is already ordered by assigned inode and (parent inode, name). The fresh
 0.6 transaction streams both indexes and each file's mapped blocks into
 balanced pages. Each builder holds one open cell per level. Pages use the
 ordinary format, append readback and generation. Parent IDs must precede the
 child and resolve to directories in the finished indexes. The namespace
 becomes staged only after all three streams close consistently. Failed input,
 capacity, cancellation or readback leaves the previous generation selected.
-Small trees, aliases, symlinks and xattrs use the general mutation path.
-Both paths require the same commit barriers, two source comparisons, FULL
-verification, close and checked read-only reopen.
+Within that transaction the importer attaches each additional hardlink
+to the original inode and writes each attribute once per inode. It restores
+each affected parent's modification time after adding the last alias in
+that directory. Every tree requires the same commit barriers, two source
+comparisons, FULL verification, close and checked read-only reopen.
 
 The importer preserves regular files, directories, exact symlink text,
 complete internal hardlink groups, logical EOF and mapped logical 4096-byte

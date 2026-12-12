@@ -194,6 +194,16 @@ static void complete_import(void) {
     file_at(fd, longest);
     assert(!mkdirat(fd, "sub", 0700));
     assert(!linkat(fd, "aa", fd, "sub/alias", 0));
+    assert(!linkat(fd, "aa", fd, "b", 0));
+    assert(!linkat(fd, "m-1000", fd, "sub/second", 0));
+    assert(!symlinkat("../aa", fd, "sub/symlink"));
+    assert(!symlinkat("absent", fd, "dangling"));
+    assert(!mkdirat(fd, "sub/child", 0700));
+    file_at(fd, "sub/child/file");
+    int shared = openat(fd, "aa", O_RDONLY|O_CLOEXEC);
+    assert(shared >= 0);
+    assert(!fsetxattr(shared, "org.test.bytes", "a\0b", 3, 0, 0) && !close(shared));
+    assert(!fsetxattr(fd, "org.test.dir", "value", 5, 0, 0));
     assert(!close(fd));
     char source[PATH_MAX], destination[PATH_MAX];
     assert(realpath("input/repo", source) && realpath("owned", destination));
@@ -212,7 +222,8 @@ static void complete_import(void) {
     sfs_native_import(&opts, &report);
     if (report.reason) fprintf(stderr, "import failed: %s (%d) at %llu\n", report.reason, report.local_error, (unsigned long long)report.failed_record);
     assert(calls == 1 && report.candidate_complete && report.verified && !report.cleanup_error);
-    assert(report.entries == 2*NAME_PAGE + 9 && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    assert(report.entries == 2*NAME_PAGE + 15 && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    assert(report.commit.physical_end < (4u << 20));
     /* One capture and both independent comparisons enumerate every name. */
     assert(visits == 3*(report.entries-1));
     assert(inventory_reads < 100*report.entries);
@@ -227,11 +238,13 @@ static void complete_import(void) {
     assert(!child_named(&c, 0, "sub", 3, &sub, &link) && sub != NONE);
     assert(!child_named(&c, sub, "alias", 5, &alias, &link) && alias != NONE && link.inode == entry.inode);
     assert(!child_named(&c, sub, "aa", 2, &missing, &link) && missing == NONE);
+    assert(!child_named(&c, 0, "b", 1, &alias, &link) && alias != NONE && link.inode == entry.inode);
+    assert(!child_named(&c, sub, "symlink", 7, &alias, &link) && alias != NONE && S_ISLNK(link.captured.st_mode));
     check_sparse(&c, destination);
     assert(!close(inventory_fd));
 }
 enum run_fault { GOOD, UNORDERED, REPEAT, FORWARD, NON_DIRECTORY, BAD_RUN, BAD_EOF,
-                 DUPLICATE_BLOCK, STOP_DATA, STOP_ENTRY, STOP_FINISH, STOP_CHECK };
+                 DUPLICATE_BLOCK, NUL_TARGET, EMPTY_TARGET, LONG_TARGET, LINK_HOLE, STOP_DATA, STOP_ENTRY, STOP_FINISH, STOP_CHECK };
 typedef struct { enum run_fault fault; unsigned chunk; } stream_input;
 static int stream_entry(void *context, sfs_inode id, sfs_load_entry *e) {
     stream_input *input = context;
@@ -248,12 +261,24 @@ static int stream_entry(void *context, sfs_inode id, sfs_load_entry *e) {
     }
     e->length = (size_t)snprintf((char *)e->name, sizeof(e->name), "e%05u", name);
     if (id == 3) { e->size = 100 * CELL + 13; e->blocks = 49; }
+    if (id == 4) {
+        e->kind = SFS_SYMLINK;
+        e->metadata.mode = S_IFLNK|0777;
+        e->size = input->fault == EMPTY_TARGET ? 0 : input->fault == LONG_TARGET ? CELL+1 : 6;
+        e->blocks = input->fault == LINK_HOLE ? 0 : 1;
+    }
     return 0;
 }
 static int stream_data(void *context, uint64_t *at, uint8_t *bytes, size_t capacity, size_t *n) {
     stream_input *input = context;
     unsigned chunk = input->chunk++;
-    assert(capacity == 65536 && chunk < 4);
+    assert(capacity == 65536 && chunk <= 4);
+    if (chunk == 4) {
+        *at = 0; *n = 6;
+        memcpy(bytes, "e00003", *n);
+        if (input->fault == NUL_TARGET) bytes[3] = 0;
+        return 0;
+    }
     *at = chunk == 3 ? 100 * CELL : chunk * capacity;
     *n = chunk == 3 ? 13 : capacity;
     memset(bytes, (int)chunk+1, *n);
@@ -355,6 +380,8 @@ static void check_sorted_stream(void) {
                 assert(sfs_image_lookup(h, 0, 1, key, 6, &e, &r) == SFS_NOT_FOUND);
             }
             uint8_t buf[4110]; size_t got;
+            assert(sfs_image_readlink(h, 0, 4, buf, sizeof(buf), &got, &r) == SFS_OK && got == 6);
+            assert(!memcmp(buf, "e00003", 6));
             assert(sfs_image_read(h, 0, 3, 99 * CELL, buf, sizeof(buf), &got, &r) == SFS_OK && got == 4109);
             for (unsigned i = 0; i < got; ++i) assert(buf[i] == (i < CELL ? 0 : 4));
             /* A packed page must remain editable through the ordinary COW path. */

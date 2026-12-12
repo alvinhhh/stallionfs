@@ -85,6 +85,16 @@ jobs:
           clang -O2 -DSTALLIONFS_VERSION="\"$version\"" stallionfs/{_main,_tree,_walk}.c -o "$RUNNER_TEMP/image-env/bin/sfs"
           "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py -k test_phase_coverage_and_legacy_context_convergence -v
           "$py" -I -B -m unittest discover -s tests -p test_cli.py -k test_native_import -v
+      - name: Check bulk imports and range reads with native sanitizers
+        if: always() && !cancelled()
+        working-directory: candidate
+        env:
+          CFLAGS: -O1 -fsanitize=address,undefined -fno-omit-frame-pointer
+          ASAN_OPTIONS: halt_on_error=1
+          UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
+        run: |
+          python -I -B -m unittest discover -s tests -p test_image.py -v \
+            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})

@@ -19,7 +19,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'wide', 'sparse_import', 'resource_fork')
+IMPORT_CASES = ('checkout', 'mixed', 'wide', 'sparse_import', 'resource_fork')
 MUTATIONS = frozenset(('export', 'resave', 'update'))
 
 
@@ -141,12 +141,16 @@ def resource_fixture(source, database):
     contents = database.read_bytes()
     size = (64 << 20) + 23
     value = (contents * (size // len(contents) + 1))[:size]
+    set_attribute(document, b'com.apple.ResourceFork', value)
+    return {'fork_bytes': size}
+
+
+def set_attribute(path, name, value):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
                               ctypes.c_uint32, ctypes.c_int]
-    if libc.setxattr(os.fsencode(document), b'com.apple.ResourceFork', value, size, 0, 1):
+    if libc.setxattr(os.fsencode(path), name, value, len(value), 0, 1):
         raise OSError(ctypes.get_errno(), 'setxattr')
-    return {'fork_bytes': size}
 
 
 def workspace(executable, directory, case, reference, database):
@@ -155,12 +159,21 @@ def workspace(executable, directory, case, reference, database):
     source.mkdir(mode=0o700, parents=True)
     dest.mkdir(mode=0o700)
     geometry = {}
-    if case == 'checkout':
+    if case in ('checkout', 'mixed'):
         files = source_paths(reference)
         for path in files:
             (source / path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             (source / path).write_bytes((reference / path).read_bytes())
         expected = len(files) + len({parent for path in files for parent in path.parents})
+        if case == 'mixed':
+            # A checkout with generated links and opaque metadata on a shared object.
+            (source / 'current').symlink_to('filesystem')
+            shared = source / 'filesystem/image.c'
+            os.link(shared, source / 'src-copy.c')
+            os.link(shared, source / 'tests/source.c')
+            set_attribute(shared, b'org.stallionfs.fixture', b'source\x00v1')
+            set_attribute(source / 'tests', b'org.stallionfs.fixture', b'tests')
+            expected += 3
     elif case == 'resource_fork':
         expected = 2
         geometry = resource_fixture(source, database)
@@ -200,7 +213,7 @@ def compare(reference, scratch, repeats, suite):
     if suite in ('all', 'image'):
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
-    cases = {'workspace': ('checkout', 'wide'), 'sparse': ('sparse_import',),
+    cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
              'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
     for case in cases[suite]:
         pairs = []
