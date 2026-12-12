@@ -4,6 +4,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #include <dirent.h>
 #include <inttypes.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -209,6 +210,61 @@ static void scan(void) {
         CHECK(stat.entry.kind == (it->directory ? SFS_DIRECTORY : SFS_FILE));
     }
 }
+/* Model Volume's positioned enumeration, metadata requests and partial
+ * replies. The expected order comes from the source manifest, independently
+ * of the directory index and the implementation's opaque positions. */
+static item *ordered[MAX_FILES];
+static int entry_order(const void *a, const void *b) {
+    const item *left = *(item *const *)a, *right = *(item *const *)b;
+    if (left->parent != right->parent) return left->parent < right->parent ? -1 : 1;
+    return strcmp(left->name, right->name);
+}
+static void prepare_listing(size_t size) {
+    CHECK(entries + 3 < MAX_FILES && size <= UINT_MAX);
+    files[0].directory = 1;
+    files[++entries] = (item){.name="workload.sqlite", .length=(unsigned)size};
+    files[++entries] = (item){.name="export.sqlite"};
+    files[++entries] = (item){.name="disk.sparse", .length=SPAN};
+    for (unsigned i = 1; i <= entries; ++i) {
+        files[i].id = i+1;  /* The seed allocates in manifest order. */
+        ordered[i-1] = files+i;
+    }
+    qsort(ordered, entries, sizeof(*ordered), entry_order);
+}
+static unsigned list_tree(void) {
+    uint8_t digest[32];
+    uint64_t generation = result.generation;
+    memcpy(digest, result.root_digest, sizeof(digest));
+    unsigned index = 0, resumes = 0;
+    for (unsigned i = 0; i <= entries; ++i) {
+        if (!files[i].directory) continue;
+        sfs_inode parent = files[i].id;
+        sfs_cookie cookie = {0};
+        for (unsigned packed = 0; ; ++packed) {
+            sfs_entry e;
+            int found;
+            uint64_t position;
+            OK(sfs_image_next_position(image, 0, parent, &cookie, &e, &position, &found, &result));
+            if (!found) break;
+            CHECK(index < entries);
+            item *it = ordered[index++];
+            CHECK(it->parent == i && e.parent == parent && e.inode == it->id && e.size == it->length);
+            CHECK(e.kind == (it->directory ? SFS_DIRECTORY : SFS_FILE));
+            CHECK(e.name_length == strlen(it->name) && !memcmp(e.name, it->name, e.name_length));
+            sfs_metadata_entry m;
+            OK(sfs_image_stat_metadata(image, 0, e.inode, &m, &result));
+            CHECK(m.entry.inode == it->id && m.entry.size == it->length && m.entry.kind == e.kind);
+            if ((packed+1) % 16 == 0) {
+                memset(&cookie, 0, sizeof(cookie));
+                OK(sfs_image_resume_after_position(image, 0, generation, digest, parent, position, &cookie, &result));
+                ++resumes;
+            }
+        }
+    }
+    CHECK(index == entries && resumes);
+    return index;
+}
+
 static uint8_t *load(const char *path, size_t *size) {
     struct stat st;
     CHECK(stat(path, &st) == 0 && st.st_size >= BLOCK && st.st_size <= 64 * 1024 * 1024);
@@ -373,11 +429,12 @@ int main(int argc, char **argv) {
     }
     CHECK(fork_set || size % BLOCK == 0);
     OK(sfs_image_open(argv[1], "image", &image, &result));
-    int tree = !strcmp(op, "tree");
-    if (tree) manifest(argv[3], 0);
+    int tree = !strcmp(op, "tree"), browse = !strcmp(op, "browse");
+    if (tree || browse) manifest(argv[3], 0);
+    if (browse) prepare_listing(size);
     const char *name = sparse ? "disk.sparse" : !strcmp(op, "export") ? "export.sqlite" : "workload.sqlite";
     if (fork_set) name = "document";
-    sfs_inode id = tree ? 0 : lookup(1, name);
+    sfs_inode id = tree || browse ? 0 : lookup(1, name);
     if (fork_set) {
         OK(sfs_image_pin_configure(image, 4, UINT64_C(65536), &result));
         OK(sfs_image_pin_acquire(image, id, &pin, &result));
@@ -401,6 +458,8 @@ int main(int argc, char **argv) {
         if (!inject) put(id, db, size);
         OK(sfs_image_commit(image, &result));
         units = size;
+    } else if (browse) {
+        for (unsigned repeat = 0; repeat < 20; ++repeat) units += list_tree();
     } else if (tree) {
         for (unsigned repeat = 0; repeat < 20; repeat++) scan();
         units = 20 * entries;
@@ -451,6 +510,7 @@ int main(int argc, char **argv) {
         }
     }
     if (tree) scan();
+    else if (browse) CHECK(list_tree() == entries);
     else if (fork_set) {
         CHECK(lookup(1, name) == id && result.generation == 4);
         compare_fork(id, 0, db);

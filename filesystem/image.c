@@ -1807,7 +1807,7 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
  * A short transfer can expose only its independently verified whole cells. */
 static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned available,
                                   uint64_t position, uint64_t end, uint64_t dense_size,
-                                  uint8_t *out, size_t *count) {
+                                  uint8_t *out, size_t *count, uint16_t *visibility) {
     reader *r = c->reader;
     enum { CELLS = 8 };
     uint8_t bytes[CELLS * CELL];
@@ -1836,6 +1836,7 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
          * Enforce each row's own digest and visibility independently. */
         if (!repeat || !i) hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
         if (memcmp(digest, row + 32, sizeof(digest)) || !zero(data + visible, CELL - visible)) return SFS_CORRUPT;
+        if (visibility) visibility[*count / CELL] = (uint16_t)visible;
         size_t first = position % CELL;
         size_t n = CELL - first;
         if (n > end - position) n = (size_t)(end - position);
@@ -1847,8 +1848,12 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
     return SFS_OK;
 }
 static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, int dense,
-                                    uint64_t offset, uint64_t end, void *data, size_t *read_count) {
+                                    uint64_t offset, uint64_t end, void *data, size_t *read_count,
+                                    uint16_t *visibility) {
     if (offset >= end) return SFS_OK;
+    /* A write merge starts at a cell boundary. Zero marks a hole and
+     * positive lengths identify the authenticated portion of each cell. */
+    if (visibility && (offset % CELL || *read_count || end-offset > 17 * CELL)) return SFS_CORRUPT;
     /* Seek once. The next validated mapping also bounds a whole hole. Do
      * not fetch the following mapping after satisfying the caller's range. */
     cursor extents;
@@ -1868,7 +1873,7 @@ static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, 
             if (position == end) break;
         }
         if (!available) { e = SFS_CORRUPT; break; }
-        e = read_cells(&extents, row, available, position, end, dense ? size : 0, data, read_count);
+        e = read_cells(&extents, row, available, position, end, dense ? size : 0, data, read_count, visibility);
     }
     return e;
 }
@@ -1882,7 +1887,7 @@ static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, co
     if (!e && n.e.kind != SFS_FILE) e = SFS_INVALID;
     if (e || !capacity || offset >= n.e.size) return touched_result(&r, e, result_out);
     if (end > n.e.size) end = n.e.size;
-    e = read_extents(&r, n.extent, n.e.size, 0, offset, end, data, read_count);
+    e = read_extents(&r, n.extent, n.e.size, 0, offset, end, data, read_count, NULL);
     return touched_result(&r, e, result_out);
 }
 
@@ -1940,7 +1945,7 @@ static enum sfs_status read_xattr_target(sfs_image *h, sfs_view view, sfs_inode 
     e = xattr_read_target(&r, view, id, pin, name, length, row); if (e) return touched_result(&r, e, result_out);
     uint64_t size = get64(row + 272); if (!decode_ref(row + 280, &extent)) return touched_result(&r, SFS_CORRUPT, result_out);
     if (end > size) end = size;
-    e = read_extents(&r, extent, size, 1, offset, end, data, read_count);
+    e = read_extents(&r, extent, size, 1, offset, end, data, read_count, NULL);
     return touched_result(&r, e, result_out);
 }
 enum sfs_status sfs_image_read_xattr(sfs_image *h, sfs_view v, sfs_inode id, const void *n, size_t len, uint64_t offset, void *data, size_t size, size_t *count, sfs_result *r) { return read_xattr_target(h, v, id, NULL, n, len, offset, data, size, count, r); }
@@ -2612,21 +2617,43 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     merge = calloc(count, CELL); if (!merge) { e = SFS_NOMEM; goto failed; }
     uint64_t new_size = end > n.e.size ? end : n.e.size;
     unsigned changed[17], changes = 0;
+    uint16_t visibility[17] = {0};
+    /* With no staged mappings to shadow the immutable tree, authenticate
+     * the entire old range using a single cursor, including partial ends. */
+    int grouped = !overlay && count > 1 && low * CELL < n.e.size;
+    if (grouped) {
+        uint64_t first = low * CELL, limit = (high + 1) * CELL;
+        if (limit > n.e.size) limit = n.e.size;
+        size_t got = 0;
+        e = read_extents(&r, n.extent, n.e.size, 0, first, limit, merge, &got, visibility);
+        if (e) goto failed;
+        if (got != limit - first) { e = SFS_CORRUPT; goto failed; }
+    }
     for (unsigned i = 0; i < count; ++i) {
-        uint64_t block = low + i, base = block * CELL; uint8_t row[MAX_ROW]; int found = 0; key k = number_key(block);
-        if (base < n.e.size) { e = overlay ? tree_get(&ext, &k, row, &found) : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found); if (e) goto failed; }
-        if (metadata_capable(h->current.minor) && !found && !add64(extent_count, 1, &extent_count)) { e = SFS_LIMIT; goto failed; }
+        uint64_t block = low + i, base = block * CELL;
+        unsigned visible = visibility[i];
+        if (!grouped && base < n.e.size) {
+            uint8_t row[MAX_ROW];
+            int found = 0;
+            key k = number_key(block);
+            e = overlay ? tree_get(&ext, &k, row, &found)
+                        : index_get(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &k, row, &found);
+            if (e) goto failed;
+            if (found) {
+                reference raw;
+                visible = get16(row + 64);
+                if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; goto failed; }
+                e = raw_read(&r, &raw, r.a.end, visible, 0, merge + i * CELL);
+                if (e) goto failed;
+            }
+        }
+        if (metadata_capable(h->current.minor) && !visible && !add64(extent_count, 1, &extent_count)) { e = SFS_LIMIT; goto failed; }
         uint64_t begin = offset > base ? offset : base, finish = end < base + CELL ? end : base + CELL;
         uint8_t *part = merge + i * CELL + (size_t)(begin - base);
         const uint8_t *input = (const uint8_t *)data + (size_t)(begin - offset);
-        if (found) {
-            reference raw; unsigned visible = get16(row + 64);
-            if (!decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; goto failed; }
-            e = raw_read(&r, &raw, r.a.end, visible, 0, merge + i * CELL); if (e) goto failed;
-            /* Reuse only authenticated, already visible bytes. A zero write
-             * into a hole must still allocate a mapping and count as data. */
-            if (finish - base <= visible && !memcmp(part, input, (size_t)(finish - begin))) continue;
-        }
+        /* Reuse only authenticated, already visible bytes. A zero write
+         * into a hole must still allocate a mapping and count as data. */
+        if (finish - base <= visible && !memcmp(part, input, (size_t)(finish - begin))) continue;
         memcpy(part, input, (size_t)(finish - begin));
         changed[changes++] = i;
     }
@@ -3000,7 +3027,7 @@ static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uin
     unsigned count = 0;
     for (size_t at = 0; at < length;) {
         size_t n = length-at < sizeof(bytes) ? length-at : sizeof(bytes), got = 0;
-        e = read_extents(r, source, length, 1, at, at+n, bytes, &got);
+        e = read_extents(r, source, length, 1, at, at+n, bytes, &got, NULL);
         if (e) return e;
         if (got != n) return SFS_CORRUPT;
         for (size_t i = 0; i < n; i += CELL) {

@@ -18,7 +18,7 @@ HERE = Path(__file__).resolve().parent
 CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
-CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
+CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
 IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
 MUTATIONS = frozenset(('export', 'resave', 'update', *FORK_CASES))
@@ -240,13 +240,17 @@ def work_bounds(case, reference, candidate, corpus):
     if case == 'sequential':
         limits['reads'] = reference['reads'] // 4
     elif case == 'resave':
-        limits.update(growth=8 * 4096, write_bytes=9 * 4096)
+        limits.update(growth=8 * 4096, write_bytes=9 * 4096, reads=reference['reads'] // 4)
+    elif case == 'export':
+        limits['writes'] = reference['writes'] // 4
     elif case == 'update':
         limits['growth'] = reference['growth'] // 4
     elif case in FORK_CASES:
         # Dense comparison can visit old leaves plus a bounded probe on fallback.
         limits['read_bytes'] += 128 * 1024
-        if case != 'fork_replace':
+        if case == 'fork_replace':
+            limits['writes'] = reference['writes'] // 4
+        else:
             limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case in IMPORT_CASES:
         # Each source pass enumerates each name and both dot entries per directory.

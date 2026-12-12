@@ -4905,6 +4905,27 @@ static void range_reads(void) {
         close_image(h);
         open_image(&h);
     }
+    /* Warmer than a fresh open: verify the old data again even when the
+     * replacement skips the outer bytes and all mappings can be reused. */
+    for (unsigned pass = 0; pass < 3; ++pass) {
+        OK(sfs_image_begin(h, &r));
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count));
+        reset(pass == 0 ? "" : pass == 1 ? "flip_group" : "short_group", 1);
+        enum sfs_status status = sfs_image_write(h, id, 7, expected + 7, 16 * CELL - 12, &r);
+        image_unwritten();
+        if (!pass) {
+            assert(status == SFS_OK && reads == 2 && raw_hashes == 16);
+            OK(sfs_image_abort(h, &r));
+        } else {
+            assert(status == (pass == 1 ? SFS_CORRUPT : SFS_IO));
+            assert(hit == 1 && r.poisoned && !r.transaction_active);
+            assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        }
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+    }
     /* No reference from a damaged group or partial physical append can be
      * published. The second attempt starts after the first retained tail. */
     for (unsigned short_write = 0; short_write < 2; ++short_write) {
@@ -4991,6 +5012,14 @@ static void metadata_rewrite(void) {
     OK(sfs_image_write(h, holes, 5, "\0", 1, &r));
     OK(sfs_image_write(h, id, far + 3, "\0", 1, &r));
     OK(sfs_image_commit(h, &r));
+    /* A visible zero and the next hole have equal bytes but different
+     * allocation semantics. The second block must get a new mapping. */
+    unsigned char zeroes[2 * CELL] = {0};
+    OK(sfs_image_begin(h, &r));
+    reset("", 0);
+    OK(sfs_image_write(h, holes, 0, zeroes, sizeof(zeroes), &r));
+    assert(image_append_bytes == CELL);
+    OK(sfs_image_abort(h, &r));
     assert(metadata_get(h, 0, holes).referenced_data_bytes == CELL);
     assert(metadata_get(h, 0, id).entry.size == far + 4);
     assert(metadata_get(h, snap, id).entry.size == far + 3);

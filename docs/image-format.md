@@ -781,7 +781,10 @@ Sealing writes only reachable changed extent pages in child-before-parent order,
 the one existing inode path, and one namespace. It does not publish a slot.
 
 Each existing cell covered by a write is read and authenticated, including a
-full-cell overwrite. If the entire overwritten interval is already visible and
+full-cell overwrite. With no pending extent overlay, a multi-cell merge uses
+one checked cursor and retains the visible length of each mapping separately
+from the bytes. A pending overlay takes precedence over committed data.
+If the entire overwritten interval is already visible and
 byte-identical, its mapping stays in place. Only changed mappings need raw
 appends, readbacks and extent edits. Only their first and last block numbers
 widen the pending batch, even for partially matching requests. A write of
