@@ -105,7 +105,8 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           python -I -B -m unittest discover -s tests -p test_image.py -v \
-            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_xattr_exact_binary -k test_xattr_full_semantics
+            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_live_inode_pins \
+            -k test_xattr_exact_binary -k test_xattr_full_semantics
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})

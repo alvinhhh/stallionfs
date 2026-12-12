@@ -799,9 +799,12 @@ even for partially matching requests. A write of zeros into a hole still
 creates allocated data. Within one 0.6 write, successive changed cells with
 identical padded bytes can share one immutable RAW append and readback.
 The comparison includes the entire cell after merging partial writes.
-Each mapping retains its own visible length and counts toward allocated
-data. A later edit to one mapping leaves the others and snapshots intact. A write that extends a cell's visible interval also goes through
-the ordinary edit path. A nonempty, entirely matching write updates the inode's
+A sequential append starting with a repeated cell can continue the last
+run of its pending batch. It first reads and authenticates the preceding
+complete cell and compares all 4096 bytes. Each mapping retains its own
+visible length and counts toward allocated data. A later edit to one
+mapping leaves the others and snapshots intact. A write that extends a
+cell's visible interval also goes through the ordinary edit path. A nonempty, entirely matching write updates the inode's
 modification and change times on metadata formats without widening the pending
 extent span. It follows the same commit, abort and snapshot rules. An
 unlinked file held by a live pin has no namespace or inode path to publish.

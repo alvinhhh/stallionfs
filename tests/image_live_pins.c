@@ -394,6 +394,55 @@ static void abort_capacity_and_faults(void) {
         close_failure = 1; assert(sfs_image_close(h, &receipt) == SFS_IO); /* Handle consumed. */
     }
 }
+static void continued_fills(void) {
+    static uint8_t data[16 * CELL], observed[sizeof(data)];
+    for (unsigned damage = 0; damage < 2; ++damage) {
+        char name[48];
+        sfs_image *h = fresh(6, name, 4);
+        sfs_inode id;
+        sfs_pin pin = named_pin(h, "fill", &id);
+        uint64_t initial = h->eof;
+        OK(sfs_image_begin(h, &receipt));
+        memset(data, 0xb4, sizeof(data));
+        OK(sfs_image_pin_write(h, pin, 0, data, sizeof(data), &receipt));
+        assert(h->eof == initial + CELL);
+        if (damage) {
+            assert(pwrite(h->fd, "x", 1, (off_t)initial) == 1);
+            assert(sfs_image_pin_write(h, pin, sizeof(data), data, sizeof(data), &receipt) == SFS_CORRUPT);
+            assert(receipt.poisoned && !receipt.transaction_active && h->eof == initial + CELL);
+            OK(sfs_image_close(h, &receipt));
+            OK(sfs_image_open_readonly(parent, name, &h, &receipt));
+            assert(receipt.generation == 2);
+            size_t n;
+            OK(sfs_image_read(h, 0, id, 0, observed, sizeof(observed), &n, &receipt));
+            assert(n == 3 && !memcmp(observed, "old", 3));
+        } else {
+            for (unsigned call = 1; call < 17; ++call) {
+                OK(sfs_image_pin_write(h, pin, call * sizeof(data), data, sizeof(data), &receipt));
+                if (call < 16) assert(h->eof == initial + CELL);
+            }
+            uint64_t after_rollover = h->eof;
+            /* A different run followed by a distinct partial edit. */
+            memset(data, 0xcc, sizeof(data));
+            data[sizeof(data)-1] ^= 1;
+            OK(sfs_image_pin_write(h, pin, 17 * sizeof(data), data, sizeof(data), &receipt));
+            assert(h->eof == after_rollover + 2 * CELL);
+            commit(h);
+            for (unsigned i = 18; i; --i) {
+                size_t n;
+                OK(sfs_image_pin_read(h, pin, (i-1)*sizeof(data), observed, sizeof(observed), &n, &receipt));
+                assert(n == sizeof(data) && !memcmp(observed, data, n));
+                memset(data, 0xb4, sizeof(data));
+            }
+            sfs_pin_stat st;
+            OK(sfs_image_pin_stat(h, pin, &st, &receipt));
+            assert(st.metadata.referenced_data_bytes == 18 * sizeof(data));
+        }
+        verify(h);
+        OK(sfs_image_close(h, &receipt));
+    }
+}
+
 static void detached_integrity(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode id; sfs_pin pin = detached(h, "file", &id);
     /* Unrelated newer IDs/generations must not replace the captured context. */
@@ -688,6 +737,7 @@ int main(int argc, char **argv) {
     assert(argc == 2 && argv[1][0] == '/'); parent = argv[1]; umask(077);
     assert(mkdir(parent, 0700) == 0);
     contents_aliases_snapshots(); replacement_and_types(); reservations_and_limits();
+    continued_fills();
     pin_publication_bounds();
     abort_capacity_and_faults(); detached_integrity();
     rollover_leaf_boundaries_and_target_switches();
