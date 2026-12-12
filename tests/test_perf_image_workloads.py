@@ -90,6 +90,21 @@ class PairedImageResults(unittest.TestCase):
         with self.assertRaises(ValueError):
             checks['select']('image', unittest.TestSuite(selected))
 
+    def test_import_oracle_rejects_byte_and_identity_substitutions(self):
+        fields = {'kind': 2, 'size': 3, 'mapped': [0], 'sha256': 'a'*64,
+                  'xattrs': {'61': {'size': 1, 'sha256': 'b'*64}}}
+        expected = {'repo/a': ((5, 1), fields), 'repo/b': ((5, 1), fields), 'repo/c': ((5, 2), fields)}
+        rows = [dict(fields, inode=i) for i in (3, 3, 4)]
+        compare = bench['compare_import']
+        compare(expected, rows)
+        for key, value in (('mapped', []), ('sha256', 'c'*64), ('xattrs', {}), ('inode', 7)):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                compare(expected, [rows[0], {**rows[1], key: value}, rows[2]])
+        with self.assertRaises(ValueError):
+            compare(expected, rows[:2] + [rows[0]])
+        with self.assertRaises(ValueError):
+            compare(expected, rows[:2])
+
     def test_sustained_regressions_and_isolated_outliers(self):
         for metric, value in (('wall_ns', 30000000), ('cpu_us', 5000), ('peak_rss', 9000000)):
             samples = sparse_samples()

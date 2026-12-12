@@ -10,6 +10,7 @@ from pathlib import Path
 import platform
 import shutil
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -210,18 +211,18 @@ def allocation_fixture(source, database):
     return {'logical_bytes': size, 'source_data_bytes': size}
 
 
-def resource_fixture(source, database):
+def resource_fixture(source, database, attributes):
     """A large resource fork with a non-aligned tail and distinct window contents."""
     document = source / 'document'
     document.write_bytes(b'document')
     contents = database.read_bytes()
     size = (64 << 20) + 23
     value = (contents * (size // len(contents) + 1))[:size]
-    set_attribute(document, b'com.apple.ResourceFork', value)
+    set_attribute(attributes, document, b'com.apple.ResourceFork', value)
     return {'fork_bytes': size}
 
 
-def tag_fixture(source, database):
+def tag_fixture(source, database, attributes):
     """Checksums for 48 pages on each of eight binary objects."""
     with database.open('rb') as db:
         for index in range(8):
@@ -233,15 +234,74 @@ def tag_fixture(source, database):
             for page in reversed(range(48)):
                 key = f'org.stallionfs.page.{page:02d}'.encode()
                 digest = hashlib.sha256(content[page * 4096:(page+1) * 4096]).digest()
-                set_attribute(document, key, digest)
+                set_attribute(attributes, document, key, digest)
 
 
-def set_attribute(path, name, value):
+def set_attribute(attributes, path, name, value):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
                               ctypes.c_uint32, ctypes.c_int]
     if libc.setxattr(os.fsencode(path), name, value, len(value), 0, 1):
         raise OSError(ctypes.get_errno(), 'setxattr')
+    info = path.lstat()
+    attributes.setdefault((info.st_dev, info.st_ino), {})[name.hex()] = {
+        'size': len(value), 'sha256': hashlib.sha256(value).hexdigest(),
+    }
+
+
+def describe(reader, operation, paths, *args):
+    for start in range(0, len(paths), 128):
+        batch = paths[start:start + 128]
+        lines = run(reader, operation, *args, *batch).splitlines()
+        if len(lines) != len(batch):
+            raise ValueError('incomplete independent inspection')
+        yield from map(json.loads, lines)
+
+
+def source_manifest(reader, root, attributes):
+    """Derive expected bytes and topology before invoking either importer."""
+    paths = [root, *sorted(root.rglob('*'))]
+    expected = {}
+    for path in paths:
+        info = path.lstat()
+        identity = info.st_dev, info.st_ino
+        row = dict(mode=info.st_mode, uid=info.st_uid, gid=info.st_gid,
+                   flags=info.st_flags, xattrs=attributes.get(identity, {}))
+        if stat.S_ISDIR(info.st_mode):
+            row.update(kind=1, links=1, children=sorted(os.fsencode(n).hex() for n in os.listdir(path)))
+        elif stat.S_ISLNK(info.st_mode):
+            row.update(kind=3, links=info.st_nlink, size=info.st_size,
+                       target=os.fsencode(os.readlink(path)).hex())
+        elif stat.S_ISREG(info.st_mode):
+            # These fixtures write all bytes. The separate sparse oracle
+            # derives the exact data and hole locations from the source.
+            blocks = (info.st_size + 4095) // 4096
+            with path.open('rb') as handle:
+                digest = hashlib.file_digest(handle, 'sha256').hexdigest()
+            row.update(kind=2, links=info.st_nlink, size=info.st_size, sha256=digest,
+                       mapped=list(range(blocks)), mapped_bytes=4096 * blocks)
+        else:
+            raise ValueError('unexpected fixture type')
+        expected[str(path.relative_to(root.parent))] = identity, row
+    # Use nanosecond host timestamps. Access time can change as a result
+    # of scanning the fixture and is checked by the importer itself.
+    times = describe(reader, 'host-times', paths)
+    for (_, row), observed in zip(expected.values(), times, strict=True):
+        row.update(birth=observed['birth'], modification=observed['modification'])
+    return expected
+
+
+def compare_import(expected, rows):
+    forward, reverse = {}, {}
+    for (path, (identity, fields)), row in zip(expected.items(), rows, strict=True):
+        inode = row['inode']
+        if (type(inode) is not int or inode < 2 or forward.setdefault(identity, inode) != inode
+                or reverse.setdefault(inode, identity) != identity):
+            raise ValueError(f'{path} changed hard link relationship')
+        for key, value in fields.items():
+            actual = sorted(row[key]) if key == 'children' else row[key]
+            if actual != value:
+                raise ValueError(f'{path} independent {key} comparison failed')
 
 
 def workspace(executable, directory, case, reference, database):
@@ -250,6 +310,7 @@ def workspace(executable, directory, case, reference, database):
     source.mkdir(mode=0o700, parents=True)
     dest.mkdir(mode=0o700)
     geometry = {}
+    attributes = {}
     if case in ('checkout', 'mixed'):
         files = source_paths(reference)
         for path in files:
@@ -262,8 +323,8 @@ def workspace(executable, directory, case, reference, database):
             shared = source / 'filesystem/image.c'
             os.link(shared, source / 'src-copy.c')
             os.link(shared, source / 'tests/source.c')
-            set_attribute(shared, b'org.stallionfs.fixture', b'source\x00v1')
-            set_attribute(source / 'tests', b'org.stallionfs.fixture', b'tests')
+            set_attribute(attributes, shared, b'org.stallionfs.fixture', b'source\x00v1')
+            set_attribute(attributes, source / 'tests', b'org.stallionfs.fixture', b'tests')
             expected += 3
     elif case in ('linked', 'vendored'):
         expected = 1 + 64 * 6
@@ -273,10 +334,10 @@ def workspace(executable, directory, case, reference, database):
         geometry = allocation_fixture(source, database)
     elif case == 'tags':
         expected = 9
-        tag_fixture(source, database)
+        tag_fixture(source, database, attributes)
     elif case == 'resource_fork':
         expected = 2
-        geometry = resource_fixture(source, database)
+        geometry = resource_fixture(source, database, attributes)
     elif case == 'sparse_import':
         expected = 3
         geometry = sparse_fixture(source, database)
@@ -286,11 +347,19 @@ def workspace(executable, directory, case, reference, database):
         for i in range(expected - 1):
             content = f'export const id = {i};\n'.encode()
             (source / (hashlib.sha256(content).hexdigest() + '.js')).write_bytes(content)
+    reader = executable.parent / 'describe'
+    if case != 'sparse_import':
+        manifest = source_manifest(reader, source, attributes)
+        if len(manifest) != expected:
+            raise ValueError('fixture path count changed')
     row = json.loads(run(executable, directory, 'import', source, dest, dest / 'image.sfs'))
     if row['units'] != expected:
         raise ValueError('incomplete tree import')
     if case == 'sparse_import':
         run(executable.parent / 'reference', dest, 'audit-sparse', *sparse_inputs(source))
+    else:
+        rows = describe(reader, 'describe', list(manifest), dest)
+        compare_import(manifest, rows)
     row.update(geometry)
     return row
 
@@ -341,7 +410,8 @@ def work_bounds(case, reference, candidate, corpus):
         if case == 'tags':
             if candidate['xattr_bytes'] < 4 * 8 * 48 * 32:
                 raise ValueError('incomplete tag coverage')
-            limits['reads'] = reference['reads'] // 2
+            limits.update(reads=reference['reads'] // 2, growth=reference['growth'] // 2,
+                          read_bytes=reference['read_bytes'] * 2 // 3)
         if case == 'resource_fork':
             # Each verification pass saves a full scratch read of the value.
             limits['read_bytes'] = reference['read_bytes'] - 2 * candidate['fork_bytes']
@@ -502,6 +572,11 @@ def compare(reference, scratch, repeats, suite):
               'sqlite': sqlite3.sqlite_version, 'repeats': repeats, 'warmup_pairs': 1, 'cases': {}}
     for role, root in roots.items():
         build(root, scratch / role)
+    if set(SUITES[suite]).intersection(IMPORT_CASES) - {'sparse_import'}:
+        # Use the uninstrumented baseline reader for both producers.
+        run('clang', *FLAGS, '-I', reference / 'filesystem',
+            reference / 'tests/native_image_fixture.c', reference / 'filesystem/image.c',
+            '-o', scratch / 'describe')
     tree, db, revised = (scratch / p for p in ('tree', 'db', 'revised'))
     report['corpus'] = corpus(reference, tree, db, revised)
     print('Corpus', report['corpus'], flush=True)
