@@ -162,6 +162,204 @@ class DetachContinuationTests(unittest.TestCase):
                         self.assertEqual(self.image.read_bytes(), b'owned backing')
                 sleep.assert_called_once_with(0.25)
 
+    def test_warned_retry_refuses_mounted_slice_missing_from_image_inventory(self):
+        warned = self.failure(self.detach_warning + b'\n' + self.busy().stderr, 16)
+        for when, commands in (('during backoff', 2), ('after successful retry', 3)):
+            with self.subTest(when=when):
+                self.reads = 0
+                self.runs.clear()
+                self.results = [self.first, warned, subprocess.CompletedProcess([], 0, b'', b'')]
+                self.sequence = [self.entry, self.entry, *[self.closed] * 4, None]
+                # disk7s2 is a slice of the eject target, absent from the image's entity list.
+                row = dict(device='/dev/disk7s2', path='/Volumes/Other', filesystem='apfs',
+                           readonly=False, ignore_ownership=False)
+                self.live_mounts = lambda: [row] if len(self.runs) >= commands else None
+                with patch.object(images.time, 'sleep'):
+                    self.refused(commands=commands)
+
+    def test_warned_retry_refuses_other_attachment_claiming_slice_of_target(self):
+        other = self.base / 'other.sparseimage'
+        other.write_bytes(b'other')
+        other.chmod(0o600)
+        competing = dict(self.closed, **{'image-path': str(other), 'system-entities': [
+            {'dev-entry': '/dev/disk9'}, {'dev-entry': '/dev/disk7s2'}]})
+        warned = self.failure(self.detach_warning + b'\n' + self.busy().stderr, 16)
+        self.results = [self.first, warned, subprocess.CompletedProcess([], 0, b'', b'')]
+        self.sequence = [self.entry, self.entry, *[self.closed] * 4, None]
+
+        def inventory(*args):
+            result = self.inventory(*args)
+            if len(self.runs) >= 2:
+                result['images'].append(competing)
+            return result
+
+        with patch.object(images, '_plist', side_effect=inventory), patch.object(images.time, 'sleep'):
+            self.refused(commands=2)
+
+    def mount_row(self, device, path=None):
+        return dict(device=device, path=str(self.point if path is None else path),
+                    filesystem='apfs', readonly=False, ignore_ownership=False)
+
+    def test_initial_eject_refuses_inconsistent_mount_evidence_in_either_read(self):
+        expected = self.mount_row('/dev/disk8s1')
+        other = '/Volumes/Other'
+        for initial in (self.entry, self.closed):
+            for read in (1, 2):
+                for row in (self.mount_row('/dev/disk7s2', other),
+                            self.mount_row('/dev/disk8s2s3', other),
+                            self.mount_row('/dev/disk8s1', other),
+                            self.mount_row('/dev/disk70s2', self.point)):
+                    with self.subTest(mounted=initial is self.entry, read=read, row=row):
+                        self.reads = 0
+                        self.sequence = [initial, initial]
+                        normal = [expected] if initial is self.entry else []
+                        self.live_mounts = lambda: normal + ([row] if self.reads == read else [])
+                        with self.assertRaises(StallionError):
+                            images.detach(self.image, self.point)
+                        self.assertEqual((self.reads, self.runs), (read, []))
+                        self.assertEqual(self.image.read_bytes(), b'owned backing')
+                        self.assertTrue(self.point.is_dir())
+
+    def test_initial_inventory_absence_requires_an_unoccupied_mountpoint(self):
+        self.sequence = [None]
+        self.live_mounts = lambda: [self.mount_row('/dev/disk70s2')]
+        with self.assertRaises(StallionError):
+            images.detach(self.image, self.point)
+        self.assertEqual((self.reads, self.runs), (1, []))
+        self.assertEqual(self.image.read_bytes(), b'owned backing')
+
+    def test_initial_eject_and_both_success_paths_reject_other_image_claim(self):
+        other = self.base / 'other.sparseimage'
+        other.write_bytes(b'other backing')
+        other.chmod(0o600)
+        evidence = self.point / 'retained'
+        evidence.write_bytes(b'mount evidence')
+        identities = [p.stat().st_ino for p in (self.image, other, evidence)]
+        ok = subprocess.CompletedProcess([], 0, b'', b'')
+        for phase, read in (('before eject', 2), ('after eject', 3), ('after continuation', 5)):
+            for entities in ([{'dev-entry': '/dev/disk7s2'}],
+                             [{'dev-entry': '/dev/disk8s1s3'}], []):
+                with self.subTest(phase=phase, entities=entities):
+                    self.reads = 0
+                    self.runs.clear()
+                    self.sequence = [self.entry, self.entry, self.closed, self.closed, None]
+                    self.results = [self.first, ok]
+                    if phase == 'after eject':
+                        self.sequence = [self.entry, self.entry, None]
+                        self.results = [ok]
+                    competing = {'image-path': str(other), 'system-entities': deepcopy(entities)}
+                    def inventory(*args):
+                        result = self.inventory(*args)
+                        if self.reads == read:
+                            result['images'].append(competing)
+                        return result
+                    with patch.object(images, '_plist', side_effect=inventory):
+                        if phase == 'after continuation':
+                            error = self.refused(commands=2).__cause__
+                        else:
+                            with self.assertRaises(StallionError) as caught:
+                                images.detach(self.image, self.point)
+                            error = caught.exception
+                            self.assertEqual(len(self.runs), int(phase == 'after eject'))
+                    reason = 'Ambiguous image attachment' if entities else 'Invalid image attachment entities'
+                    self.assertIn(reason, str(error))
+                    self.assertEqual(self.reads, read)
+                    self.assertEqual(competing['system-entities'], entities)
+                    self.assertEqual([p.stat().st_ino for p in (self.image, other, evidence)], identities)
+                    self.assertEqual([p.read_bytes() for p in (self.image, other, evidence)],
+                                     [b'owned backing', b'other backing', b'mount evidence'])
+        # A later status query has no detach history or authority over the old devices.
+        with patch.object(images, '_plist', return_value={'images': [competing]}):
+            self.assertIsNone(images.mounted(self.image))
+
+    def test_foreign_whole_claim_overlaps_synthesized_slice_without_listed_whole(self):
+        # Only the volume node exposes the synthesized family in this snapshot.
+        entry = deepcopy(self.entry)
+        del entry['system-entities'][2]
+        for device in ('/dev/disk8', '/dev/disk8s1s2'):
+            with self.subTest(device=device):
+                self.sequence = [entry]
+                self.reads = 0
+                ram = {'image-path': 'ram://16384', 'system-entities': [{'dev-entry': device}]}
+                def inventory(*args):
+                    result = self.inventory(*args)
+                    result['images'].insert(0, ram)
+                    return result
+                with patch.object(images, '_plist', side_effect=inventory):
+                    with self.assertRaisesRegex(StallionError, 'Ambiguous image attachment'):
+                        images.detach(self.image, self.point)
+                self.assertEqual((self.reads, self.runs), (1, []))
+                self.assertEqual(self.image.read_bytes(), b'owned backing')
+
+    def test_direct_eject_success_rejects_unlisted_mounted_synthesized_slice(self):
+        self.results = [subprocess.CompletedProcess([], 0, b'', b'')]
+        self.sequence = [self.entry, self.entry, None]
+        self.live_mounts = lambda: [self.mount_row('/dev/disk8s2s1', '/Volumes/Other')] if self.runs else None
+        with self.assertRaisesRegex(StallionError, 'still mounted'):
+            images.detach(self.image, self.point)
+        self.assertEqual((self.reads, len(self.runs)), (3, 1))
+        self.assertEqual(self.image.read_bytes(), b'owned backing')
+        self.assertTrue(self.point.is_dir())
+
+    def test_same_backing_inode_under_another_spelling_blocks_eject_and_success(self):
+        # Model a case-insensitive lookup even on a case-sensitive test volume.
+        alias = self.base / 'other-spelling.sparseimage'
+        alias.touch(mode=0o600)
+        peer = {'image-path': str(alias), 'owner-uid': os.getuid(),
+                'system-entities': [{'dev-entry': '/dev/disk70'}]}
+        original_stat = Path.stat
+        def same_file(path, **kwargs):
+            return original_stat(self.image if path == alias else path, **kwargs)
+
+        for stage in ('before', 'after'):
+            with self.subTest(stage=stage):
+                self.reads = 0
+                self.runs.clear()
+                self.results = [subprocess.CompletedProcess([], 0, b'', b'')]
+                self.sequence = [self.entry, self.entry, None]
+                def inventory(*args):
+                    result = self.inventory(*args)
+                    if stage == 'before' or self.runs:
+                        result['images'].append(peer)
+                    return result
+                reason = 'multiple attachments' if stage == 'before' else 'remains attached'
+                with patch.object(Path, 'stat', same_file), patch.object(images, '_plist', side_effect=inventory), \
+                        self.assertRaisesRegex(StallionError, reason):
+                    images.detach(self.image, self.point)
+                self.assertEqual(len(self.runs), 0 if stage == 'before' else 1)
+                self.assertEqual(self.image.read_bytes(), b'owned backing')
+                self.assertTrue(self.point.is_dir())
+
+    def test_disjoint_multidevice_image_and_mount_survive_eject(self):
+        other = self.base / 'other.sparseimage'
+        other.write_bytes(b'other backing')
+        other.chmod(0o600)
+        competing = {'image-path': str(other), 'system-entities': [
+            {'dev-entry': '/dev/disk70'}, {'dev-entry': '/dev/disk70s2'},
+            {'dev-entry': '/dev/disk80'}, {'dev-entry': '/dev/disk80s1s3'}]}
+        before = deepcopy(competing)
+        row = self.mount_row('/dev/disk80s1s3', '/Volumes/Other')
+        def inventory(*args):
+            result = self.inventory(*args)
+            result['images'].append(competing)
+            return result
+        def mount_table():
+            expected = [self.mount_row('/dev/disk8s1')] if self.active == self.entry else []
+            return [row, *expected]
+        self.live_mounts = mount_table
+        for initial in (self.entry, self.closed):
+            with self.subTest(mounted=initial is self.entry):
+                self.reads = 0
+                self.runs.clear()
+                self.results = [subprocess.CompletedProcess([], 0, b'', b'')]
+                self.sequence = [initial, initial, None]
+                with patch.object(images, '_plist', side_effect=inventory):
+                    images.detach(self.image, self.point)
+                self.assertEqual((self.reads, len(self.runs)), (3, 1))
+                self.assertEqual(competing, before)
+                self.assertEqual(other.read_bytes(), b'other backing')
+                self.assertEqual(self.image.read_bytes(), b'owned backing')
+
     def test_diagnostic_attempt_bound_matches_busy_retries(self):
         import image_failure_diagnostics
         self.assertEqual(image_failure_diagnostics.EJECT_ATTEMPTS, 2 + len(images._BUSY_DETACH_DELAYS))
