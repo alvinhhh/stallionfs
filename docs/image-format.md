@@ -770,6 +770,19 @@ allocated live pages, prepares at most 17 zero-initialized raw merges, applies
 changes tentatively, and counts exact dirty pages. Clean pages are detached before
 retaining the next batch. The 10 MiB ceiling is not a default resident footprint.
 Metadata and auxiliary read caches are separately bounded by 4 MiB each.
+Each uses a fixed bucket table and an exact least-recently-used list. An offset
+selects a bucket. A metadata hit still requires the complete typed reference
+and matching format. Eviction unlinks a slot before any replacement read, so a
+failed fill cannot expose partial bytes. For ordinary reads the immutable page
+may reuse its validated rows under the same next-inode counter, map-specific
+size or owner, and image end. Incoming edge bounds, fences, map, height,
+occupancy and generation are checked on every visit. Budgeted traversal
+retains per-row checks and charges.
+
+Range reads seek the first applicable extent once and follow the checked
+cursor. Each gap up to the next mapping or requested end produces zero bytes.
+Mapped data is reread and hashed before copying. A failure leaves only the
+already verified prefix in the caller's buffer.
 
 Let E be actual EOF including tails, K the tentative batch's exact changed extent
 pages and Hi the checked inode height. A same-batch write of c raw cells reserves

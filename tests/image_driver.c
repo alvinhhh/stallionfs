@@ -280,6 +280,7 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
         append_readback.consumed += (size_t)result;
         append_readback.complete = append_readback.consumed == CELL;
     }
+    if (result > 0 && is("flip_read") && reads == target) { ((unsigned char *)p)[0] ^= 1; hit++; }
     if (result > 0) image_read_bytes += (size_t)result;
     if (result > 0) for (unsigned i = 0; i < watch_count; i++) {
         uint64_t start = (uint64_t)at, end = start + (size_t)result;
@@ -4624,6 +4625,55 @@ static void hardlink_conflicting_roots(void) {
 static void hardlink_verify(void) { hardlink_semantic_negatives(); hardlink_touched_failures(); hardlink_verify_budgets(); hardlink_creation_collisions(); hardlink_conflicting_roots(); }
 
 
+/* A single range spans several leaves, interior holes and the final hole.
+ * Warming the metadata must never cache a successful raw-cell check. */
+static void range_reads(void) {
+    sfs_image *h; sfs_result r; sfs_inode id;
+    const size_t size = 245 * CELL + 23, start = CELL - 3;
+    unsigned char *expected = calloc(1, size), *got = malloc(size + 1);
+    assert(expected && got);
+    hardlink_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    sfs_metadata_initial mode = metadata_input(SFS_FILE);
+    OK(sfs_image_add_metadata(h, 1, "range", 5, SFS_FILE, &mode, &id, &r));
+    OK(sfs_image_resize(h, id, size, &r));
+    for (unsigned i = 0; i < 80; ++i) {
+        size_t pos = (1 + 3 * i) * CELL + 7;
+        memset(expected + pos, 1 + i, 17);
+        OK(sfs_image_write(h, id, pos, expected + pos, 17, &r));
+    }
+    OK(sfs_image_commit(h, &r));
+    OK(sfs_image_verify(h, &generous, &r));
+    assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    size_t count;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        reset("", 0);
+        memset(got, 0xa5, size + 1);
+        OK(sfs_image_read(h, 0, id, start, got, size, &count, &r));
+        assert(count == size - start && !memcmp(expected + start, got, count) && got[count] == 0xa5);
+        assert(!writes && (!pass || reads == 80));
+    }
+    /* Stop in the gap preceding the next block without reading its payload. */
+    reset("flip_read", 2);
+    OK(sfs_image_read(h, 0, id, CELL + 9, got, 3 * CELL - 10, &count, &r));
+    assert(!hit && reads == 1 && count == 3 * CELL - 10 && !memcmp(expected + CELL + 9, got, count));
+    reset("flip_read", 51);
+    memset(got, 0xa5, size + 1);
+    assert(sfs_image_read(h, 0, id, start, got, size, &count, &r) == SFS_CORRUPT);
+    assert(hit == 1 && reads == 51 && !writes && count == 151 * CELL - start);
+    assert(!memcmp(expected + start, got, count));
+    for (size_t i = count; i <= size; ++i) assert(got[i] == 0xa5);
+    reset("", 0);
+    close_image(h);
+    open_image(&h);
+    OK(sfs_image_read(h, 0, id, size, got, 1, &count, &r));
+    assert(!count);
+    OK(sfs_image_read(h, 0, id, size - 10, got, 10, &count, &r));
+    assert(count == 10 && !memcmp(expected + size - 10, got, count));
+    close_image(h);
+    free(expected); free(got);
+}
+
 /* A separate finite group lets cache changes run without replaying unrelated campaigns. */
 static uint64_t cache_handle_bytes(sfs_image *h) {
     for (allocation_header *p = allocations; p; p = p->value.next) if (p + 1 == (void *)h) return p->value.bytes;
@@ -5828,6 +5878,7 @@ int main(int argc, char **argv) {
     assert(argc==2); int before=descriptors(); directory(argv[1]);
     const unsigned char sentinel[]="owned sentinel must remain unchanged"; save("sentinel",sentinel,sizeof(sentinel));
     if(!strcmp(argv[1],"basic")) basic(); else if(!strcmp(argv[1],"creation")) creation();
+    else if(!strcmp(argv[1],"range-reads")) range_reads();
     else if(!strcmp(argv[1],"creation-success-alteration")) creation_success_alteration();
     else if(!strcmp(argv[1],"creation-corrective")) creation_corrective();
     else if(!strcmp(argv[1],"creation-readback")) creation_readback_io();
