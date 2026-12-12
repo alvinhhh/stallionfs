@@ -65,6 +65,31 @@ class PairedImageResults(unittest.TestCase):
             with self.subTest(metric=metric), self.assertRaises(ValueError):
                 self.check()
 
+    def test_focused_checks_require_all_named_tests_and_clean_completion(self):
+        checks = runpy.run_path(str(Path(__file__).with_name('perf') / 'image_checks.py'))
+        module, methods = checks['FOCUSED']['sanitized']
+
+        def case(name):
+            test = unittest.FunctionTestCase(lambda: None)
+            test.id = lambda: module + '.' + name
+            return test
+
+        selected = [case(name) for name in methods]
+        for rows in (selected[:-1], selected + selected[:1], selected[1:] + [case('ImageCore.test_other')]):
+            with self.assertRaises(ValueError):
+                checks['select']('sanitized', unittest.TestSuite(rows))
+        suite = checks['select']('sanitized', unittest.TestSuite(selected))
+        result = unittest.TestResult()
+        suite.run(result)
+        self.assertTrue(checks['complete'](result, 6))
+        for count in (5, 7):
+            self.assertFalse(checks['complete'](result, count))
+        result.addSkip(selected[0], 'missing fixture')
+        self.assertFalse(checks['complete'](result, 6))
+        self.assertFalse(checks['complete'](unittest.TestResult(), 0))
+        with self.assertRaises(ValueError):
+            checks['select']('image', unittest.TestSuite(selected))
+
     def test_sustained_regressions_and_isolated_outliers(self):
         for metric, value in (('wall_ns', 30000000), ('cpu_us', 5000), ('peak_rss', 9000000)):
             samples = sparse_samples()

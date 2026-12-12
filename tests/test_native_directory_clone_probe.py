@@ -792,6 +792,8 @@ class DirectoryProbe(unittest.TestCase):
         self.assertEqual(workloads.count('persist-credentials: false'), 2)
         self.assertIn("runs-on: ${{ inputs.workload-platform == 'macos-26-intel' && 'macos-26-intel' "
                       "|| inputs.workload-platform == 'xcode-27' && 'xcode-27' || 'macos-15' }}", workloads)
+        for group in ('reports', 'routing', 'image', 'diagnostics', 'workflow', 'import', 'sanitized'):
+            self.assertEqual(workloads.count(f' -I -B tests/perf/image_checks.py {group}\n'), 1)
         self.assertIn('candidate/tests/perf/image_workloads.py', workloads)
         self.assertIn('path: ${{ runner.temp }}/image-workloads.json', workloads)
         scan_gate = text.split('  hosted-native-scan:\n', 1)[1].split('    runs-on:', 1)[0]

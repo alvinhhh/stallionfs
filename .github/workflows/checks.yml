@@ -72,9 +72,9 @@ jobs:
         if: always() && !cancelled()
         working-directory: candidate
         run: |
-          python -I -B -m unittest discover -s tests -p test_perf_image_workloads.py -v
-          python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
-          python -I -B -m unittest discover -s tests -p test_image.py -v
+          python -I -B tests/perf/image_checks.py reports
+          python -I -B tests/perf/image_checks.py routing
+          python -I -B tests/perf/image_checks.py image
       - name: Check the native importer and diagnostic routing in isolation
         if: always() && !cancelled()
         working-directory: candidate
@@ -90,12 +90,9 @@ jobs:
           clang -O2 -bundle -undefined dynamic_lookup -I"$include" stallionfs/{_scan,_tree,_walk}.c -o "$pkg/_scan.so"
           clang -O2 -bundle -undefined dynamic_lookup -I"$include" -Ifilesystem stallionfs/{_image,_native_import}.c filesystem/image.c -o "$pkg/_image.so"
           clang -O2 -DSTALLIONFS_VERSION="\"$version\"" stallionfs/{_main,_tree,_walk}.c -o "$RUNNER_TEMP/image-env/bin/sfs"
-          "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py \
-            -k test_phase_coverage_and_legacy_context_convergence -k test_sanitizer_process_requires -v
-          "$py" -I -B -m unittest discover -s tests -p test_ci_build.py \
-            -k WorkflowContractRegression -k test_workflow_fetch_budget_artifacts_and_sanitizer_coverage \
-            -k test_workflow_manual_modes_remain_disjoint -v
-          "$py" -I -B -m unittest discover -s tests -p test_cli.py -k test_native_import -v
+          "$py" -I -B tests/perf/image_checks.py diagnostics
+          "$py" -I -B tests/perf/image_checks.py workflow
+          "$py" -I -B tests/perf/image_checks.py import
       - name: Check bulk imports and range reads with native sanitizers
         if: always() && !cancelled()
         working-directory: candidate
@@ -104,9 +101,7 @@ jobs:
           ASAN_OPTIONS: halt_on_error=1
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
-          python -I -B -m unittest discover -s tests -p test_image.py -v \
-            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_live_inode_pins \
-            -k test_xattr_exact_binary -k test_xattr_full_semantics
+          python -I -B tests/perf/image_checks.py sanitized
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})
