@@ -1,0 +1,89 @@
+"""Check the paired report contract without running native workloads."""
+import copy
+import lzma
+from pathlib import Path
+import runpy
+import tempfile
+import unittest
+
+
+bench = runpy.run_path(str(Path(__file__).with_name('perf') / 'image_workloads.py'))
+HEAD = 'b' * 40
+
+
+def sparse_samples():
+    baseline = dict(wall_ns=10000000, cpu_us=9000, units=3, peak_rss=3000000,
+                    allocated_delta=122880, growth=122880, reads=100000, writes=40,
+                    read_bytes=5 << 30, write_bytes=128000, logical_bytes=(5 << 29) + 23,
+                    source_data_bytes=8215, inventory_ns=20000, inventory_cpu_us=15,
+                    inventory_read_bytes=8000, inventory_dirents=4, directory_entries=12,
+                    scratch_bytes=1500, import_heap_peak=512,
+                    xattr_value_peak=0, xattr_reads=0, xattr_bytes=0)
+    candidate = dict(baseline, wall_ns=100000, cpu_us=90, read_bytes=200000,
+                     reads=90, writes=25, import_heap_peak=256)
+    return [dict(first='candidate' if i % 2 else 'reference',
+                 reference=baseline.copy(), candidate=candidate.copy()) for i in range(10)]
+
+
+class PairedImageResults(unittest.TestCase):
+    def setUp(self):
+        samples = sparse_samples()
+        self.case = dict(samples=samples, summary=bench['summarize'](samples))
+        self.result = dict(schema=3, suite='sparse', flags=list(bench['FLAGS']),
+                           commits=dict(reference=bench['BASE'], candidate=HEAD),
+                           harness_sha256=bench['harness_hashes'](), compiler='clang',
+                           arch='arm64', os='15', sqlite='3', repeats=10, warmup_pairs=1,
+                           corpus=dict(entries=3, files=2, database_bytes=16384, changed_pages=1,
+                                       database='1'*64, revised='2'*64, tree='3'*64),
+                           cases={'sparse_import': self.case})
+        self.check()
+
+    def check(self):
+        bench['verify_report'](self.result, HEAD, 'sparse', 10)
+
+    def test_pins_suite_order_and_summary(self):
+        for field, replacement in (('commits', dict(self.result['commits'], candidate='3'*40)),
+                                   ('harness_sha256', {}), ('repeats', 8), ('suite', 'all'), ('cases', {})):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                bench['verify_report'](dict(self.result, **{field: replacement}), HEAD, 'sparse', 10)
+        original = copy.deepcopy(self.case)
+        self.case['samples'][7]['first'] = 'reference'
+        with self.assertRaisesRegex(ValueError, 'wrong pair order'):
+            self.check()
+        self.case.update(original)
+        self.case['summary']['wall_ns']['median_ratio'] += 1
+        with self.assertRaisesRegex(ValueError, 'invalid summary'):
+            self.check()
+
+    def test_recomputing_summaries_does_not_hide_incomplete_or_excess_work(self):
+        for metric, value in (('units', 2), ('writes', 0), ('read_bytes', 8 << 20),
+                              ('source_data_bytes', 16384), ('inventory_dirents', 3),
+                              ('scratch_bytes', 1501), ('wall_ns', True)):
+            samples = sparse_samples()
+            samples[2]['candidate'][metric] = value
+            self.case.update(samples=samples, summary=bench['summarize'](samples))
+            with self.subTest(metric=metric), self.assertRaises(ValueError):
+                self.check()
+
+    def test_sustained_regressions_and_isolated_outliers(self):
+        for metric, value in (('wall_ns', 30000000), ('cpu_us', 5000), ('peak_rss', 9000000)):
+            samples = sparse_samples()
+            for i in range(9):
+                samples[i]['candidate'][metric] = value
+                self.case.update(samples=samples, summary=bench['summarize'](samples))
+                if not i:
+                    self.check()
+            with self.subTest(metric=metric), self.assertRaises(ValueError):
+                self.check()
+
+    def test_canonical_report_and_single_compressed_stream(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'result.json.xz'
+            raw = bench['canonical'](self.result).encode()
+            archive = lzma.compress(raw, preset=0)
+            path.write_bytes(archive)
+            self.assertEqual(bench['read_report'](path), self.result)
+            for bad in (archive + archive, archive[:-4], lzma.compress(raw + b' ', preset=0)):
+                path.write_bytes(bad)
+                with self.assertRaises(ValueError):
+                    bench['read_report'](path)

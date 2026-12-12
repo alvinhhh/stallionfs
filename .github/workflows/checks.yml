@@ -61,7 +61,7 @@ jobs:
           SUITE: ${{ inputs.workload-set }}
         run: |
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          python -I -B candidate/tests/perf/image_workloads.py --suite "${SUITE:-all}" --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
+          python -I -B candidate/tests/perf/image_workloads.py --suite "${SUITE:-all}" --expected-source-sha "$GITHUB_SHA" --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: image-workloads-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -72,6 +72,7 @@ jobs:
         if: always() && !cancelled()
         working-directory: candidate
         run: |
+          python -I -B -m unittest discover -s tests -p test_perf_image_workloads.py -v
           python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
           python -I -B -m unittest discover -s tests -p test_image.py -v
       - name: Check the native importer and diagnostic routing in isolation

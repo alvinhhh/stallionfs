@@ -4,6 +4,7 @@ import ctypes
 import errno
 import hashlib
 import json
+import lzma
 import os
 from pathlib import Path
 import platform
@@ -22,6 +23,18 @@ CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'initiali
 IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
 MUTATIONS = frozenset(('export', 'initialize', 'resave', 'update', *FORK_CASES))
+
+
+SUITES = {
+    'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
+    'storage': ('vendored', 'allocated'), 'image': CASES, 'resource': ('resource_fork',),
+    'attributes': FORK_CASES, 'all': (*CASES, *FORK_CASES, *IMPORT_CASES),
+}
+METRICS = frozenset(('wall_ns', 'cpu_us', 'peak_rss', 'units', 'growth', 'allocated_delta',
+                     'reads', 'writes', 'read_bytes', 'write_bytes'))
+IMPORT_METRICS = frozenset(('directory_entries', 'inventory_ns', 'inventory_cpu_us',
+                            'inventory_read_bytes', 'inventory_dirents', 'scratch_bytes',
+                            'import_heap_peak', 'xattr_value_peak', 'xattr_bytes', 'xattr_reads'))
 
 
 def run(*args, cwd=None):
@@ -265,7 +278,7 @@ def workspace(executable, directory, case, reference, database):
 
 
 def work_bounds(case, reference, candidate, corpus):
-    """Per-pair structural limits. Wall time, CPU and RSS remain measurements."""
+    """Per-pair structural limits, independent of timing noise."""
     limits = {'read_bytes': reference['read_bytes'], 'write_bytes': reference['write_bytes'],
               'growth': reference['growth']}
     if case == 'sequential':
@@ -319,6 +332,135 @@ def work_bounds(case, reference, candidate, corpus):
 
 
 
+def harness_hashes():
+    return {name: sha(HERE / name) for name in ('image_workloads.py', 'image_workloads.c', 'image_io.h')}
+
+
+def valid_hex(value, length):
+    return isinstance(value, str) and len(value) == length and all(c in '0123456789abcdef' for c in value)
+
+
+def check_row(name, row, corpus):
+    """Derive work from the fixture, independently of the worker's counters."""
+    entries, db = corpus['entries'], corpus['database_bytes']
+    units = {
+        'tree': 20 * entries, 'browse': 20 * (entries + 3), 'random': 8192 * 4096,
+        'sequential': 8 * db, 'sparse': 4 * (64 << 20), 'initialize': (32 << 20) + 29,
+        'checkout': entries + 1, 'mixed': entries + 4, 'wide': 2049, 'linked': 385,
+        'vendored': 385, 'allocated': 2, 'resource_fork': 2, 'sparse_import': 3,
+        **dict.fromkeys(FORK_CASES, (1 << 20) - 23),
+    }.get(name, db)
+    keys = METRICS | IMPORT_METRICS if name in IMPORT_CASES else METRICS
+    geometry = {}
+    if name in ('vendored', 'linked'):
+        geometry = {'packages': 64, 'aliases': 252 if name == 'linked' else 0}
+        keys = keys | {'logical_bytes'}
+    elif name == 'resource_fork':
+        geometry = {'fork_bytes': (64 << 20) + 23}
+    elif name == 'sparse_import':
+        geometry = {'logical_bytes': (5 << 29) + 23}
+        keys = keys | {'source_data_bytes'}
+    elif name == 'allocated':
+        geometry = dict.fromkeys(('logical_bytes', 'source_data_bytes'), (32 << 20) + 29)
+    if (not isinstance(row, dict) or row.keys() != keys | geometry.keys()
+            or any(type(v) is not int or v < 0 for v in row.values())
+            or row['units'] != units or any(row[k] != v for k, v in geometry.items())
+            or not all(row[k] for k in ('wall_ns', 'cpu_us', 'peak_rss', 'read_bytes', 'reads'))):
+        raise ValueError(f'{name} invalid sample or geometry')
+    if name == 'sparse_import' and not 8192 < row['source_data_bytes'] < 1 << 20:
+        raise ValueError('invalid sparse data coverage')
+    if name in MUTATIONS or name in IMPORT_CASES:
+        if not row['writes'] or not row['growth'] or row['growth'] % 4096 or row['write_bytes'] < row['growth']:
+            raise ValueError(f'{name} missing image publication')
+    elif any(row[k] for k in ('growth', 'writes', 'write_bytes', 'allocated_delta')):
+        raise ValueError(f'{name} read-only run changed the image')
+    if name in IMPORT_CASES and (not row['import_heap_peak'] or not row['inventory_dirents']
+                                 or row['inventory_cpu_us'] > row['cpu_us']
+                                 or row['inventory_ns'] > row['wall_ns']
+                                 or row['inventory_read_bytes'] > row['read_bytes']):
+        raise ValueError(f'{name} invalid inventory measurement')
+
+
+def check_series(name, samples, summary):
+    """Flag sustained slowdowns. Short development runs have structural checks only."""
+    if len(samples) < 10:
+        return
+    floor = 10 if name == 'sparse_import' else 1.5 if name in (
+        'tree', 'browse', 'random', 'sequential', 'sparse', 'resave', 'update', 'verify',
+        'checkout', 'mixed', 'wide', 'linked', 'allocated', 'vendored') else 0.67
+    for metric in ('wall_ns', 'cpu_us'):
+        misses = sum(p['reference'][metric] < floor * p['candidate'][metric] for p in samples)
+        if 10 * misses >= 9 * len(samples) and summary[metric]['median_ratio'] < floor:
+            raise ValueError(f'{name} sustained {metric} regression below {floor}x')
+    rss = summary['peak_rss']
+    if rss['candidate'] > 1.5 * rss['reference'] + (1 << 20):
+        raise ValueError(f'{name} excessive worker RSS')
+
+
+def verify_report(report, expected, suite, pairs):
+    fields = {'schema', 'commits', 'suite', 'harness_sha256', 'compiler', 'flags', 'os', 'arch',
+              'sqlite', 'repeats', 'warmup_pairs', 'cases', 'corpus'}
+    if (not valid_hex(expected, 40) or not isinstance(report, dict) or report.keys() != fields
+            or report['schema'] != 3 or report['suite'] != suite or report['flags'] != list(FLAGS)
+            or report['commits'] != {'reference': BASE, 'candidate': expected}
+            or report['harness_sha256'] != harness_hashes()
+            or report['arch'] not in ('arm64', 'x86_64')
+            or not all(isinstance(report[k], str) and report[k] for k in ('os', 'compiler', 'sqlite'))
+            or type(report['repeats']) is not int or report['repeats'] != pairs
+            or type(report['warmup_pairs']) is not int or report['warmup_pairs'] != 1):
+        raise ValueError('wrong revision, harness or experiment configuration')
+    corpus = report['corpus']
+    if (corpus.keys() != {'files', 'entries', 'database_bytes', 'changed_pages', 'tree', 'database', 'revised'}
+            or not all(valid_hex(corpus[k], 64) for k in ('tree', 'database', 'revised'))
+            or corpus['database'] == corpus['revised']
+            or not all(type(corpus[k]) is int for k in ('files', 'entries', 'database_bytes', 'changed_pages'))
+            or not 0 < corpus['files'] <= corpus['entries'] < 4096 or corpus['database_bytes'] % 4096
+            or not 0 < corpus['changed_pages'] < corpus['database_bytes'] // 4096):
+        raise ValueError('invalid corpus identity')
+    if report['cases'].keys() != set(SUITES[suite]):
+        raise ValueError('incomplete workload set')
+    for name, case in report['cases'].items():
+        if case.keys() != {'samples', 'summary'} or len(case['samples']) != pairs:
+            raise ValueError(f'{name} incomplete pairs')
+        fixed = {}
+        for i, pair in enumerate(case['samples']):
+            if pair.keys() != {'first', 'reference', 'candidate'} or pair['first'] != ('candidate' if i % 2 else 'reference'):
+                raise ValueError(f'{name} wrong pair order')
+            for role in ('reference', 'candidate'):
+                row = pair[role]
+                check_row(name, row, corpus)
+                for key in row.keys() - METRICS - IMPORT_METRICS:
+                    if row[key] != fixed.setdefault(key, row[key]):
+                        raise ValueError(f'{name} inconsistent {key}')
+            work_bounds(name, pair['reference'], pair['candidate'], corpus)
+        summary = summarize(case['samples'])
+        if canonical(summary) != canonical(case['summary']):
+            raise ValueError(f'{name} invalid summary')
+        check_series(name, case['samples'], summary)
+
+
+def canonical(data):
+    return json.dumps(data, sort_keys=True, separators=(',', ':'), allow_nan=False) + '\n'
+
+
+def read_report(path):
+    # One canonical report per file. Reject trailing input and duplicate fields.
+    limit = 4 << 20
+    with path.open('rb') as f:
+        raw = f.read(limit + 1)
+    if len(raw) > limit:
+        raise ValueError('oversized workload report')
+    if path.suffix == '.xz':
+        reader = lzma.LZMADecompressor(format=lzma.FORMAT_XZ, memlimit=32 << 20)
+        raw = reader.decompress(raw, max_length=limit + 1)
+        if not reader.eof or reader.unused_data or len(raw) > limit:
+            raise ValueError('invalid compressed workload report')
+    report = json.loads(raw)
+    if raw != canonical(report).encode():
+        raise ValueError('noncanonical workload report')
+    return report
+
+
 def compare(reference, scratch, repeats, suite):
     roots = {'reference': reference, 'candidate': CANDIDATE}
     commits = {k: run('git', 'rev-parse', 'HEAD', cwd=v) for k, v in roots.items()}
@@ -327,11 +469,9 @@ def compare(reference, scratch, repeats, suite):
     for path in roots.values():
         if run('git', 'status', '--porcelain', '--untracked-files=no', cwd=path):
             raise ValueError('modified tracked sources')
-    harness = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
-               for name in ('image_workloads.py', 'image_workloads.c', 'image_io.h')}
-    report = {'schema': 2, 'commits': commits, 'suite': suite, 'harness_sha256': harness,
+    report = {'schema': 3, 'commits': commits, 'suite': suite, 'harness_sha256': harness_hashes(),
               'compiler': run('clang', '--version').splitlines()[0],
-              'flags': FLAGS, 'os': platform.mac_ver()[0], 'arch': platform.machine(),
+              'flags': list(FLAGS), 'os': platform.mac_ver()[0], 'arch': platform.machine(),
               'sqlite': sqlite3.sqlite_version, 'repeats': repeats, 'warmup_pairs': 1, 'cases': {}}
     for role, root in roots.items():
         build(root, scratch / role)
@@ -375,11 +515,7 @@ def compare(reference, scratch, repeats, suite):
                 expected = f'{kind} save oracle mismatch\n'.encode()
                 if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
                     raise ValueError(f'{role} did not reject a skipped {kind}')
-    cases = {'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
-             'storage': ('vendored', 'allocated'),
-             'image': CASES, 'resource': ('resource_fork',), 'attributes': FORK_CASES,
-             'all': (*CASES, *FORK_CASES, *IMPORT_CASES)}
-    for case in cases[suite]:
+    for case in SUITES[suite]:
         pairs = []
         print('Measuring', case, flush=True)
         for rep in range(repeats + 1):
@@ -413,19 +549,32 @@ def compare(reference, scratch, repeats, suite):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--reference', type=Path, required=True)
-    parser.add_argument('--output', type=Path, required=True)
+    action = parser.add_mutually_exclusive_group(required=True)
+    action.add_argument('--output', type=Path)
+    action.add_argument('--verify', type=Path)
+    parser.add_argument('--reference', type=Path)
+    parser.add_argument('--expected-source-sha')
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
-    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource', 'storage',
-                                            'attributes'), default='all')
+    parser.add_argument('--suite', choices=SUITES, default='all')
     args = parser.parse_args()
-    if sys.platform != 'darwin' or os.geteuid() == 0:
-        parser.error('run as an ordinary macOS user')
+    if args.verify:
+        if not args.expected_source_sha or args.reference:
+            parser.error('--verify requires --expected-source-sha and no checkout')
+        report = read_report(args.verify)
+        verify_report(report, args.expected_source_sha, args.suite, args.pairs)
+        print(f"Verified {len(report['cases'])} workloads, {args.pairs} pairs each, {args.expected_source_sha}")
+        return
+    if not args.reference or sys.platform != 'darwin' or os.geteuid() == 0:
+        parser.error('run as an ordinary macOS user with --reference')
+    revision = run('git', 'rev-parse', 'HEAD', cwd=CANDIDATE)
+    if args.expected_source_sha and args.expected_source_sha != revision:
+        parser.error('wrong candidate checkout')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='sfs-paired-') as tmp:
         report = compare(args.reference.resolve(), Path(tmp).resolve(), args.pairs, args.suite)
     with args.output.open('x', encoding='utf-8') as f:
-        print(json.dumps(report, sort_keys=True, separators=(',', ':')), file=f)
+        f.write(canonical(report))
+    verify_report(read_report(args.output), revision, args.suite, args.pairs)
 
 
 if __name__ == '__main__':
