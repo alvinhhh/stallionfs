@@ -376,10 +376,96 @@ static void import_tree(const char *source, const char *destination, const char 
            import_heap_peak, report.xattr_memory_high_water, attribute_bytes, attribute_reads);
 }
 
+/* Run in a fresh process linked with the reference reader. The mapping
+ * list was obtained from the host before the producer saw these files. */
+static int sparse_audit(const char *directory, const char *op, const char *disk_path,
+                        const char *blank_path, const char *map_path) {
+    FILE *disk = fopen(disk_path, "rb"), *map = fopen(map_path, "rb");
+    struct stat d, b;
+    CHECK(disk && map && !fstat(fileno(disk), &d) && !stat(blank_path, &b));
+    const uint64_t size = (uint64_t)d.st_size, blank_size = (uint64_t)b.st_size;
+    int build = strcmp(op, "audit-sparse") != 0;
+    sfs_inode raw, blank;
+    sfs_result binding = {0};
+    if (build) {
+        /* Valid images with the right lengths but omitted data, a missing
+         * allocated zero block, or incorrect bytes at the partial tail. */
+        OK(sfs_image_create_metadata_version(directory, "image.sfs", UINT64_C(4) << 30, 6,
+                                              &dir_mode, &image, &result));
+        OK(sfs_image_begin(image, &result));
+        sfs_inode repo = add(SFS_ROOT_INODE, "repo", 1);
+        raw = add(repo, "disk.raw", 0);
+        blank = add(repo, "blank.raw", 0);
+        OK(sfs_image_resize(image, raw, size, &result));
+        OK(sfs_image_resize(image, blank, blank_size, &result));
+    } else {
+        OK(sfs_image_open_readonly(directory, "image.sfs", &image, &binding));
+        CHECK(binding.generation == 2);
+        verify();
+        sfs_inode repo = lookup(SFS_ROOT_INODE, "repo");
+        raw = lookup(repo, "disk.raw");
+        blank = lookup(repo, "blank.raw");
+    }
+    const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                      UINT64_MAX, UINT64_MAX, NULL, NULL};
+    uint64_t index, cursor = 0, mapped = 0, actual = 0;
+    int found = 0, mismatch = 0;
+    while (fscanf(map, "%" SCNu64, &index) == 1) {
+        CHECK(index >= cursor && index <= (size - 1) / BLOCK);
+        uint64_t offset = index * BLOCK;
+        size_t n = size - offset < BLOCK ? (size_t)(size - offset) : BLOCK;
+        uint8_t source[BLOCK];
+        CHECK(!fseeko(disk, (off_t)offset, SEEK_SET) && fread(source, 1, n, disk) == n);
+        if (build) {
+            if (!strcmp(op, "wrong-tail") && offset + n == size) source[n-1] ^= 1;
+            if (strcmp(op, "wrong-holes") && (strcmp(op, "wrong-zero") || offset != (UINT64_C(1) << 30)))
+                OK(sfs_image_write(image, raw, offset, source, n, &result));
+        } else {
+            OK(sfs_image_next_mapped_block(image, 0, binding.generation, binding.root_digest,
+                                            raw, cursor, &budget, &actual, &found, &result));
+            mismatch |= !found || actual != index;
+            get(raw, 0, offset, n);
+            mismatch |= memcmp(buffer, source, n) != 0;
+        }
+        cursor = index + 1;
+        mapped += BLOCK;
+    }
+    CHECK(feof(map) && !ferror(map) && mapped >= 3 * BLOCK);
+    CHECK(!fclose(disk) && !fclose(map));
+    if (build) {
+        OK(sfs_image_commit(image, &result));
+        verify();
+    } else {
+        for (unsigned i = 0; i < 2; ++i) {
+            sfs_inode id = i ? blank : raw;
+            sfs_metadata_entry m;
+            OK(sfs_image_stat_metadata(image, 0, id, &m, &result));
+            mismatch |= m.entry.kind != SFS_FILE || m.entry.size != (i ? blank_size : size)
+                || m.referenced_data_bytes != (i ? 0 : mapped);
+            OK(sfs_image_next_mapped_block(image, 0, binding.generation, binding.root_digest,
+                                            id, i ? 0 : cursor, &budget, &actual, &found, &result));
+            mismatch |= found;
+            /* Probe both ends of the unallocated file and a gap in the disk. */
+            get(id, 0, i ? 0 : (UINT64_C(1) << 29), BLOCK);
+            mismatch |= memcmp(buffer, (uint8_t[BLOCK]){0}, BLOCK) != 0;
+            if (i) {
+                get(id, 0, blank_size - BLOCK, BLOCK);
+                mismatch |= memcmp(buffer, (uint8_t[BLOCK]){0}, BLOCK) != 0;
+            }
+        }
+    }
+    OK(sfs_image_close(image, &result));
+    if (mismatch) fputs("sparse import oracle mismatch\n", stderr);
+    return mismatch ? 2 : 0;
+}
+
 /* Directory, workload, tree manifest, original SQLite file, desired SQLite file. */
 int main(int argc, char **argv) {
     CHECK(argc == 6);
     const char *op = argv[2];
+    if (!strcmp(op, "audit-sparse") || !strcmp(op, "wrong-holes") ||
+        !strcmp(op, "wrong-zero") || !strcmp(op, "wrong-tail"))
+        return sparse_audit(argv[1], op, argv[3], argv[4], argv[5]);
     if (!strcmp(op, "import")) {
         import_tree(argv[3], argv[4], argv[5]);
         return 0;

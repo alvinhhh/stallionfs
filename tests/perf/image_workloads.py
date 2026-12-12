@@ -114,6 +114,7 @@ def sparse_fixture(source, database):
     with (source / 'blank.raw').open('xb') as blank:
         blank.truncate(512 << 20)
     logical = data = 0
+    blocks = set()
     for path in source.iterdir():
         size = path.stat().st_size
         logical += size
@@ -129,11 +130,39 @@ def sparse_fixture(source, database):
                 stop = os.lseek(f.fileno(), start, os.SEEK_HOLE)
                 if not pos <= start < stop <= size:
                     raise ValueError('invalid sparse geometry')
+                if path.name != 'disk.raw':
+                    raise ValueError('blank disk has allocated blocks')
                 data += stop - start
+                if data >= 1 << 20:
+                    raise ValueError('sparse fixture requires native hole reporting')
+                blocks.update(range(start // 4096, (stop + 4095) // 4096))
                 pos = stop
-    if not 8192 < data < 1 << 20:
-        raise ValueError('sparse fixture requires native hole reporting')
+    if not {0, 1 << 18, 1 << 19}.issubset(blocks):
+        raise ValueError('missing header, allocated zero page or tail')
+    with (source.parent / 'disk.blocks').open('x', encoding='ascii') as f:
+        for block in sorted(blocks):
+            print(block, file=f)
     return {'logical_bytes': logical, 'source_data_bytes': data}
+
+
+def sparse_inputs(source):
+    return source / 'disk.raw', source / 'blank.raw', source.parent / 'disk.blocks'
+
+
+def check_sparse_reader(scratch, db):
+    reader = scratch / 'reference'
+    with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+        source = Path(tmp) / 'repo'
+        source.mkdir(mode=0o700)
+        sparse_fixture(source, db)
+        inputs = sparse_inputs(source)
+        for fault in ('wrong-holes', 'wrong-zero', 'wrong-tail'):
+            dest = Path(tmp) / fault
+            dest.mkdir(mode=0o700)
+            run(reader, dest, fault, *inputs)
+            bad = subprocess.run([reader, dest, 'audit-sparse', *inputs], capture_output=True, timeout=150)
+            if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', b'sparse import oracle mismatch\n'):
+                raise ValueError(f'reference reader accepted or failed to inspect {fault}: {bad.stderr!r}')
 
 
 def vendored_fixture(source, reference, linked):
@@ -229,6 +258,8 @@ def workspace(executable, directory, case, reference, database):
     row = json.loads(run(executable, directory, 'import', source, dest, dest / 'image.sfs'))
     if row['units'] != expected:
         raise ValueError('incomplete tree import')
+    if case == 'sparse_import':
+        run(executable.parent / 'reference', dest, 'audit-sparse', *sparse_inputs(source))
     row.update(geometry)
     return row
 
@@ -305,6 +336,8 @@ def compare(reference, scratch, repeats, suite):
     tree, db, revised = (scratch / p for p in ('tree', 'db', 'revised'))
     report['corpus'] = corpus(reference, tree, db, revised)
     print('Corpus', report['corpus'], flush=True)
+    if suite in ('all', 'sparse'):
+        check_sparse_reader(scratch, db)
     seed = scratch / 'seed'
     fork_seed = scratch / 'fork-seed'
     if suite in ('all', 'attributes'):
