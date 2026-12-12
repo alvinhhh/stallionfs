@@ -134,7 +134,11 @@ prefix first. Rows are strictly ordered. Each internal row names its child's
 actual minimum; the next minimum is an exclusive upper fence, and the final
 child's actual maximum equals its parent's maximum. Expected map, level, fences,
 root/nonroot occupancy, birth generation, counter and EOF context are checked on
-cache hits as well as misses. All leaves have equal depth.
+cache hits as well as misses. An ordinary lookup can reuse a resident
+page's row and padding checks for the exact same reference, image end,
+inode bound and logical limit. Verification and budgeted walks retain
+every check and charge. Raw data still requires authentication on each
+read. All leaves have equal depth.
 
 | Map | Leaf stride | Nonroot leaf rows | Internal stride | Nonroot children |
 | --- | --- | --- | --- | --- |

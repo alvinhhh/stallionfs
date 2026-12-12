@@ -503,14 +503,26 @@ static int child_ref(const uint8_t *v, unsigned map, reference *ref) { return de
 static void put_child_ref(uint8_t *v, unsigned map, const reference *ref) { encode_ref(v + (variable_key(map) ? 271 : 16), ref); }
 static context root_context(unsigned map, unsigned level, uint64_t next, uint64_t eof, unsigned minor) { context c; memset(&c, 0, sizeof(c)); c.map = map; c.level = level; c.minor = minor; c.root = 1; c.next_inode = next; c.eof = eof; return c; }
 static context child_context(const uint8_t *b, unsigned i, context c) { c.root = 0; c.level--; c.lower = row_key(row_at(b, c.map, i, c.minor), c.map, c.level + 1); c.last = i + 1 == page_count(b); c.upper = c.last ? page_max(b) : row_key(row_at(b, c.map, i + 1, c.minor), c.map, c.level + 1); return c; }
-static enum sfs_status page_read(reader *r, const reference *ref, uint64_t before, context c, const uint8_t **out) {
-    if (c.minor != r->a.minor) return SFS_CORRUPT;
-    enum sfs_status e = metadata(r, ref, INDEX, before, out); if (e) return e;
-    e = charge(r, SFS_INCOMPLETE_CHECKS, 1); if (e) return e;
-    const uint8_t *b = *out; unsigned n = page_count(b), level = page_level(b); key min = page_min(b), max = page_max(b);
-    if (c.map < MAP_INODE || c.map > MAP_BACKREF || (c.map == MAP_BACKREF && r->a.minor != 6) || (c.map == MAP_XATTR && !xattr_capable(r->a.minor)) || get32(b + 64) != c.map || level != c.level || level >= MAX_HEIGHT || !n || n > maximum(c.map, level, r->a.minor) || n < (c.root ? (level ? 2 : 1) : minimum(c.map, level, r->a.minor)) || !get64(b + 72) || get64(b + 72) > r->a.generation || !zero(b + 80, 8) || !zero(b + 92, 20) || !zero(b + 638, 2)) return SFS_CORRUPT;
-    if (min.length < (variable_key(c.map) ? 9 : 8) || min.length > (variable_key(c.map) ? 263 : 8) || max.length < (variable_key(c.map) ? 9 : 8) || max.length > (variable_key(c.map) ? 263 : 8) || !zero(b + 112 + min.length, 263 - min.length) || !zero(b + 375 + max.length, 263 - max.length) || keycmp(&min, &max) > 0) return SFS_CORRUPT;
-    if (!c.root && (keycmp(&min, &c.lower) || (c.last ? keycmp(&max, &c.upper) != 0 : keycmp(&max, &c.upper) >= 0))) return SFS_CORRUPT;
+static int bytes_compare(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
+    int cmp = memcmp(a, b, an < bn ? an : bn);
+    return cmp ? cmp : (an > bn) - (an < bn);
+}
+static enum sfs_status check_page(reader *r, const reference *ref, context c, const uint8_t *b) {
+    enum sfs_status e = charge(r, SFS_INCOMPLETE_CHECKS, 1); if (e) return e;
+    unsigned n = page_count(b), level = page_level(b);
+    if (c.map < MAP_INODE || c.map > MAP_BACKREF || (c.map == MAP_BACKREF && r->a.minor != 6) ||
+        (c.map == MAP_XATTR && !xattr_capable(r->a.minor)) || get32(b + 64) != c.map ||
+        level != c.level || level >= MAX_HEIGHT || !n || n > maximum(c.map, level, r->a.minor) ||
+        n < (c.root ? (level ? 2 : 1) : minimum(c.map, level, r->a.minor)) ||
+        !get64(b + 72) || get64(b + 72) > r->a.generation) return SFS_CORRUPT;
+    unsigned lo = get16(b + 88), hi = get16(b + 90);
+    if (variable_key(c.map) ? (lo < 9 || lo > 263 || hi < 9 || hi > 263) : (lo != 8 || hi != 8))
+        return SFS_CORRUPT;
+    if (!c.root) {
+        int upper = bytes_compare(b + 375, hi, c.upper.bytes, c.upper.length);
+        if (bytes_compare(b + 112, lo, c.lower.bytes, c.lower.length) ||
+            (c.last ? upper != 0 : upper >= 0)) return SFS_CORRUPT;
+    }
     /* metadata made this immutable, full-reference hit the most recent page.
      * Recheck incoming fences, occupancy and generation above on every edge.
      * Reuse the row proof only in the exact same counter and size context.
@@ -521,6 +533,11 @@ static enum sfs_status page_read(reader *r, const reference *ref, uint64_t befor
         proof = &pages->entries[pages->index.newest - 1];
         if (proof->checked_end == r->a.end && proof->checked_next == c.next_inode && proof->checked_eof == c.eof) return SFS_OK;
     }
+    /* Padding and row order depend only on these immutable bytes. */
+    key min = page_min(b), max = page_max(b);
+    if (!zero(b + 80, 8) || !zero(b + 92, 20) || !zero(b + 638, 2) ||
+        !zero(b + 112 + lo, 263 - lo) || !zero(b + 375 + hi, 263 - hi) ||
+        keycmp(&min, &max) > 0) return SFS_CORRUPT;
     unsigned step = stride(c.map, level, r->a.minor); if (!zero(b + PAGE_HEAD + step * n, CELL - PAGE_HEAD - step * n)) return SFS_CORRUPT;
     key previous = {0};
     for (unsigned i = 0; i < n; ++i) {
@@ -555,9 +572,17 @@ static enum sfs_status page_read(reader *r, const reference *ref, uint64_t befor
     if (proof) { proof->checked_next = c.next_inode; proof->checked_eof = c.eof; proof->checked_end = r->a.end; }
     return SFS_OK;
 }
+static enum sfs_status page_read(reader *r, const reference *ref, uint64_t before, context c, const uint8_t **out) {
+    if (c.minor != r->a.minor) return SFS_CORRUPT;
+    enum sfs_status e = metadata(r, ref, INDEX, before, out);
+    return e ? e : check_page(r, ref, c, *out);
+}
 static enum sfs_status root_page(reader *r, const reference *ref, unsigned map, uint64_t next, uint64_t eof, const uint8_t **out) {
-    const uint8_t *b; enum sfs_status e = metadata(r, ref, INDEX, r->a.end, &b); if (e) return e;
-    unsigned level = page_level(b); if (level >= MAX_HEIGHT) return SFS_CORRUPT; return page_read(r, ref, r->a.end, root_context(map, level, next, eof, r->a.minor), out);
+    enum sfs_status e = metadata(r, ref, INDEX, r->a.end, out); if (e) return e;
+    unsigned level = page_level(*out); if (level >= MAX_HEIGHT) return SFS_CORRUPT;
+    context c = root_context(map, level, next, eof, r->a.minor);
+    if (r->budget || r->aux) return page_read(r, ref, r->a.end, c, out);
+    return check_page(r, ref, c, *out);
 }
 
 /* Link shape and byte semantics are per-reference checks, never generic memo success. */
@@ -574,10 +599,6 @@ static enum sfs_status link_target(reader *r, const node *n, uint8_t *out) {
 typedef struct { reference ref; uint64_t before; context context; unsigned index; } cursor_frame;
 typedef struct { reader *reader; cursor_frame frames[MAX_HEIGHT]; unsigned depth, map; uint64_t next_inode, eof; } cursor;
 _Static_assert(sizeof(cursor) == 10272, "bounded reusable cursor");
-static int bytes_compare(const uint8_t *a, size_t an, const uint8_t *b, size_t bn) {
-    int cmp = memcmp(a, b, an < bn ? an : bn);
-    return cmp ? cmp : (an > bn) - (an < bn);
-}
 /* Compare keys directly in a checked row. Branch keys are big endian,
  * leaf numbers are little endian, and names have no terminator on disk. */
 static int row_compare(const uint8_t *row, unsigned map, unsigned level, const key *seek) {
@@ -592,7 +613,10 @@ static int row_compare(const uint8_t *row, unsigned map, unsigned level, const k
     if (!variable_key(map)) return seek->length == 8 ? 0 : -1;
     return bytes_compare(row+12, get32(row+8), seek->bytes+8, seek->length-8);
 }
-static enum sfs_status cursor_seek(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek, const uint8_t **match) {
+/* Borrowed rows are valid only until the next metadata lookup. */
+typedef struct { const uint8_t *rows; unsigned count; } leaf_window;
+static enum sfs_status cursor_seek(cursor *c, reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *seek, leaf_window *match) {
+    if (match) *match = (leaf_window){0};
     /* Frames are fully initialized as they enter the active prefix. */
     c->depth = 0; c->reader = r; c->map = map; c->next_inode = next; c->eof = eof;
     if (!root.type) return SFS_OK;
@@ -613,7 +637,8 @@ static enum sfs_status cursor_seek(cursor *c, reader *r, reference root, unsigne
         }
         if (!level) {
             f->index = i;
-            if (match && i < page_count(b)) *match = row_at(b, map, i, r->a.minor);
+            if (match && i < page_count(b) && !r->budget && !r->aux)
+                *match = (leaf_window){row_at(b, map, i, r->a.minor), page_count(b) - i};
             return SFS_OK;
         }
         i--;
@@ -658,10 +683,11 @@ static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) 
 }
 static enum sfs_status index_get(reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *k, uint8_t out[MAX_ROW], int *found) {
     cursor c;
-    const uint8_t *row = NULL;
-    enum sfs_status e = cursor_seek(&c, r, root, map, next, eof, k, &row);
+    leaf_window leaf;
+    enum sfs_status e = cursor_seek(&c, r, root, map, next, eof, k, &leaf);
     if (e) return e;
-    if (row && !r->budget && !r->aux) {
+    const uint8_t *row = leaf.rows;
+    if (row) {
         *found = !row_compare(row, map, 0, k);
         if (*found) {
             unsigned bytes = stride(map, 0, r->a.minor);
@@ -1805,10 +1831,12 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
  * bytes only while doing raw I/O (no intervening metadata cache accesses).
  * Combine adjacent logical AND physical cells, within the requested range.
  * A short transfer can expose only its independently verified whole cells. */
-static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned available,
+static enum sfs_status read_cells(cursor *c, leaf_window *leaf,
                                   uint64_t position, uint64_t end, uint64_t dense_size,
                                   uint8_t *out, size_t *count, uint16_t *visibility) {
     reader *r = c->reader;
+    const uint8_t *row = leaf->rows;
+    unsigned available = leaf->count;
     enum { CELLS = 8 };
     uint8_t bytes[CELLS * CELL];
     uint64_t block = get64(row), physical = get64(row + 16);
@@ -1845,6 +1873,8 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
         position += n;
     }
     c->frames[c->depth-1].index += run;
+    leaf->rows = row;
+    leaf->count -= run;
     return SFS_OK;
 }
 static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, int dense,
@@ -1858,12 +1888,15 @@ static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, 
      * not fetch the following mapping after satisfying the caller's range. */
     cursor extents;
     key start = number_key(offset / CELL);
-    enum sfs_status e = cursor_start(&extents, r, extent, MAP_EXTENT, UINT64_MAX, size, &start);
+    leaf_window leaf;
+    enum sfs_status e = cursor_seek(&extents, r, extent, MAP_EXTENT, UINT64_MAX, size, &start, &leaf);
     while (!e && offset + *read_count < end) {
         uint64_t position = offset + *read_count;
-        const uint8_t *row; unsigned available;
-        e = cursor_window(&extents, &row, &available); if (e) break;
-        uint64_t mapped = available ? get64(row) * CELL : end;
+        if (!leaf.count) {
+            e = cursor_window(&extents, &leaf.rows, &leaf.count);
+            if (e) break;
+        }
+        uint64_t mapped = leaf.count ? get64(leaf.rows) * CELL : end;
         if (mapped > position) {
             if (dense) return SFS_CORRUPT;
             size_t gap = (size_t)((mapped < end ? mapped : end) - position);
@@ -1872,8 +1905,8 @@ static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, 
             position += gap;
             if (position == end) break;
         }
-        if (!available) { e = SFS_CORRUPT; break; }
-        e = read_cells(&extents, row, available, position, end, dense ? size : 0, data, read_count, visibility);
+        if (!leaf.count) return SFS_CORRUPT;
+        e = read_cells(&extents, &leaf, position, end, dense ? size : 0, data, read_count, visibility);
     }
     return e;
 }

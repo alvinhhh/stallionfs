@@ -387,6 +387,41 @@ static void no_resurrection(sfs_image *h, sfs_inode a, sfs_inode b, sfs_inode li
     assert(sfs_image_stat(h, 0, b, &e, &receipt) == SFS_NOT_FOUND);
     OK(sfs_image_lookup(h, 0, 1, "linked", 6, &e, &receipt)); assert(e.inode == linked);
 }
+/* Reuse one authenticated physical page under several traversal contexts.
+ * The incoming edge and current budgets must still be checked on cache hits. */
+static void cached_leaf_edges(reader r, const node *file, const uint8_t *root) {
+    context parent = root_context(MAP_EXTENT, 1, UINT64_MAX, file->e.size, r.a.minor);
+    unsigned index = page_count(root) - 1;
+    context valid = child_context(root, index, parent);
+    reference child;
+    assert(child_ref(row_at(root, MAP_EXTENT, index, r.a.minor), MAP_EXTENT, &child));
+    uint64_t before = file->extent.offset;
+    const uint8_t *leaf;
+    OK(page_read(&r, &child, before, valid, &leaf));
+    OK(page_read(&r, &child, before, valid, &leaf));
+    uint64_t birth = get64(leaf + 72);
+    context bad = valid;
+    bad.lower.bytes[7] ^= 1;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.upper.bytes[7] ^= 1;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.last = 0;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.eof = from_big(valid.upper.bytes) * CELL;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    bad = valid; bad.map = MAP_INODE;
+    assert(page_read(&r, &child, before, bad, &leaf) == SFS_CORRUPT);
+    assert(page_read(&r, &child, child.offset, valid, &leaf) == SFS_CORRUPT);
+    uint64_t generation = r.a.generation;
+    r.a.generation = birth - 1;
+    assert(page_read(&r, &child, before, valid, &leaf) == SFS_CORRUPT);
+    r.a.generation = generation;
+    OK(page_read(&r, &child, before, valid, &leaf));
+    sfs_verify_budget budget = {.checks=2};
+    r.budget = &budget;
+    assert(page_read(&r, &child, before, valid, &leaf) == SFS_INCOMPLETE);
+    assert(r.incomplete == SFS_INCOMPLETE_CHECKS && !budget.checks);
+}
 static void rollover_leaf_boundaries_and_target_switches(void) {
     char name[48]; sfs_image *h = fresh(6, name, 4); sfs_inode aid, bid, cid;
     sfs_pin a = detached(h, "wide", &aid), b = detached(h, "other", &bid), c = named_pin(h, "linked", &cid);
@@ -405,6 +440,7 @@ static void rollover_leaf_boundaries_and_target_switches(void) {
     assert(page_level(root) == 1 && page_count(root) >= 2);
     uint64_t boundary = from_big(row_at(root, MAP_EXTENT, 1, r.a.minor) + 8);
     assert(boundary > 0 && boundary < WIDE_BLOCKS);
+    cached_leaf_edges(r, &inode, root);
     uint8_t crossing[37]; memset(crossing, 0xe3, sizeof(crossing)); uint64_t offset = boundary * CELL - 9;
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_write(h, a, offset, crossing, sizeof(crossing), &receipt)); commit(h);
     memcpy(expected + offset, crossing, sizeof(crossing)); complete_bytes(h, a, expected, WIDE_SIZE);
