@@ -102,6 +102,11 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           python -I -B tests/perf/image_checks.py sanitized
+      - name: Check Swift callbacks and capacity errors with the real image core
+        if: always() && !cancelled() && inputs.workload-platform == 'xcode-27'
+        working-directory: candidate
+        run: |
+          python -I -B tests/perf/image_checks.py fskit
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})

@@ -31,7 +31,11 @@ FOCUSED = {
         'NativeImageCLI.test_native_import_large_resource_fork',
         'NativeImageCLI.test_native_import_diagnostic_failure_receipts',
     )),
+    'fskit': ('test_fskit', (
+        'FSKitInterfaces.test_contextual_and_legacy_callbacks_and_production_builds',
+    )),
     'sanitized': ('test_image', (
+        'ImageCore.test_commit_cache_storage_reuse_invalidation_growth_and_integrity',
         'ImageCore.test_inventory_sorted_runs_order_errors_and_import_work_bounds',
         'ImageCore.test_range_reads_span_sparse_leaves_and_stop_before_corrupt_bytes',
         'ImageCore.test_authenticated_rewrite_preserves_times_snapshots_holes_and_pins',
