@@ -7,9 +7,8 @@ import os
 from pathlib import Path
 import sys
 import tempfile
-from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 import uuid
 
 from stallionfs import core, _native, _native_recovery as recovery
@@ -20,7 +19,8 @@ class CompoundProfileAdmission(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory(prefix='compound-profile-test-')
         self.addCleanup(temporary.cleanup)
-        self.store = SimpleNamespace(root=Path(temporary.name))
+        self.store = core.Store.__new__(core.Store)
+        self.store.root = Path(temporary.name)
         self.workspace, self.operation = 'a' * 32, 'b' * 32
         self.path = self.store.root / 'workspaces' / self.workspace
         self.path.mkdir(parents=True)
@@ -28,7 +28,8 @@ class CompoundProfileAdmission(unittest.TestCase):
         self.journal.parent.mkdir()
         self.archive = self.path / 'native-operations' / self.operation / 'record.json'
         self.archive.parent.mkdir(parents=True)
-        self.metadata = {'transaction': 'c' * 32, 'controller_profile': 'production'}
+        self.metadata = {'transaction': 'c' * 32, 'controller_profile': 'production',
+                         'id': self.workspace, 'ownership': 'store-created', 'backend': 'native-image'}
         self.write(self.path / 'meta.json', self.metadata)
 
     def write(self, path, value):
@@ -115,6 +116,124 @@ class CompoundProfileAdmission(unittest.TestCase):
                                 dict(self.metadata, controller_profile=profile), 'snapshot', 'base',
                                 operation_id=self.operation)
                         ready.assert_called_once()
+
+    def status(self):
+        with patch.object(core, 'private_directory'), patch.object(
+                recovery, 'ready', side_effect=core.StallionError('fixture has no backing')):
+            return self.store.snapshots(self.workspace, operation_id=self.operation)
+
+    @contextmanager
+    def before_open(self, target, effect=None):
+        original = os.open
+        hook = Mock(side_effect=effect)
+
+        def opened(path, flags, *args, **kwargs):
+            if path == target:
+                self.assertTrue(flags & os.O_NOFOLLOW)
+                self.assertTrue(flags & os.O_NONBLOCK)
+                hook()
+            return original(path, flags, *args, **kwargs)
+
+        with patch.object(os, 'open', opened):
+            yield hook
+
+    def test_status_reopens_once_after_atomic_journal_publication(self):
+        first = self.retained(True)
+        second = dict(first, outcome='incomplete')
+        replacement = self.journal.with_suffix('.next')
+        self.write(replacement, second)
+
+        def publish_once():
+            if replacement.exists():
+                replacement.replace(self.journal)
+
+        with self.before_open(self.journal, publish_once) as opens:
+            status = self.status()
+        self.assertEqual(opens.call_count, 2)
+        self.assertEqual(status['native_operation'], second)
+        self.assertTrue(status['pending'])
+        self.assertEqual(status['disposition']['mutation'], 'not-started')
+
+    def test_status_stops_after_two_atomic_publications(self):
+        record = self.retained(True)
+        publications = [self.journal.with_suffix(ext) for ext in ('.first', '.second')]
+        for replacement in publications:
+            self.write(replacement, record)
+
+        def publish():
+            publications.pop(0).replace(self.journal)
+
+        with self.before_open(self.journal, publish) as opens:
+            with self.assertRaises(core.MetadataReplacedError):
+                self.status()
+        self.assertEqual(opens.call_count, 2)
+
+    def test_recovery_journal_and_status_archive_remain_strict(self):
+        for pending in (True, False):
+            with self.subTest(pending=pending):
+                record = self.retained(pending)
+                target = self.journal if pending else self.archive
+                replacement = target.with_suffix('.next')
+                self.write(replacement, record)
+                with self.before_open(target, lambda: replacement.replace(target)) as opens:
+                    with self.assertRaises(core.MetadataReplacedError):
+                        if pending:
+                            recovery._load_compound(self.store, self.path, self.operation)
+                        else:
+                            self.status()
+                opens.assert_called_once()
+
+    def test_status_propagates_open_errors_without_retry(self):
+        self.retained(True)
+        for code in (errno.EIO, errno.ENOENT):
+            with self.subTest(code=code):
+                error = OSError(code, 'journal open')
+                with self.before_open(self.journal, error) as opens, self.assertRaises(OSError) as caught:
+                    self.status()
+                self.assertIs(caught.exception, error)
+                opens.assert_called_once()
+
+    def test_status_journal_lookup_error_does_not_select_archive(self):
+        self.retained(False)
+        original = Path.lstat
+        error = OSError(errno.EIO, 'journal lookup')
+
+        def lookup(path):
+            if path == self.journal:
+                raise error
+            return original(path)
+
+        with patch.object(Path, 'lstat', lookup), self.before_open(self.archive) as opens:
+            with self.assertRaises(OSError) as caught:
+                self.status()
+        self.assertIs(caught.exception, error)
+        opens.assert_not_called()
+
+    def test_status_refuses_fifo_replacing_regular_journal(self):
+        self.retained(True)
+        fifo = self.journal.with_suffix('.fifo')
+        os.mkfifo(fifo)
+        with self.before_open(self.journal, lambda: fifo.replace(self.journal)) as opens:
+            with self.assertRaisesRegex(core.StallionError, 'Unsafe metadata'):
+                self.status()
+        opens.assert_called_once()
+
+    def test_status_rejects_invalid_entries_and_metadata_without_retry(self):
+        self.retained(False)
+        self.journal.symlink_to(self.journal.with_suffix('.missing'))
+        with self.before_open(self.journal) as opens, self.assertRaisesRegex(core.StallionError, 'unsafe metadata'):
+            self.status()
+        opens.assert_not_called()
+        self.journal.unlink()
+
+        for data, error, message in ((b'{"format":2}', core.StallionError, 'unsupported format'),
+                                     (b'{"format":1}' + b' ' * 1024, core.MetadataLimitError, 'byte limit')):
+            with self.subTest(error=error):
+                self.journal.write_bytes(data)
+                with self.before_open(self.journal) as opens, core.json_read_limit(1024):
+                    with self.assertRaisesRegex(error, message):
+                        self.status()
+                opens.assert_called_once()
 
 
 class CompoundRestartGaps(unittest.TestCase):

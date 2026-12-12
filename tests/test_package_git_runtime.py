@@ -90,7 +90,7 @@ class GitPayloadFinalization(unittest.TestCase):
         _, observer, module = package._maintenance_source()
         build = dict(bundle_id='com.alvinhhh.stallionfs', bundle_version=self.value['bundle_version'],
             package_version=self.value['package_version'], source_build_id=self.value['source_build_id'])
-        resource = module['create_compatibility'](observer,build)
+        resource = package.create_compatibility(observer, build, maintenance=module)
         app = package._runtime_directory(self.app)
         try:
             package._runtime_write_at(app,module['RESOURCE_ROLES']['observer'],observer)

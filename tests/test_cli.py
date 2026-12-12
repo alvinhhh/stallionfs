@@ -42,6 +42,11 @@ class NativeImageCLI(unittest.TestCase):
                  '-I', sysconfig.get_path('include')]
         cls.fixture = cls.artifacts / 'fixture'
         cls.owned('fixture-build', [*flags, tests / 'native_image_fixture.c', filesystem / 'image.c', '-o', cls.fixture])
+        cls.recovery_reader = cls.artifacts / 'recovery-readback'
+        cls.recovery_reader_command = [
+            *flags, tests / 'fskit_recovery_readback.c', filesystem / 'image.c',
+            '-o', cls.recovery_reader,
+        ]
         normal = cls.artifacts / 'diagnostic-core.o'
         replacements = ('pwrite', 'malloc', 'calloc', 'clock_gettime')
         cls.owned('diagnostic-core', [*flags, *(f'-D{name}=sfs_diag_{name}' for name in replacements),
@@ -176,6 +181,147 @@ class NativeImageCLI(unittest.TestCase):
         from stallionfs import _image
         symbols = self.owned('production-symbols', ['/usr/bin/nm', _image.__file__]).stdout.lower()
         self.assertFalse(any(word in symbols for word in ('sfs_diag_', 'sfs_bridge_test_', 'sfs_image_diagnostic_')))
+
+    def test_installed_rollback_recovery_readback_pins_offline_copy(self):
+        import stat
+
+        self.owned('recovery-reader-build', self.recovery_reader_command)
+        # Keep the current file the same size as B so size alone cannot distinguish the views.
+        initial = b'A' * 94
+        marker = '.stallionfs-persistence-b'
+        marker_path = f'repo/{marker}'
+        source, directory = self.base / 'input' / 'repo', self.base / 'image'
+        source.parent.mkdir(mode=0o700)
+        source.mkdir(mode=0o700)
+        directory.mkdir(mode=0o700)
+        (source / marker).write_bytes(initial)
+        create = textwrap.dedent('''
+            import sys
+            from pathlib import Path
+            from stallionfs import _image
+
+            def identity(path):
+                info = path.stat()
+                return [info.st_dev, info.st_ino]
+
+            source, directory = map(Path, sys.argv[1:])
+            result = _image.create_from_tree(
+                dict(directory=str(source), root=identity(source)),
+                dict(directory=str(directory), parent=identity(directory),
+                     component='image.sfs', before_create=lambda: None),
+                1 << 22,
+            )
+            assert result['candidate_complete'], result
+        ''')
+        self.owned('recovery-import', [sys.executable, '-I', '-B', '-c', create, source, directory], 25)
+        workspace = self.register(directory)
+        trial = '2' * 32
+        displaced = f'stallionfs-persistence-v1 {workspace} {trial} B\n'.encode('ascii')
+        self.assertEqual(len(displaced), len(initial))
+        self.command('snapshot', workspace, '--name', 'before')
+        self.owned('recovery-edit', [self.fixture, 'write-path', directory, marker_path,
+                                     displaced.decode('ascii')])
+        restored = self.command('rollback', workspace, 'before')
+        native = restored['native_image_result']
+        self.assertTrue(native['committed'])
+        receipt = native['receipt']
+        self.assertEqual(receipt['fence_succeeded'], 3)
+        self.assertEqual(native['close_receipt']['status'], 0)
+        recovery, view = restored['recovery'], native['recovery_view']
+        self.assertRegex(recovery, r'\Arecovery-[0-9a-f]{32}\Z')
+        self.assertEqual(recovery, native['recovery'])
+        self.assertIn(view, range(1, 33))
+        self.assertNotEqual(view, native['view'])
+        self.assertEqual(
+            [(row['id'], row['view']) for row in self.command('snapshots', workspace)],
+            [('before', native['view']), (recovery, view)],
+        )
+        current = json.loads(self.owned('recovery-current', [self.fixture, 'describe', directory,
+                                                             marker_path]).stdout)
+        self.assertEqual((current['size'], current['sha256']),
+                         (len(initial), hashlib.sha256(initial).hexdigest()))
+
+        image = directory / 'image.sfs'
+        copy_dir = (self.base / 'copy').resolve()
+        copy_dir.mkdir(mode=0o700)
+        copy = copy_dir / 'image.sfs'
+        copy.touch(mode=0o600, exist_ok=False)
+        shutil.copyfile(image, copy)
+        copy.chmod(0o600)
+        self.assertTrue(copy.read_bytes() == image.read_bytes(), 'Offline copy differs from closed image')
+        self.assertEqual(stat.S_IMODE(copy_dir.stat().st_mode), 0o700)
+
+        def fingerprint(path):
+            info = path.lstat()
+            return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                    hashlib.sha256(path.read_bytes()).hexdigest())
+
+        original, copied = fingerprint(image), fingerprint(copy)
+        self.assertEqual(original[:2], (receipt['device'], receipt['inode']))
+        self.assertNotEqual(copied[:2], original[:2])
+        self.assertEqual(copied[2:4], (stat.S_IFREG | 0o600, 1))
+
+        def check_backings():
+            self.assertEqual(list(copy_dir.iterdir()), [copy])
+            self.assertEqual(fingerprint(image), original)
+            self.assertEqual(fingerprint(copy), copied)
+
+        pins = dict(uuid=receipt['uuid'], generation=receipt['generation'],
+                    committed_end=receipt['committed_end'], root_digest=receipt['root_digest'],
+                    recovery=recovery, view=view, workspace=workspace, trial=trial,
+                    sha256=hashlib.sha256(displaced).hexdigest())
+
+        def reader_args(**overrides):
+            values = pins | overrides
+            return [self.recovery_reader, copy_dir, *(values[key] for key in pins)]
+
+        child = self.owned('recovery-readback', reader_args(), 10)
+        rows = child.stdout.splitlines()
+        self.assertEqual(len(rows), 1)
+        device, inode = copied[:2]
+        self.assertEqual(json.loads(rows[0]), dict(pins, length=len(displaced), device=device,
+                                                  inode=inode, major=0, minor=6))
+        check_backings()
+
+        def wrong_hex(value):
+            return value[:-1] + ('1' if value[-1] == '0' else '0')
+
+        # A rejected invocation must exit normally with no stdout, even if a
+        # faulty reader tries to emit a success row.
+        reject = textwrap.dedent('''
+            import resource
+            import subprocess
+            import sys
+
+            resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+            with subprocess.Popen(sys.argv[1:], stdout=subprocess.PIPE,
+                                  stderr=subprocess.DEVNULL) as child:
+                if child.stdout.read(1):
+                    child.kill()
+                    raise SystemExit('Rejected pin produced reader stdout')
+                status = child.wait(timeout=5)
+            if status <= 0:
+                raise SystemExit(f'Expected a nonzero reader exit, got {status}')
+        ''')
+        wrong_pins = dict(uuid=wrong_hex(pins['uuid']),
+                          generation=native['opened_receipt']['generation'],
+                          committed_end=native['opened_receipt']['committed_end'],
+                          root_digest=wrong_hex(pins['root_digest']),
+                          recovery=wrong_hex(recovery), view=native['view'],
+                          workspace=wrong_hex(workspace), trial=wrong_hex(trial),
+                          sha256=wrong_hex(pins['sha256']))
+        rejections = [(key, {key: value}) for key, value in wrong_pins.items()]
+        # A self-consistent request for different bytes must still fail.
+        wrong_workspace = wrong_pins['workspace']
+        wrong_marker = f'stallionfs-persistence-v1 {wrong_workspace} {trial} B\n'.encode('ascii')
+        rejections.append(('marker', dict(workspace=wrong_workspace,
+                                          sha256=hashlib.sha256(wrong_marker).hexdigest())))
+        for label, overrides in rejections:
+            with self.subTest(pin=label):
+                self.assertNotEqual(pins | overrides, pins)
+                self.owned(f'recovery-reject-{label}', [sys.executable, '-I', '-B', '-c',
+                           reject, *reader_args(**overrides)], 10)
+                check_backings()
 
     def test_rollback_process_death_preserves_commit_recovery_and_releases_lease(self):
         import selectors
@@ -906,6 +1052,15 @@ class InstalledCLI(unittest.TestCase):
         shutil.copy2(self.launcher.with_name(name), launcher)
         self.assertFalse((directory / 'stallionfs-python').exists())
         return launcher
+
+    def test_packaged_app_check_recognizes_the_installed_launcher_architecture(self):
+        from stallionfs import _installation
+
+        wheel = distribution('stallionfs').read_text('WHEEL')
+        tags = [line for line in wheel.splitlines() if line.startswith('Tag: ')]
+        self.assertTrue(tags)
+        carries_arm64 = any(tag.endswith(('_arm64', '_universal2')) for tag in tags)
+        self.assertEqual(_installation._usable_executable(self.shortcut), carries_arm64)
 
     def test_sfs_installation_native_operations_and_error_status_parity(self):
         installed = distribution('stallionfs')

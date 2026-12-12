@@ -145,6 +145,13 @@ def _owned_signals(record):
                 pass
 
 
+def _open_helper_log(path):
+    def opener(name, flags):
+        return os.open(name, flags | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+
+    return open(path, 'xb', opener=opener)
+
+
 def execute_owned(argv, record, persist, directory, *, deadline=DEADLINE, cwd=None, env=None, output_limit=None):
     """Own exactly one helper until reaped, including timeout/interruption.
 
@@ -160,8 +167,8 @@ def execute_owned(argv, record, persist, directory, *, deadline=DEADLINE, cwd=No
     try:
         with _owned_signals(record) as interrupted:
             try:
-                stdout = stdout_path.open('xb'); streams.append(stdout)
-                stderr = stderr_path.open('xb'); streams.append(stderr)
+                stdout = _open_helper_log(stdout_path); streams.append(stdout)
+                stderr = _open_helper_log(stderr_path); streams.append(stderr)
                 if output_limit is not None:
                     for stream in streams:
                         os.fchmod(stream.fileno(), 0o600)
@@ -798,13 +805,43 @@ def package_argv(host):
             str(Path(host).parent.parent.parent)]
 
 
+def discovery_error(inventory, profile, module, version, minimum_os):
+    """Return the qualification error for a decoded discovery inventory, or None."""
+    from ._bundle import PUBLISHER_TEAM
+    if (not isinstance(inventory, dict) or inventory.get('ok') is not True
+            or type(inventory.get('protocol')) is not int or inventory['protocol'] != 1
+            or not isinstance(inventory.get('modules'), list)):
+        return 'Native discovery did not return a complete inventory'
+    if any(type(row) is not dict or type(row.get('enabled')) is not bool
+           or type(row.get('bundle_id')) is not str or type(row.get('url')) is not str
+           or any(row.get(key) is not None and not isinstance(row[key], str)
+                  for key in ('short_name', 'version', 'minimum_os', 'access_policy', 'signing_identifier', 'team_identifier'))
+           or type(row.get('signature_status')) is not int
+           for row in inventory['modules']):
+        return 'Native discovery did not return a complete inventory'
+    rows = inventory['modules']
+    matching = [row for row in rows if row.get('bundle_id') == profile['bundle']
+                and row.get('url') == str(module)]
+    collisions = [row for row in rows if row.get('enabled') is True and row.get('short_name') == profile['type']]
+    if len(matching) != 1 or matching[0].get('enabled') is not True:
+        return 'Enable the qualified StallionFS module in File System Extensions settings'
+    row = matching[0]
+    if (len(collisions) != 1 or collisions[0] is not row or row.get('signature_status') != 0
+            or row.get('signing_identifier') != profile['bundle']
+            or row.get('team_identifier') != PUBLISHER_TEAM
+            or not isinstance(version, str) or not version or row.get('version') != version
+            or not isinstance(minimum_os, str) or not minimum_os or row.get('minimum_os') != minimum_os
+            or row.get('access_policy') != 'contextual-writes'):
+        return 'Native module identity, signature, type or writable declaration is not qualified'
+    return None
+
+
 def qualify(operation, metadata):
     """Validate a signed compiled-profile package and public module discovery.
 
     This does not attest which module handles a live mount. The extension still
     independently requires both compiled write flags and caller/resource rights.
     """
-    from ._bundle import PUBLISHER_TEAM
     profile = metadata['controller_profile']
     if profile not in PROFILES:
         raise failure('Unknown native controller profile', operation.record)
@@ -846,30 +883,10 @@ def qualify(operation, metadata):
         inventory = json.loads(data)
     except (ValueError, UnicodeError) as error:
         raise failure('Malformed native discovery result', operation.record) from error
-    if (not isinstance(inventory, dict) or inventory.get('ok') is not True
-            or inventory.get('protocol') != 1 or not isinstance(inventory.get('modules'), list)):
-        raise failure('Native discovery did not return a complete inventory', operation.record)
-    if any(not isinstance(row, dict) or type(row.get('enabled')) is not bool
-           or not isinstance(row.get('bundle_id'), str) or not isinstance(row.get('url'), str)
-           or any(row.get(key) is not None and not isinstance(row[key], str)
-                  for key in ('short_name', 'version', 'minimum_os', 'access_policy', 'signing_identifier', 'team_identifier'))
-           or type(row.get('signature_status')) is not int
-           for row in inventory['modules']):
-        raise failure('Native discovery did not return a complete inventory', operation.record)
-    rows = inventory['modules']
-    matching = [row for row in rows if row.get('bundle_id') == PROFILES[profile]['bundle']
-                and row.get('url') == str(module)]
-    collisions = [row for row in rows if row.get('enabled') is True and row.get('short_name') == PROFILES[profile]['type']]
-    if len(matching) != 1 or matching[0].get('enabled') is not True:
-        raise failure('Enable the qualified StallionFS module in File System Extensions settings', operation.record)
-    row = matching[0]
-    if (len(collisions) != 1 or collisions[0] != row or row.get('signature_status') != 0
-            or row.get('signing_identifier') != PROFILES[profile]['bundle']
-            or row.get('team_identifier') != PUBLISHER_TEAM
-            or row.get('version') != module_info.get('CFBundleVersion')
-            or row.get('minimum_os') != module_info.get('LSMinimumSystemVersion')
-            or row.get('access_policy') != 'contextual-writes'):
-        raise failure('Native module identity, signature, type or writable declaration is not qualified', operation.record)
+    error = discovery_error(inventory, PROFILES[profile], module, module_info.get('CFBundleVersion'),
+                            module_info.get('LSMinimumSystemVersion'))
+    if error:
+        raise failure(error, operation.record)
     operation.record['discovery'] = inventory
     operation.persist()
     return PROFILES[profile]['type']

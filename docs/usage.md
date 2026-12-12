@@ -1,5 +1,18 @@
 # Usage
 
+`sfs doctor --installation` reports read-only installation checks and an ordered
+removal plan; it does not install, remove, enable or change anything. Use
+`sfs --root PATH --json doctor --installation` for one JSON report. Exit 0 means
+all readiness checks passed; exit 1 means attention is needed. The packaged
+0.7 FSKit app requires Apple silicon and macOS 27 or newer. The platform check
+applies only to the app. Developer ID signature and Gatekeeper/notarization
+acceptance are reported separately as
+informational and do not affect readiness; neither does a missing store root on
+a fresh install. The product version in
+Info.plist is compared to the CLI version; the independent bundle build number
+is also reported. Passing does not imply release qualification or extension
+enablement. Plain `sfs doctor` still runs the existing clone/isolation test.
+
 ## File operations
 
 ```sh
@@ -133,9 +146,9 @@ stallionfs is most useful when many agents start at the same commit with expensi
 
 ## Remove and restore
 
-Stop processes using a workspace before moving or deleting it. `remove` moves the entire workspace to trash, including uncommitted and ignored files. It unmounts image workspaces first. `restore` moves the workspace back and remounts it if needed. Neither checks whether changes were pushed because removal is reversible.
+Stop processes using a workspace before moving or deleting it. For folders and APFS disk images, `remove` moves the entire workspace to ordinary trash, including uncommitted and ignored files. It unmounts image workspaces first. `restore` moves the workspace back and remounts the image if needed. Neither command checks whether changes were pushed. [Owned native workspaces](#owned-native-workspaces) have separate eligibility rules and go to protected trash even on explicit removal.
 
-`gc` previews trash older than 24 hours. `gc --yes` permanently deletes eligible trash; `--older-than 0` includes all trash. Save or push any work you need first.
+`gc` previews eligible ordinary trash at least 24 hours old by default. `gc --yes` permanently deletes eligible entries. `--older-than 0` sets the minimum age to zero. GC always skips protected trash. Save or push any work you need first.
 
 For folder and sparse-image workspaces, `remove` sets the trash age before moving the workspace. If removal is interrupted, check both the workspace list and trash before retrying. If the workspace is already in trash, use `restore` to recover it.
 
@@ -171,9 +184,15 @@ sfs cleanup --apply
 sfs cleanup --disable
 ```
 
-Cleanup is off by default. Both global enablement and workspace enrollment are required. `enroll --disable WORKSPACE_ID` removes enrollment. `run` holds an exclusive managed-use lease and records the workspace as open before starting the command. For ordinary `run`, command exit, a dead process, or a released lease never means closed. Only explicit `close --quiescent` records closure. It also normally detaches and flushes image workspaces. Running commands does not contain their descendants or restrict filesystem access.
+Cleanup is off by default. Both global enablement and workspace enrollment are required. `enroll --disable WORKSPACE_ID` removes enrollment. `run` holds an exclusive managed-use lease and records the workspace as open before starting the command. The direct child inherits the lease and keeps the workspace busy while its descriptor stays open, even if the `sfs run` wrapper exits. Command exit, a dead process or a released lease never records closure. Stop unmanaged writers before asserting `--quiescent`. Running commands does not contain their descendants or restrict filesystem access.
 
-Enabled cleanup retires eligible workspaces seven days after explicit closure or the first reliable idle observation of an opted-in cooperative session. It skips ordinary open, legacy, unknown, busy, mounted, corrupt, or identity-changed workspaces and invalid or future timestamps. Explicit preview and apply inspect the full workspace collection. Managed CLI mutations also attempt a nonblocking pass over at most eight workspace IDs after completing the requested operation. A saved lexical cursor advances over busy and ineligible IDs too, so later workspaces are visited on subsequent passes. Ordinary file operations never run cleanup. This is opportunistic maintenance; there is no scheduled service. Preview does not record idle observations, reconcile pending rollbacks, or advance the cursor. Apply also skips pending rollback journals until an explicit workspace operation resolves them.
+Enabled cleanup can retire an eligible workspace after seven days. The starting point depends on how the workspace was used.
+
+- For ordinary folders and APFS disk images, `sfs close WORKSPACE_ID --quiescent` records closure. It also normally detaches and flushes an APFS disk image.
+- For a [cooperative folder session](#cooperative-session-retirement), the first confirmed idle observation starts the period.
+- For an enrolled [owned native workspace](#owned-native-workspaces), explicit closure records a new baseline. If it is already unmounted, `cleanup --apply` or an automatic pass can record the first confirmed idle observation even without `close`. A changed image restarts the period.
+
+Cleanup skips busy or mounted workspaces, legacy or corrupt records, changed identities and invalid or future timestamps. Folders without an opted-in session and APFS disk images remain ineligible while open. Preview and apply inspect the full workspace collection. Managed CLI mutations also attempt a nonblocking pass over at most eight workspace IDs after completing the requested operation. A saved lexical cursor advances over busy and ineligible IDs too, so later workspaces are visited on subsequent passes. Ordinary file operations never run cleanup. There is no scheduled service. Preview does not record idle observations, reconcile pending rollbacks or advance the cursor. Apply also skips pending rollback journals until an explicit workspace operation resolves them.
 
 ### Cooperative session retirement
 
@@ -183,17 +202,19 @@ sfs enroll WORKSPACE_ID
 sfs run --auto-retire WORKSPACE_ID -- COMMAND ARGUMENTS
 ```
 
-`--auto-retire` must appear before the workspace ID. It supports folder workspaces only and requires enabled cleanup and valid enrollment before launch. Images continue to require explicit `close --quiescent`.
+`--auto-retire` must appear before the workspace ID. It supports folder workspaces only and requires enabled cleanup and valid enrollment before launch. APFS disk-image workspaces require explicit `close --quiescent`. [Owned native workspaces](#owned-native-workspaces) can also become eligible through confirmed idle observations while unmounted.
 
 Use this option only with cooperating commands. The command receives `STALLIONFS_LEASE_FD`, an inherited open descriptor holding the workspace lease, and `STALLIONFS_LEASE_GENERATION`, the session generation. Every process that may continue writing independently must keep that descriptor open and pass it to its own writers until they finish. For Python subprocesses, explicitly include it in `pass_fds`. A waiting ancestor holding the descriptor does not protect a child after that ancestor dies. Never call `flock(..., LOCK_UN)` on the shared descriptor; close it when finished. This option does not contain processes or detect unmanaged writers.
 
 The wrapper closes its own descriptor without unlocking descendants' copies. After the wrapper exits, a targeted check records `idle_since` only if the exact enrolled generation's lease is free and its identity still matches. A surviving holder keeps it busy. If the wrapper crashes, a later cleanup apply can make that first observation. The seven-day grace starts at this observation, not process death, creation, or command exit. Later checks preserve a valid idle timestamp. Preview never starts the grace period.
 
-An ordinary reopen, restore, or new session clears the old session's opt-in. Disabled cleanup, a changed generation, malformed state, future timestamps, or pending rollback keeps the workspace ineligible. This allows forgotten cooperative sessions to be retired while preserving the explicit-close rule for other workspaces.
+An ordinary reopen, restore or new session clears the old session's opt-in. Disabled cleanup, a changed generation, malformed state, future timestamps or a pending rollback keep the workspace ineligible. Ordinary folder sessions still require explicit closure.
 
 Retirement moves the whole workspace into protected trash. It does not permanently delete data or free the retained blocks. `gc --yes`, including `--older-than 0`, skips protected trash. Restore with `sfs restore WORKSPACE_ID`; restoration marks it open so it cannot immediately be retired again. An interrupted retirement before the move leaves the workspace in place with protection; explicitly reopening it with `run`, `mount`, or `enroll` cancels a verified source-only retirement intent.
 
-Snapshots, rollback recovery, and protected retirement share a limit of 32 retained objects, including incomplete objects. The limit stops new retention; it never evicts existing data. There is no logical-size quota. APFS clones can still run out of disk space as files change.
+Folder and APFS disk-image snapshots, their rollback recovery entries and protected trash share a limit of 32 retained objects per store, including incomplete objects. Native image catalogs have their own limits. Preview can list an eligible workspace even when the store has no free slot. Check `retired` and `skipped` after `cleanup --apply`. The limit stops new retention without evicting existing data. There is no logical-size quota. APFS clones can still run out of disk space as files change.
+
+**Explicit purge bypasses the GC age threshold for both ordinary and protected trash.** Use `sfs list trash` to find the workspace ID. Preview each item before confirming permanent deletion.
 
 ```sh
 sfs purge snapshots SNAPSHOT_ID
@@ -446,3 +467,9 @@ command can report a committed change or unknown publication; it does not imply
 rollback. Preserve its recovery name and inspect the image before repeating the
 operation. Later explicitly requested calls use fresh ordinary validation;
 malformed slot pairs require explicit recovery rather than automatic repair.
+
+If the command reports that image recovery is required, keep the backing file
+and its store records unchanged. If you have a verified intact backup, make a
+separate closed copy in a private directory on local APFS. Register that copy
+with `sfs --root NEW_STORE register-native-image BACKUP_COPY.sfs`, using an
+unused store path to keep the new registration separate.

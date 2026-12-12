@@ -21,6 +21,9 @@ import tempfile
 import time
 
 
+_SFS_RECOVERY_REQUIRED = 7  # sfs_status in filesystem/image.h.
+
+
 class StallionError(Exception):
     """An actionable user or filesystem error."""
 
@@ -159,7 +162,13 @@ def native_operation(target, operation, *names):
             outcome = result.get('outcome')
             suffix = ('; the change committed' if committed else
                       '; publication outcome is unknown' if outcome == 'unknown' else '')
-            error = StallionError(f"Native image {operation} failed: {os.strerror(result['error_code'])}{suffix}")
+            receipt = result.get('receipt')
+            if isinstance(receipt, dict) and receipt.get('status') == _SFS_RECOVERY_REQUIRED:
+                reason = ('Image recovery is required. Keep this backing file unchanged. '
+                          'If you have a verified intact backup, register a separate closed copy in a fresh store.')
+            else:
+                reason = os.strerror(result['error_code'])
+            error = StallionError(f"Native image {operation} failed: {reason}{suffix}")
             error.native_image_result = result
             raise error
     except MemoryError as error:
@@ -282,6 +291,10 @@ class MetadataLimitError(StallionError):
     """Metadata refused before decoding; retain existing recovery evidence."""
 
 
+class MetadataReplacedError(StallionError):
+    """The observed and opened regular files have different identities."""
+
+
 _json_read_limit = contextvars.ContextVar('stallionfs_json_read_limit', default=None)
 
 
@@ -306,18 +319,26 @@ def _unique_json_object(pairs):
 
 
 def read_json(path):
-    if path.is_symlink() or not path.is_file():
+    try:
+        observed = path.lstat()
+    except (FileNotFoundError, NotADirectoryError) as exc:
+        raise StallionError(f"Missing or unsafe metadata: {path}") from exc
+    if not stat.S_ISREG(observed.st_mode):
         raise StallionError(f"Missing or unsafe metadata: {path}")
     try:
         limit = _json_read_limit.get()
-        if limit is None:
-            data = path.read_text()
-        else:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
-            with os.fdopen(fd, 'rb') as stream:
-                info = os.fstat(stream.fileno())
-                if not stat.S_ISREG(info.st_mode):
-                    raise StallionError(f"Unsafe metadata: {path}")
+        # Reject special entries before open. A replacement cannot redirect the
+        # read through a symlink or block the opener on a FIFO.
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+        with os.fdopen(fd, 'r' if limit is None else 'rb') as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise StallionError(f"Unsafe metadata: {path}")
+            if not os.path.samestat(observed, info):
+                raise MetadataReplacedError(f"Unsafe metadata: {path}")
+            if limit is None:
+                data = stream.read()
+            else:
                 if info.st_size > limit:
                     raise MetadataLimitError(f"Metadata exceeds {limit} byte limit: {path}")
                 data = stream.read(limit + 1)
@@ -331,8 +352,8 @@ def read_json(path):
         raise StallionError(f"Invalid metadata: {path}: {exc}") from exc
 
 
-def write_json(path, value):
-    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+def write_json(path, value, *, temporary_dir=None):
+    descriptor, temporary = tempfile.mkstemp(prefix=f".{path.name}.", dir=temporary_dir or path.parent)
     try:
         with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
             json.dump({"format": 1, **value}, stream, sort_keys=True, indent=2)
@@ -460,7 +481,7 @@ def verify_tracked_tree(repo, commit):
                 raise changed(name)
 
 
-from .lifecycle import Lifecycle
+from .lifecycle import Lifecycle, entry_exists
 
 
 class Store(Lifecycle):
@@ -590,6 +611,16 @@ class Store(Lifecycle):
                 info = item.lstat()
                 if (info.st_dev, info.st_ino) in references:
                     raise StallionError(f'Registered native backing must remain at {item}')
+
+    @staticmethod
+    def _guard_folder_layout(path, metadata):
+        image = path / 'workspace.sparseimage'
+        if metadata.get('backend', 'folder') == 'folder' and entry_exists(image):
+            raise StallionError(f'Unexpected workspace.sparseimage in folder workspace: {image}')
+
+    def _guard_workspace_transition(self, path, metadata):
+        self._guard_native_tree(path)
+        self._guard_folder_layout(path, metadata)
 
     def register_native_image(self, source, *, name=''):
         with lock(self.root / '.lock'):
@@ -1095,10 +1126,22 @@ class Store(Lifecycle):
         try:
             with lock(self.root / ".lock"), self._workspace_lock(workspace, reconcile=False, native_result=native_result):
                 journal = self.root / "journals" / (workspace + ".json")
-                if journal.exists() and read_json(journal).get("operation") in ("native-retire", "native-return"):
+                pending = read_json(journal) if entry_exists(journal) else None
+                operation = pending.get("operation") if pending is not None else None
+                if operation in ("native-retire", "native-return"):
+                    self._no_pending_restore(workspace)
                     from ._native_recovery import move_locked
                     native_result[0] = move_locked(self, workspace, restore=restore)
                     return native_result[0]
+                if operation in (None, "rollback-finalized"):
+                    # Reconciliation can finish a rollback at the active location
+                    # even when this move was requested in the opposite direction.
+                    collections = (source, destination) if pending is not None else (source,)
+                    for kind in collections:
+                        path = self.root / kind / workspace
+                        if entry_exists(path):
+                            private_directory(path)
+                            self._guard_folder_layout(path, read_json(path / "meta.json"))
                 self._reconcile(workspace)
                 path, metadata = self.object(source, workspace)
                 if metadata.get('backend') == 'native-image':
@@ -1107,20 +1150,24 @@ class Store(Lifecycle):
                     from ._native_recovery import move_locked
                     native_result[0] = move_locked(self, workspace, restore=restore)
                     return native_result[0]
+                marker = self._restore_evidence(workspace, path, metadata)
                 target = self.root / destination / workspace
-                if target.exists() or target.is_symlink():
+                if entry_exists(target):
                     raise StallionError("Destination already exists")
                 if metadata.get("backend") == "image":
                     from . import images
                     images.detach(path / "workspace.sparseimage", path / "volume")
-                self._guard_native_tree(path)
-                self._open(workspace, path, metadata)
+                self._guard_workspace_transition(path, metadata)
+                self._open(workspace, path, metadata, retiring=not restore)
                 if not restore:
                     # Set trash age before the rename can expose an old workspace to GC.
                     os.utime(path, None, follow_symlinks=False)
                 path.rename(target)
                 if restore:
-                    self._clear_restored_protection(workspace, target)
+                    if marker is not None:
+                        if self._restore_evidence(workspace, target, metadata) != marker:
+                            raise StallionError('Trash protection changed during restore')
+                        self._clear_restored_protection(workspace, target, marker)
                     return self._mount(target, metadata)
                 return {**metadata, "path": str(target / ("workspace.sparseimage" if metadata.get("backend") == "image" else "repo"))}
         except BaseException as error:
@@ -1141,20 +1188,25 @@ class Store(Lifecycle):
             identifier(entry.name, 32)
             # Shared collection freezes native-reference publication while
             # independent workspace leases permit concurrent reclamation.
-            with lock(self.root / ".lock", shared=True), self._workspace_lock(entry.name):
-                if os.path.lexists(self.root / "protected" / f"{entry.name}.json"):
+            with lock(self.root / ".lock", shared=True), self._workspace_lock(entry.name, reconcile=False):
+                if entry_exists(self.root / "journals" / f"{entry.name}.json"):
+                    return None
+                protection = self.root / "protected" / f"{entry.name}.json"
+                if entry_exists(protection) or entry_exists(protection.with_suffix('.restored')):
                     return None
                 if not entry.exists() and not entry.is_symlink():
                     return None
                 path, metadata = self.object("trash", entry.name)
                 if time.time() - path.stat().st_mtime < older_than:
                     return None
-                self._guard_native_tree(path)
+                self._guard_workspace_transition(path, metadata)
                 if yes:
                     if metadata.get("backend") == "image":
                         from . import images
                         if images.mounted(path / "workspace.sparseimage") is not None:
                             raise StallionError("Trashed image is still attached; detach it before collection")
+                    with lock(self.root / 'locks' / 'retention'):
+                        sync_directory(self.root / 'protected')
                     # Keep partial deletion out of the restorable trash collection.
                     with self.staging() as stage:
                         expired = stage / "expired"

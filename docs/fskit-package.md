@@ -312,8 +312,10 @@ or qualify an existing installed artifact.
 
 Release qualification must bind the final signed artifact to the reviewed
 both-flags build and exercise two complete create/run/write/fsync/unmount/remount
-read cycles through the installed module. Retain package identity, public
-inventory and command/current-image observations. Source, fake-controller and
+read cycles through the installed module. Follow the
+[installed persistence procedure](fskit-maintenance.md#installed-native-image-persistence-qualification).
+Retain package identity, public inventory and command/current-image
+observations. Source, fake-controller and
 direct callback tests do not establish mounted persistence or distribution
 eligibility. The production signing/profile, installation, enablement and mounted
 qualification gates remain open until that intended artifact passes them.
@@ -367,58 +369,202 @@ pending. SDK26.2/legacy builds do not reference the new seek handler API.
 
 ## Optional self-contained CLI runtime
 
-`--runtime-inputs /absolute/runtime-inputs.json` extends this same packager with
-the CLI and its private Python/Git dependencies. It requires `--manifest-out`
-and an existing owned `0700` output parent. The default host/module-only recipe
-below is unchanged. This option assembles an unsigned candidate; it does not
-install, register, sign or notarize an app.
+This recipe is for release developers assembling a private macOS arm64
+candidate from reviewed inputs. For a fresh end-user installation, extract
+the approved distribution ZIP and place `StallionFS.app` in `/Applications`.
+See [User command link](#user-command-link) for optional command setup.
 
-The schema-1 input object has exactly `schema`, `python_descriptor`, `git`,
-`wheel`, `licenses` and `sources`. A pinned file is an object with absolute
-`path` and lowercase SHA-256 `sha256` fields:
+### Prepare the inputs
 
-```json
-{
-  "schema": 1,
-  "python_descriptor": {"path": "/inputs/python.json", "sha256": "..."},
-  "git": {
-    "root": "/inputs/private-git",
-    "inventory": {"path": "/inputs/git-tree.json", "sha256": "..."},
-    "qualification": {"path": "/inputs/git-qualification.json", "sha256": "..."}
-  },
-  "wheel": {"path": "/inputs/stallionfs.whl", "sha256": "..."},
-  "licenses": [{"path": "/inputs/COPYING", "sha256": "...", "destination": "Git/COPYING"}],
-  "sources": [
-    {"path": "/inputs/git-source.tar.xz", "sha256": "...", "destination": "Git/source.tar.xz"},
-    {"path": "/inputs/git-build-recipe", "sha256": "...", "destination": "Git/build-recipe"}
-  ]
+Run these commands at the root of the trusted checkout on macOS with
+`python3` set to Python 3.11 or later. Verify the selected commit and tree
+independently. The hosted binding checks the producer receipt and selected
+bytes. It does not authenticate the checkout. Use absolute physical paths,
+an owned input directory and exclusive control of the inputs. Check all
+component and dependency digests against independent records before staging.
+Hashes calculated during preparation pin those bytes for assembly.
+
+For hosted builds, copy these three archive members into the input directory
+as separate regular files. Keep their bytes unchanged and set execute bits on
+the copies. Verify each copy against the admitted producer receipt.
+
+| Archive member | Staged filename |
+| --- | --- |
+| `StallionFS.app/Contents/MacOS/StallionFS` | `host` |
+| `StallionFS.app/Contents/Extensions/StallionFS.appex/Contents/MacOS/StallionFS` | `extension` |
+| `StallionFS.app/Contents/Resources/Maintenance/stallionfs-maintenance` | `stallionfs-maintenance` |
+
+Stage the complete set of inputs.
+
+- `host`, `extension` and `stallionfs-maintenance` are the three matching regular
+  executables from the selected build. The production extension must have both
+  [writable factory flags](#writable-controller-packages). The Host and extension
+  must have matching architecture inventories that include arm64. The
+  maintenance executable also needs an arm64 slice. Under `filesystem/fskit/`,
+  use the matching `Host.Info.plist`, `Module.Info.plist`, `maintenance_native.c`,
+  `maintenance_observer.py` and `stallionfs-python.sh`. For hosted
+  components, add [the producer binding](#hosted-unsigned-components) to the
+  generated input JSON before assembly.
+- `stallionfs-0.7.0-cp313-cp313-macosx_15_0_arm64.whl` is the source-matched
+  wheel with complete RECORD, both native launchers and the `_scan` and `_image`
+  extensions. Its source and benchmark-resource provenance must match the
+  checkout, including `_bundle.py` and the Git build inputs. Use a fresh wheel
+  after changes to that source.
+- `python.json` is the retained admitted CPython descriptor for the preserved
+  arm64, non-debug, traditional-GIL 3.13.18 runtime with tag `cp313`, SOABI
+  `cpython-313-darwin` and extension suffix `.cpython-313-darwin.so`.
+  Keep `python_root` and `license_root` as absolute paths,
+  and `python_exe` set to `bin/python3.13`. Preserve the absolute paths in
+  `python_archive` (install-only), `full_archive`, `python_inventory`,
+  `metadata_file`, `static_receipt` and `license_records`, with the matching
+  `python_archive_sha256`, `full_archive_sha256`, `python_inventory_sha256`,
+  `metadata_sha256`, `static_receipt_sha256` and `license_records_sha256`.
+  The license records have a nonempty `licenses` array with `path`, `sha256`
+  and `size` for each file. Those paths are relative to the parent of
+  `license_root`. Use unique license basenames because assembly places them
+  together under `Licenses/CPython/`. Independently authenticate the archives
+  and static receipt before supplying these pins.
+- `private-git` and `git-tree.json` are the pre-sign arm64 companion and its
+  exact captured inventory. Keep the inventory bytes as captured, including
+  formatting. The inventory file's SHA-256 must be
+  `9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700`.
+  Retain the independent static closure and local correctness receipts for
+  this exact inventory. Stop if either receipt is missing, failed or covers
+  another tree. The inventory is a sorted array of `path`, `type`, octal
+  string `mode` and `size` rows with `sha256` for files or `link` for links.
+- `git-qualification.json` is the retained qualification for that inventory.
+  It requires integer `schema` 1, `inventory_sha256` equal to the inventory
+  file's digest and both `static_closure_accepted` and
+  `local_correctness_passed` set to true. These are operator assertions.
+  The packager checks their values without reading the underlying reviews.
+  The `native_create` object must match [the current Git contract](../stallionfs/_bundle.py)
+  with `input_inventory_sha256` set to the same inventory digest for arm64.
+  Preserve the original receipt and its independent evidence.
+- `git-distribution` holds the corresponding source files in the layout
+  emitted by [the Git runtime builder](../tools/build_git_runtime.py) for the
+  pinned Git 2.56.0 source, curl headers and build inputs. Use retained,
+  reviewed producer files, or copy the exact members listed by the preparation
+  below from the `stallionfs/_git/` prefix of an authenticated wheel that
+  carries them. Preserve the original bytes. In particular, use the builder's
+  sanitized `sources/git-source.tar.xz`, its `SOURCES.txt` and both complete
+  license texts. Retain the producer manifest with the reviewed inputs. The
+  builder's `sources/build-scripts.tar.xz` contains `tools/build_git_runtime.py`,
+  `tools/_git_capture.py`, `stallionfs/_git_sources.py` and `stallionfs/_bundle.py`,
+  plus `alias.c`, `combined.patch`, `notices.patch`, `config.mak` and
+  `header-manifest.json` under `tools/git-inputs/`. The packager checks the
+  four scripts against the wheel's source hashes and the five inputs against
+  the separately mapped files. When the
+  assembly wheel carries Git source assets, the complete map must match those
+  bytes. Otherwise the producer's review must establish license and notice
+  completeness. Use the admitted companion in `private-git`.
+
+Preserve both runtime trees' original modes, including executable regular
+files at `bin/python3.13` and `bin/git`. Replace `/absolute/reviewed-inputs`
+with the directory staged above. This step checks the Git inventory and
+qualification, then creates a fresh `runtime-inputs.json`.
+
+```bash
+input_dir=/absolute/reviewed-inputs
+umask 077
+python3 -I -B - "$input_dir" <<'PY'
+import json
+from pathlib import Path
+import runpy
+import sys
+
+inputs = Path(sys.argv[1])
+packager = runpy.run_path("tools/package_fskit.py")
+read = packager["_runtime_read"]
+sha256 = packager["_runtime_sha"]
+
+def pin(path):
+    return {"path": str(path), "sha256": sha256(read(path))}
+
+git = {
+    "root": str(inputs / "private-git"),
+    "inventory": pin(inputs / "git-tree.json"),
+    "qualification": pin(inputs / "git-qualification.json"),
 }
+native_create = packager["_runtime_admit_git"](git, {}, architecture="arm64")["contract"]
+
+assets = inputs / "git-distribution"
+license_names = ("COPYING", "CURL-COPYING")
+names = [
+    *license_names,
+    "SOURCES.txt",
+    "sources/git-source.tar.xz",
+    "sources/combined.patch",
+    "sources/notices.patch",
+    "sources/config.mak",
+    "sources/header-manifest.json",
+    "sources/alias.c",
+    "sources/build-scripts.tar.xz",
+]
+headers = json.loads(read(
+    assets / "sources/header-manifest.json",
+    native_create["curl_header_manifest_sha256"],
+))
+names.extend("sources/" + row["file"] for row in headers)
+if len(names) != 21 or len(set(names)) != 21:
+    raise SystemExit("Expected exactly 21 Git source files")
+sources = [dict(pin(assets / name), destination="Git/" + name)
+           for name in sorted(names)]
+licenses = [row for row in sources
+            if row["destination"] in {"Git/" + name for name in license_names}]
+
+runtime = {
+    "schema": 1,
+    "python_descriptor": pin(inputs / "python.json"),
+    "git": git,
+    "wheel": pin(inputs / "stallionfs-0.7.0-cp313-cp313-macosx_15_0_arm64.whl"),
+    "licenses": licenses,
+    "sources": sources,
+}
+runtime_path = inputs / "runtime-inputs.json"
+with runtime_path.open("x", encoding="utf-8") as output:
+    json.dump(runtime, output, sort_keys=True, indent=2)
+    output.write("\n")
+PY
 ```
 
-The abbreviated hashes above are placeholders, not usable inputs. The Python
-descriptor pins the preserved runtime root/inventory, install-only and matching
-full archives, upstream build metadata, static receipt and complete license
-records. Supported metadata is currently traditional-GIL CPython 3.13.18,
-`cpython-313-darwin`, arm64; no runtime is fetched or selected automatically.
-The wheel must have the exact cp313 arm64 tag, complete RECORD, the native
-launchers/extensions and current source/resource provenance, including
-`_bundle.py`. Build a fresh source-matched wheel after changing Python source.
-The old wheel is not a substitute. Native wheel members undergo the same
-bounded existing Apple-tool inspection contract; this option adds no compiler
-or tool-selection fallback.
+Each source destination is `Git/` plus its path under `git-distribution`. The
+ten fixed entries and the pinned manifest's eleven
+`baseline/include/curl/*.h` entries form the entire source map. Both license
+entries also appear in `licenses` with the same bytes. The packager rejects
+missing or extra source entries, changed pins, wrong header sizes or digests,
+mismatched build scripts or license bytes, unsupported ABIs and unsafe input
+types, ownership, links or modes. Use owned directories and single-link
+regular files without group or other write bits or special permission bits.
+Runtime symlinks must be relative and resolve within the inventoried tree.
+Stop on an admission error and resolve it with the input producer.
 
-Tree inventories are sorted arrays of normalized relative `path`, `type`,
-`mode` (octal string), and `size`, with `sha256` for files or `link` for symlinks.
-Only ordinary owned files/directories and present confined relative symlinks
-are admitted. The Git qualification object has integer `schema:1`, the pinned
-`inventory_sha256`, `static_closure_accepted:true` and
-`local_correctness_passed:true`. These are explicit caller assertions backed by
-the retained artifact reviews/receipts; JSON supplies no signature or independent
-approval authority. The packager cannot determine license/source completeness
-from a count of files. Supply the independently reviewed complete Git source,
-build/config/patch material and any required dependency material, with exact
-notices. Missing required maps, changed pins, unsupported members and unsafe
-links or modes refuse assembly.
+### Assemble the unsigned app
+
+Keep `input_dir` from preparation. Replace `/absolute/private-candidate` with
+an existing owned `0700` directory outside the input trees. Every ancestor
+must belong to root or the invoking user and have no special mode bits or
+group or other write access. A private child of `/private/tmp` fails this
+check. Use fresh app, receipt and source sidecar paths under the candidate
+parent. Replace `146` with the selected build number. Use one to three numeric
+components with a positive first component and no leading zero on that component.
+
+```bash
+candidate_parent=/absolute/private-candidate
+bundle_version=146
+python3 -I -B tools/package_fskit.py \
+    --host "$input_dir/host" \
+    --extension "$input_dir/extension" \
+    --maintenance-native "$input_dir/stallionfs-maintenance" \
+    --runtime-inputs "$input_dir/runtime-inputs.json" \
+    --out "$candidate_parent/StallionFS.app" \
+    --manifest-out "$candidate_parent/candidate.json" \
+    --bundle-version "$bundle_version" \
+    --profile production --access-policy contextual-writes
+```
+
+For an approved cross-version release, add `--upgrade-predecessors` as
+described in [Upgrade declarations](#upgrade-declarations). Assembly inspects
+the supplied binaries without launching them.
 
 The app preserves `Contents/Resources/Runtime/{CPython,Git,CLI}`. Native `sfs`
 and `stallionfs` stay in `CLI/bin` and keep their existing C fast paths. Their
@@ -444,30 +590,122 @@ Schema-1 descriptors remain usable by generic/bootstrap paths but do not grant
 native branch-mutation authority. Package verification must accept that same
 app under the expected publisher requirement before the first creation effect.
 
-Signing changes Mach-O bytes. The signing controller must finalize the Git
-payload descriptor after nested Git signing and before the outer app seal.
-The internal finalizer requires the assembled descriptor hash, original payload
-rows and exact resulting hashes of independently verified signature transforms;
-it refuses other byte, namespace, link or mode changes. It does not sign or
-verify signatures itself. Controlled verifier fixtures do not qualify a signed
-companion, installed package or mounted filesystem.
+With this option, app directories and executables are generally `0755` and
+ordinary resources `0644`. The external `candidate.json` receipt is `0600`
+and records the staged inventory, input hashes, source build ID and license
+and source mappings. App licenses are under `Contents/Resources/Licenses`.
+The sibling `StallionFS.app.sources` contains the corresponding source and
+build files. A failed assembly can leave partial output and an incomplete
+receipt. Use fresh paths after reviewing the failure.
 
-With this option only, app directories become `0755`, executable inputs/helper
-`0755` and ordinary resources `0644`; the receipt remains `0600`. Licenses are
-inside `Contents/Resources/Licenses`; a fresh sibling `APP.app.sources`
-directory holds the pinned corresponding-source/build files. Existing sidecars
-are never overwritten. The external receipt adds the exact runtime inventory,
-input hashes, source build ID and license/source mappings. Complete input and
-output checks finish before a success message. A failure retains partial
-output and may leave an empty reserved receipt; use fresh paths after review.
+### Sign and stage the distribution
 
-The runtime validator checks physical same-bundle paths, ownership, modes and
-required dependencies. It does not authenticate the interpreter already loaded.
-Group-writable installation anchors, ACL policy, signed app/CLI pairing including
-mounted reuse, final nested-code layout/hardened runtime, notarized distribution,
-owned user links and installed FSKit lifecycle remain separate qualification
-gates. Do not treat a private assembly or CLI test as an installation/update
-permission or a stable mounted-filesystem result.
+1. A separate signer stages signer-owned copies of `candidate.json` and
+   `StallionFS.app` in a signer-owned `0700` directory under the same ancestor
+   rules as assembly. Preserve the bytes, modes and symlink targets throughout
+   the app, including its Git tree. Set `candidate_parent` to that directory
+   in the signing shell. Run from a matching trusted checkout owned by the
+   signer. The helpers load code from this checkout. Before signing, the
+   signer authenticates the receipt independently and compares the staged
+   app's full inventory with `runtime.inventory`.
+   Confirm the production factory, Developer ID Application identity,
+   expected publisher, signing eligibility, FSKit provisioning and role
+   entitlements. Keep signing and notarization credentials under owner control
+   and outside the release files.
+2. Under exclusive control, sign and verify the nested Mach-O leaves for Git,
+   CPython and the CLI, including loadable extensions and dylibs. Sign the
+   standalone maintenance leaf with `sign_maintenance_leaf` from
+   `tools/package_fskit.py`. Its `expected_unsigned_sha256` comes from the
+   `runtime.inventory` row whose path is `runtime.maintenance_roles.native`.
+   The helper also takes the approved `identity` and `expected_publisher`.
+   Sign and verify the FSKit extension after any code it contains, with the
+   approved module entitlements and applicable provisioning. Apply the approved
+   hardened-runtime signing settings to each role.
+3. After verifying the resulting Git signatures and before sealing the outer
+   app, run the finalizer below. Prepare `git_signed_leaf_map` as an absolute
+   path to a JSON object supplied by the signing controller. The signer must
+   own the file and its immediate parent. Use a single-link regular file
+   with mode `0600` outside the app. Each key is an
+   approved signed regular-file path relative to `Contents/Resources/Runtime/Git`
+   and its value is the exact verified post-sign lowercase SHA-256. Include
+   every allowed Git signature transform. Keep the app and receipt under
+   exclusive control through the outer seal.
+
+```bash
+git_signed_leaf_map=/absolute/verified-git-leaf-hashes.json
+python3 -I -B - "$candidate_parent" "$git_signed_leaf_map" <<'PY'
+import json
+from pathlib import Path
+import runpy
+import sys
+
+parent = Path(sys.argv[1])
+packager = runpy.run_path("tools/package_fskit.py")
+read = packager["_runtime_read"]
+receipt = json.loads(read(parent / "candidate.json"))["runtime"]
+prefix = "Contents/Resources/Runtime/Git/"
+before_rows = [
+    dict(row, path=row["path"].removeprefix(prefix))
+    for row in receipt["inventory"]
+    if row["path"].startswith(prefix)
+]
+packager["finalize_git_payload"](
+    parent / "StallionFS.app",
+    expected_descriptor_sha256=receipt["descriptor_sha256"],
+    before_rows=before_rows,
+    signed_leaf_sha256=json.loads(read(Path(sys.argv[2]))),
+)
+PY
+```
+
+The finalizer checks the inventoried Git descendants against the pre-sign
+descriptor and canonical payload. For each mapped regular file it accepts the
+verified post-sign digest and observed size. The signer must establish that
+signing the admitted leaf produced those bytes. All other Git files, names,
+modes and link targets must match. The finalizer updates the payload hash and
+count in `runtime.json` before the outer seal. Signature verification and
+checks on the rest of the app remain the signer's responsibility.
+
+4. After finalization and nested verification, sign the containing app with
+   the approved Host settings. Verify the sealed app, extension, nested code
+   and effective entitlements. Submit a temporary ZIP of that signed app for
+   [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow#Staple-the-ticket-to-your-distribution).
+   After acceptance, staple the ticket to the same app and validate it with
+   `xcrun stapler validate "$candidate_parent/StallionFS.app"`.
+5. Stage the final ZIP from that sealed and stapled app on macOS. Replace
+   `/absolute/private-release` with an existing owned `0700` directory outside
+   the app. The directory must have no ACL. Set `publisher_team` to the
+   independently selected Apple Developer team ID for this release. The tool
+   requires the repository's expected publisher.
+
+```bash
+release_parent=/absolute/private-release
+publisher_team=REPLACE_WITH_APPROVED_TEAM_ID
+python3 -I -B tools/build_fskit_distribution.py \
+    --app "$candidate_parent/StallionFS.app" \
+    --release-parent "$release_parent" \
+    --publisher "$publisher_team"
+```
+
+The command prints a new `stallionfs-distribution-*` directory containing
+`StallionFS.zip` and `final-maintenance-bindings.json`. It verifies the
+Developer ID Application requirements for the app and extension, checks the
+signed inventory and maintenance bindings, and validates the extracted app's
+staple. The ZIP contains one `StallionFS.app`. The archive limit is 128 MiB,
+with at most 5,001 members including the app root, 128 MiB per member and
+512 MiB total uncompressed file and symlink data. The tool rejects ACLs and
+extended attributes other than quarantine and provenance, and checks that
+filesystem flags survive extraction. Failed staging can leave a private
+directory for review.
+
+Retain and authenticate the final bindings with the owner's release record.
+Keep the source sidecar for corresponding-source delivery outside the app ZIP.
+Before publication, qualify the exact finished artifact through the intended
+installation, FSKit enablement, app/CLI pairing and mounted lifecycle. Apply
+the existing [installed persistence
+procedure](fskit-maintenance.md#installed-native-image-persistence-qualification)
+and any declared exact predecessor qualification. These developer steps stage
+the artifacts for that review.
 
 ## Upgrade declarations
 
@@ -556,20 +794,40 @@ These are assembly inputs, not a self-contained release: the shell app lacks
 the private Python and Git runtimes required by the bundled-runtime recipe.
 No private runtime descriptors, licenses/source sidecars, installation receipts,
 fixture identities, keys, profiles, or account identifiers are workflow inputs.
-Bundle version 146 identifies this component build; the product version is
-unchanged. A later private assembly must use the matching wheel and preserve
-its source and build provenance.
+Bundle version 146 identifies this component build. For private assembly
+from these components, include this entry in the `--runtime-inputs` JSON using
+the commit, tree and receipt digest retained from the reviewed producer run:
+
+```json
+"hosted_components": {
+  "source_commit": "<40 lowercase hexadecimal digits>",
+  "source_tree": "<40 lowercase hexadecimal digits>",
+  "provenance": {"path": "/inputs/provenance.json", "sha256": "<64 lowercase hexadecimal digits>"}
+}
+```
+
+The packager checks the unsigned producer receipt's SHA-256 and compares
+its commit and tree fields with the independently selected values.
+It compares the Host, extension, maintenance executable and wheel it actually
+consumes with the producer's sizes and digests. It also checks the local plist
+templates, maintenance sources and launcher helper against their producer
+source digests. Assembly can assign a different bundle version to the new app.
+The external assembly receipt records the matched inputs in
+`runtime.hosted_components`. Keep it with the producer receipt. Manual
+assembly can omit this entry and produces no hosted component binding.
 
 ## Maintenance resources
 
 Runtime assembly includes `Contents/Resources/Maintenance/observer.py`, the
 separately signed standalone `stallionfs-maintenance` native leaf, and
 `compatibility.json`. The observer reads existing declared stores without
-initializing them or performing recovery, cleanup, replacement or mounts. It
-retains default, environment and explicit roots in its observation; missing
-required roots, unknown records, pending work and uncertain activity block
-clearance. Results describe one user's declared roots during cooperative
-downtime and do not reserve the stores against later writers.
+initializing them or performing recovery, cleanup, replacement or mounts.
+It retains default, environment and explicit roots and can observe a missing
+default store or an initialized empty store. For populated offline native
+workspaces, it can use the exact installed app's inventoried validators for
+structural checks. Missing required roots, unknown records, pending work and
+uncertain activity remain blockers. Results describe one user's declared
+roots at the time of observation during cooperative downtime.
 
 The bounded schema-1 resource records the observer's bytes, fixed resource
 roles, stable bundle/package/source build fields and exact runtime/parser
@@ -582,10 +840,11 @@ The resources are unsigned assembly inputs awaiting the existing app seal.
 not qualify an installed predecessor/candidate pair. The external observer and bounded native retention entry point implement the
 [exact-artifact maintenance procedure](fskit-maintenance.md). Installed
 removal/reinstall/restoration qualification remains outstanding.
-Before an external observer can execute, trusted system static verification
-must admit the candidate seal, its observer resource and an independently
-expected publisher; the old installed runtime must be admitted separately.
-Candidate declarations and hash equality provide no publisher authentication.
+Before launching the external observer, use the
+[independent admission checks](fskit-maintenance.md#delivery-and-independent-admission)
+to verify its exact bytes, the installed runtime and the applicable signed
+release mapping. In a declared upgrade, admit the candidate observer and the
+selected installed runtime separately.
 
 The compatibility resource does not contain its own hash, a final app/archive
 hash or the unfinished runtime descriptor's hash. Existing Git finalization may

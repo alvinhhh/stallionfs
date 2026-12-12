@@ -26,6 +26,8 @@ static pthread_t caller;
 static char outside[PATH_MAX], source[PATH_MAX];
 static struct stat destination_parent;
 static atomic_int copy_calls;
+static int leaf_copy_input = -1, leaf_copy_output = -1, leaf_gid_faults;
+static struct stat leaf_copy_source, leaf_copy_destination;
 static int auto_testing;
 enum completion_fault { COMPLETION_PARTIAL_EIO, COMPLETION_PARTIAL_ENOSPC,
     COMPLETION_CLOSE_LEAF, COMPLETION_CLOSE_DIRECTORY, COMPLETION_CLOSE_DEFERRED,
@@ -97,7 +99,8 @@ static void *xattr_allocation;
 static copyfile_callback_t xattr_callback;
 static const unsigned char xattr_pattern[] = {0x00, 0xff, 0x80, 0x41};
 enum fork_fault { FORK_EQUAL, FORK_CORRUPT, FORK_READ_ERROR, FORK_SHORT, FORK_ZERO,
-                  FORK_ALLOC_ERROR, FORK_QUERY_ERROR, FORK_GROW, FORK_SHRINK, FORK_CANCEL, FORK_OVERSIZE };
+                  FORK_ALLOC_ERROR, FORK_QUERY_ERROR, FORK_GROW, FORK_SHRINK, FORK_CANCEL, FORK_OVERSIZE,
+                  FORK_MODELED_EMPTY };
 static const struct fork_case {
     const char *name;
     size_t size;
@@ -108,6 +111,7 @@ static const struct fork_case {
 } fork_cases[] = {
     {"empty", 0, FORK_EQUAL, 0, 0, 0},
     {"one", 1, FORK_EQUAL, 0, 0, 0},
+    {"modeled-zero-length", 1, FORK_MODELED_EMPTY, 0, 0, 0},
     {"inline-boundary", 256, FORK_EQUAL, 0, 0, 0},
     {"heap-boundary", 257, FORK_EQUAL, 0, 0, 0},
     {"full-chunk", 65536, FORK_EQUAL, 0, 0, 0},
@@ -132,6 +136,7 @@ static const struct fork_case {
 static const struct fork_case *fork_case;
 static int fork_ready, fork_input, fork_output, fork_mutations;
 static unsigned fork_reads, fork_queries, fork_allocations, fork_frees, fork_allocation_errors;
+static unsigned fork_source_queries, fork_destination_queries, fork_buffer_attempts;
 static uint64_t fork_source_bytes, fork_destination_bytes;
 static void *fork_allocation;
 static unsigned char fork_byte(size_t offset) {
@@ -143,6 +148,13 @@ static ssize_t fork_read(int fd, void *value, size_t size, uint32_t position, in
     if (!value) {
         assert(size == 0 && position == 0);
         fork_queries++;
+        if (fork_case->action == FORK_MODELED_EMPTY) {
+            assert(fork_queries <= 4);
+            if (fd == fork_input) fork_source_queries++;
+            else fork_destination_queries++;
+            if (fork_queries == 2) assert(fork_source_queries == 1 && fork_destination_queries == 1);
+            return 0;
+        }
         if (fork_case->action == FORK_OVERSIZE) return (ssize_t)((uint64_t)UINT32_MAX + 2);
         if (fork_queries == fork_case->call) {
             if (fork_case->action == FORK_QUERY_ERROR) {
@@ -187,6 +199,9 @@ void *stallion_test_malloc(size_t size) {
     if (value_buffer && xattr_case->action == XATTR_ALLOC_ERROR) {
         xattr_allocation_errors++; errno = ENOMEM; return NULL;
     }
+    /* Count allocation attempts between the modeled queries independently of fixture size. */
+    if (fork_case && fork_ready && fork_case->action == FORK_MODELED_EMPTY &&
+        fork_queries > 0 && fork_queries < 4) fork_buffer_attempts++;
     size_t fork_capacity = fork_case && fork_case->size < 65536 ? fork_case->size : 65536;
     int fork_buffer = fork_case && fork_ready && fork_queries == 2 && fork_reads == 0 &&
         fork_case->size > 256 && size == fork_capacity * 2;
@@ -351,6 +366,17 @@ int stallion_test_fstat(int fd, struct stat *st) {
         assert(stat(source, &actual) == 0);
         if (st->st_dev == actual.st_dev && st->st_ino == actual.st_ino)
             st->st_blocks = st->st_size / 512 + (st->st_size % 512 != 0);
+    }
+    /* The real fcopyfile arms this fault for the destination verifier. */
+    if (!result && fd == leaf_copy_output && !strcmp(fault, "final-gid-mismatch") &&
+        completion_same(st, &leaf_copy_destination)) {
+        assert(leaf_gid_faults == 0 && st->st_gid == leaf_copy_source.st_gid &&
+               st->st_mode == leaf_copy_source.st_mode && st->st_uid == leaf_copy_source.st_uid &&
+               st->st_flags == leaf_copy_source.st_flags && st->st_size == leaf_copy_source.st_size &&
+               st->st_mtimespec.tv_sec == leaf_copy_source.st_mtimespec.tv_sec &&
+               st->st_mtimespec.tv_nsec == leaf_copy_source.st_mtimespec.tv_nsec);
+        st->st_gid ^= 1;
+        leaf_gid_faults++;
     }
     if (!result && completion_testing && completion_root_engine && completion_same(st, &completion_source_root))
         atomic_store(&completion_root_verified, 1);
@@ -546,7 +572,16 @@ int stallion_test_fcopyfile(int from, int to, copyfile_state_t state, copyfile_f
         assert(copyfile_state_get(state, COPYFILE_STATE_STATUS_CB, &xattr_callback) == 0 && xattr_callback);
         assert(copyfile_state_set(state, COPYFILE_STATE_STATUS_CB, (void *)xattr_status) == 0);
     }
-    int result = fcopyfile(from, to, state, flags);
+    int leaf_eperm = !strcmp(fault, "fcopyfile-eperm");
+    int result = leaf_eperm ? -1 : fcopyfile(from, to, state, flags);
+    if (leaf_eperm || (!result && !strcmp(fault, "final-gid-mismatch"))) {
+        assert(regular && pthread_equal(pthread_self(), caller));
+        assert(fstat(to, &leaf_copy_destination) == 0);
+        leaf_copy_input = from;
+        leaf_copy_output = to;
+        leaf_copy_source = input_info;
+        if (leaf_eperm) { errno = EPERM; return -1; }
+    }
     if (!result && completion_testing) {
         if (regular) {
             assert(fstat(to, &completion_destination_leaf) == 0);
@@ -787,8 +822,11 @@ static int root_cancel(void *unused) {
     assert(pthread_equal(pthread_self(), caller));
     return atomic_fetch_add(&starts, 1) >= 4;
 }
+static void fork_source_unchanged(const struct stat *a, const struct stat *b);
 static void copy_leaf_fault(const char *base, const char *kind, int symlink_source) {
     char root[PATH_MAX], input[PATH_MAX], output[PATH_MAX], path[PATH_MAX];
+    int gid_mismatch = !strcmp(kind, "final-gid-mismatch");
+    int ownership_fault = gid_mismatch || !strcmp(kind, "fcopyfile-eperm");
     snprintf(root, sizeof(root), "%s/copy-leaf-%s-%d-%d", base, kind, symlink_source, acl_fault_call);
     assert(mkdir(root, 0700) == 0);
     snprintf(input, sizeof(input), "%s/input", root);
@@ -823,6 +861,11 @@ static void copy_leaf_fault(const char *base, const char *kind, int symlink_sour
     atomic_store(&starts, 0);
     atomic_store(&cancelled, 0);
     acl_size_calls = acl_export_calls = 0;
+    if (ownership_fault) {
+        leaf_copy_input = leaf_copy_output = -1;
+        leaf_gid_faults = 0;
+        created = joined = 0;
+    }
     int before = descriptors();
     int result = stallion_copy(input, output, 4, !strcmp(kind, "root-cancel") ? root_cancel : cancel,
                               NULL, path, sizeof(path));
@@ -841,12 +884,35 @@ static void copy_leaf_fault(const char *base, const char *kind, int symlink_sour
                      (!strncmp(kind, "acl-size-", 9) || !strncmp(kind, "acl-export-", 11)) ? EIO :
                      !strcmp(kind, "callback-error") ? ENOSPC :
                      (!strcmp(kind, "source-change") || !strcmp(kind, "source-alias")) ? ESTALE :
-                     !strcmp(kind, "parent-mode") ? EPERM :
+                     (!strcmp(kind, "parent-mode") || !strcmp(kind, "fcopyfile-eperm")) ? EPERM :
                      !strcmp(kind, "callback-incomplete") ? EIO :
                      !strcmp(kind, "root-cancel") ? EINTR : ENOTSUP));
     struct stat st;
     if (!strcmp(kind, "parent-mode")) assert(lstat(output, &st) == -1 && errno == ENOENT);
     else assert(lstat(output, &st) == 0);
+    if (ownership_fault) {
+        assert(copy_calls == 1 && leaf_gid_faults == gid_mismatch && !strcmp(path, output));
+        assert(starts == 0 && created == 0 && joined == 0);
+        assert(leaf_copy_input >= 0 && fcntl(leaf_copy_input, F_GETFD) == -1 && errno == EBADF);
+        assert(leaf_copy_output >= 0 && fcntl(leaf_copy_output, F_GETFD) == -1 && errno == EBADF);
+        leaf_copy_input = leaf_copy_output = -1;
+        assert(completion_same(&st, &leaf_copy_destination) && !completion_same(&st, &original));
+        struct stat after;
+        char value[8];
+        fd = open(input, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+        assert(fd >= 0 && fstat(fd, &after) == 0);
+        fork_source_unchanged(&original, &after);
+        assert(pread(fd, value, sizeof(value), 0) == (ssize_t)sizeof(value) && !memcmp(value, "sentinel", sizeof(value)));
+        assert(fgetxattr(fd, "user.stallion-test", value, sizeof(value), 0, 0) == (ssize_t)sizeof(value) &&
+               !memcmp(value, "metadata", sizeof(value)));
+        assert(close(fd) == 0);
+        if (gid_mismatch) {
+            fd = open(output, O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+            assert(fd >= 0);
+            assert(pread(fd, value, sizeof(value), 0) == (ssize_t)sizeof(value) && !memcmp(value, "sentinel", sizeof(value)));
+            assert(close(fd) == 0);
+        }
+    }
     if (!strcmp(kind, "parent-mode") || !strcmp(kind, "source-alias")) {
         assert(copy_calls == 0);
         assert(lstat(input, &st) == 0 && st.st_mode == original.st_mode && st.st_flags == original.st_flags &&
@@ -1239,6 +1305,8 @@ static void fork_value_cases(const char *base, int automatic) {
     unsigned completed_cases = 0, unavailable = 0;
     for (size_t index = 0; index < sizeof(fork_cases) / sizeof(*fork_cases); index++) {
         fork_case = &fork_cases[index];
+        int modeled = fork_case->action == FORK_MODELED_EMPTY;
+        if (modeled && !automatic) continue;
         char root[PATH_MAX], input[PATH_MAX], output[PATH_MAX], error_path[PATH_MAX];
         assert(snprintf(root, sizeof(root), "%s/resource-fork-%s%s", base, automatic ? "auto-" : "", fork_case->name) < (int)sizeof(root));
         assert(mkdir(root, 0700) == 0);
@@ -1279,6 +1347,7 @@ static void fork_value_cases(const char *base, int automatic) {
         atomic_store(&copy_calls, 0); atomic_store(&starts, 0); atomic_store(&cancelled, 0);
         fork_ready = fork_mutations = 0;
         fork_reads = fork_queries = fork_allocations = fork_frees = fork_allocation_errors = 0;
+        fork_source_queries = fork_destination_queries = fork_buffer_attempts = 0;
         fork_source_bytes = fork_destination_bytes = 0; fork_allocation = NULL;
         xattr_starts = xattr_finishes = 0;
         auto_testing = automatic; auto_source_identity = original; auto_acl_pending = 0; auto_source_acl = NULL;
@@ -1300,6 +1369,7 @@ static void fork_value_cases(const char *base, int automatic) {
         assert(fstat(input_fd, &after) == 0 && fstat(output_fd, &copied) == 0);
         fork_source_unchanged(&original, &after);
         assert(original.st_dev != copied.st_dev || original.st_ino != copied.st_ino);
+        if (modeled) assert(fork_listed(input_fd) && fork_listed(output_fd));
         assert(fgetxattr(input_fd, "com.apple.ResourceFork", NULL, 0, 0, 0) == (ssize_t)fork_case->size);
         assert(fgetxattr(output_fd, "com.apple.ResourceFork", NULL, 0, 0, 0) == (ssize_t)fork_case->size);
         assert(fgetxattr(input_fd, "com.apple.ResourceFork", source_value, fork_case->size, 0, 0) == (ssize_t)fork_case->size);
@@ -1329,6 +1399,14 @@ static void fork_value_cases(const char *base, int automatic) {
                     fork_case->name, auto_clones, auto_successes, auto_metadata, auto_data, auto_reopens,
                     auto_rf_starts, auto_rf_finishes, joined, created, auto_cancel_observed);
         assert(fork_mutations == (fork_case->action == FORK_CORRUPT));
+        if (modeled) {
+            assert(fork_queries == 4 && fork_source_queries == 2 && fork_destination_queries == 2);
+            assert(fork_reads == 0 && fork_source_bytes == 0 && fork_destination_bytes == 0);
+            assert(fork_buffer_attempts == 0);
+            printf("PASS ResourceFork auto modeled-zero-length: source_queries=%u destination_queries=%u reads=%u buffer_allocation_attempts=%u\n",
+                   fork_source_queries, fork_destination_queries, fork_reads, fork_buffer_attempts);
+            continue;
+        }
         unsigned chunks = (unsigned)((fork_case->size + 65535) / 65536);
         if (fork_case->action == FORK_OVERSIZE) {
             assert(fork_reads == 0 && fork_queries == 2 && fork_allocations == 0);
@@ -1520,6 +1598,8 @@ int main(int argc, char **argv) {
             for (size_t i = 0; i < sizeof(copy_faults) / sizeof(*copy_faults); i++)
                 copy_leaf_fault(argv[1], copy_faults[i], symlink_source);
         copy_leaf_fault(argv[1], "dense-copy", 0);
+        copy_leaf_fault(argv[1], "final-gid-mismatch", 0);
+        copy_leaf_fault(argv[1], "fcopyfile-eperm", 0);
         const char *acl_cases[] = {"acl-empty", "acl-equal", "acl-permission", "acl-order", "acl-tag",
                                    "acl-uuid", "acl-entry-flags", "acl-flags"};
         const char *acl_errors[] = {"acl-size-error", "acl-size-no-errno", "acl-size-zero",

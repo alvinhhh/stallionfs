@@ -677,6 +677,12 @@ class Workspaces(unittest.TestCase):
                     '=anchor apple generic and identifier "com.alvinhhh.stallionfs" '
                     'and certificate leaf[subject.OU] = "' + _bundle.PUBLISHER_TEAM + '"', str(app)]),
                 ('discover', [str(host), '--discover-json'])])
+            for protocol in (True, 1.0):
+                with self.subTest(protocol=protocol):
+                    operation = Operation(dict(inventory, protocol=protocol))
+                    with self.assertRaisesRegex(StallionError, 'Native discovery did not return a complete inventory'):
+                        _native.qualify(operation, metadata)
+                    self.assertEqual(operation.calls[-1], ('discover', [str(host), '--discover-json']))
             variants = [('disabled', {'enabled': False}), ('wrong-url', {'url': '/different/module'}),
                         ('signature', {'signature_status': -1}), ('team', {'team_identifier': None}),
                         ('wrong-team', {'team_identifier': 'OTHER'}),
@@ -1011,7 +1017,7 @@ class Workspaces(unittest.TestCase):
                 if self.returncode is None: raise primary
                 return self.returncode
             def terminate(self): self.returncode = -15
-        with patch('pathlib.Path.open', return_value=Stream()), \
+        with patch.object(_native, '_open_helper_log', return_value=Stream()), \
              patch('stallionfs._native.subprocess.Popen', return_value=Child()):
             with self.assertRaises(KeyboardInterrupt) as caught:
                 _native.execute_owned(['helper'], record, lambda: None, directory)

@@ -16,9 +16,9 @@ RETENTION_COUNT = 32
 STALE_SECONDS = 7 * 86400
 
 
-def replace_json(path, value):
+def replace_json(path, value, *, temporary_dir=None):
     """Replace mutable state atomically; write_json remains create-only."""
-    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=temporary_dir or path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
             core.json.dump({'format': 1, **value}, stream, sort_keys=True, indent=2, allow_nan=False)
@@ -38,6 +38,14 @@ def identity(path):
     return [info.st_dev, info.st_ino]
 
 
+def entry_exists(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
+
+
 def finite_time(value):
     return (type(value) is int or (type(value) is float and math.isfinite(value))) and value > 0
 
@@ -55,6 +63,41 @@ def _validate_rollback_record(record, workspace):
         pair = record[key]
         if not isinstance(pair, list) or len(pair) != 2 or any(type(n) is not int or n < 0 for n in pair):
             raise core.StallionError('Uncertain rollback identities; retained without changes')
+
+
+def _prepare_rollback_journal(journal, published, slot, *, pre_exchange):
+    """Under the workspace and retention locks, account for the intent writer's links."""
+    prefix = f'.{journal.name}.'
+    staged = [p for p in journal.parent.iterdir() if p.name.startswith(prefix)]
+    uncertain = f'Uncertain rollback journal links at {journal}; retained without changes'
+
+    def writer_link(path):
+        if not core.re.fullmatch('[a-z0-9_]{8}', path.name[len(prefix):]):
+            return False
+        info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 2 and
+                os.path.samestat(published, info) and info.st_ctime_ns == published.st_ctime_ns)
+
+    if staged:
+        if (not pre_exchange or len(staged) != 1 or published.st_nlink != 2 or
+                not writer_link(staged[0])):
+            raise core.StallionError(uncertain)
+    elif published.st_nlink != 1:
+        # Current writers stage in this recovery slot. Leave that link with the payload.
+        if not pre_exchange or published.st_nlink != 2 or not any(
+                writer_link(p) for p in slot.iterdir() if p.name.startswith(prefix)):
+            raise core.StallionError(uncertain)
+
+    info = journal.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(published, info) or
+            info.st_nlink != published.st_nlink or info.st_ctime_ns != published.st_ctime_ns):
+        raise core.StallionError(uncertain)
+    if staged:
+        staged[0].unlink()
+    if pre_exchange:
+        # A previous attempt may have unlinked the legacy name and then failed
+        # this fence. Keep the canonical intent until the absence is durable.
+        core.sync_directory(journal.parent)
 
 
 class Lifecycle:
@@ -104,9 +147,10 @@ class Lifecycle:
     def _state(self, workspace):
         return self.root / 'lifecycle' / f'{workspace}.json'
 
-    def _open(self, workspace, path, meta, *, enrolled=None):
+    def _open(self, workspace, path, meta, *, enrolled=None, retention_locked=False, retiring=False):
+        marker = self._restore_evidence(workspace, path, meta)
         state_path = self._state(workspace)
-        previous = core.read_json(state_path) if os.path.lexists(state_path) else {}
+        previous = core.read_json(state_path) if entry_exists(state_path) else {}
         if meta.get('backend') == 'native-image' and meta.get('ownership') != 'store-created':
             enrolled = False
         elif enrolled is None:
@@ -114,24 +158,67 @@ class Lifecycle:
         state = {'id': workspace, 'generation': uuid.uuid4().hex, 'status': 'open',
                  'enrolled': enrolled,
                  'object': identity(path), 'payload': identity(self._payload(path, meta))}
+        if marker is not None and path.parent == self.root / 'workspaces':
+            if marker.suffix == '.json':
+                # Retirement may have stopped before moving a still-closed
+                # workspace. Reopen it with its previous enrollment first.
+                replace_json(state_path, {**state, 'enrolled': previous.get('enrolled') is True})
+            self._clear_restored_protection(workspace, path, marker, retention_locked=retention_locked)
+        if retiring:
+            # A returned completion can still be retried at the active identity.
+            # Fence even an apparently empty directory before giving it up.
+            with self._retention_guard(retention_locked):
+                core.sync_directory(self.root / 'protected')
         replace_json(state_path, state)
         if meta.get('backend') == 'native-image':
             core.sync_directory(state_path.parent)
-        elif path.parent == self.root / 'workspaces':
-            self._clear_restored_protection(workspace, path)
         return state
 
-    def _clear_restored_protection(self, workspace, path):
+    def _restore_evidence(self, workspace, path, meta):
+        """Validate the record against its sole workspace location under the workspace lock."""
         protection = self.root / 'protected' / f'{workspace}.json'
-        if os.path.lexists(protection):
-            try:
-                retired = core.read_json(protection)
-                if (retired.get('id') == workspace and retired.get('object') == identity(path) and
-                        core.re.fullmatch('[0-9a-f]{32}', str(retired.get('generation', ''))) and
-                        not os.path.lexists(self.root / 'trash' / workspace)):
-                    protection.unlink()
-            except (core.StallionError, OSError):
-                pass  # Uncertain protection remains; reopening never authorizes deletion.
+        pending = protection.with_suffix('.restored')
+        retry = entry_exists(pending)
+        if meta.get('backend') == 'native-image':
+            if retry:
+                raise core.StallionError(f'Unexpected restored protection for native workspace: {pending}')
+            return None  # Native movement has its own protection schema.
+        present = entry_exists(protection)
+        if not (retry or present):
+            return None
+        if retry and present:
+            raise core.StallionError(f'Conflicting trash protection records for {workspace}')
+        marker = pending if retry else protection
+        retired = core.read_json(marker)
+        other = 'trash' if path.parent == self.root / 'workspaces' else 'workspaces'
+        if (retired.keys() - {'format', 'id', 'object', 'generation', 'retired_at'} or
+                retired.get('id') != workspace or retired.get('object') != identity(path) or
+                any(type(n) is not int for n in retired['object']) or
+                not isinstance(retired.get('generation'), str) or
+                not core.re.fullmatch('[0-9a-f]{32}', retired['generation']) or
+                ('retired_at' in retired and not finite_time(retired['retired_at'])) or
+                entry_exists(self.root / other / workspace)):
+            raise core.StallionError(f'Trash protection identity is uncertain: {marker}')
+        return marker
+
+    def _clear_restored_protection(self, workspace, path, marker, *, retention_locked=False):
+        pending = marker.with_suffix('.restored')
+        try:
+            core.sync_directory(path.parent)
+            core.sync_directory(self.root / 'trash')
+            core.sync_directory(self._state(workspace).parent)
+            with self._retention_guard(retention_locked):
+                if marker != pending:
+                    marker.rename(pending)
+                # Persist the retry name before unlink. While the workspace stays
+                # active a returning name is recoverable. Retirement, deletion
+                # and retention-slot reuse fence the unlink before proceeding.
+                core.sync_directory(pending.parent)
+                pending.unlink()
+        except OSError as error:
+            raise core.StallionError(
+                f'Workspace is active at {path}. Could not finish updating trash protection ({error}). '
+                'Reopen the workspace after resolving the storage error.') from error
 
     def _no_mounts(self, path):
         from ._scan import mounts
@@ -184,10 +271,17 @@ class Lifecycle:
         else:
             core.clone_tree(source, target)
 
+    def _retention_guard(self, already_locked=False):
+        if already_locked:
+            return contextlib.nullcontext()
+        return core.lock(self.root / 'locks' / 'retention', blocking=False)
+
     @contextlib.contextmanager
     def _retention(self):
-        with core.lock(self.root / 'locks' / 'retention', blocking=False):
+        with self._retention_guard():
             import itertools
+            # A restored workspace may have released a slot since the last sync.
+            core.sync_directory(self.root / 'protected')
             entries = [p for kind in ('snapshots', 'recovery', 'protected')
                        for p in itertools.islice((self.root / kind).iterdir(), RETENTION_COUNT + 1)]
             if len(entries) >= RETENTION_COUNT:
@@ -257,7 +351,7 @@ class Lifecycle:
             if meta.get('id') != workspace:
                 raise core.StallionError('Workspace metadata identity changed')
             self._continuation_target(meta, True, operation_id)
-            return compound_status(self, path, meta, operation_id)
+            return compound_status(self, path, meta, operation_id, unlocked_status=True)
         _, meta = self.object('workspaces', workspace)
         if meta.get('backend') == 'native-image':
             with self._workspace_lock(workspace):
@@ -287,12 +381,37 @@ class Lifecycle:
             raise core.StallionError('Snapshot identity does not match its record')
         return path, record
 
-    def _reconcile(self, workspace):
+    def _finish_image_journal(self, journal, completion, *, retention_locked, slot=None):
+        # Purge enumerates journals under the retention lock. Serialize the
+        # directory entry replacement with that scan, including on restart.
+        with self._retention_guard(retention_locked):
+            if slot is not None:
+                # A crash may strand the temporary file. Keep it with the
+                # retained payload so journals contains only published records.
+                replace_json(journal, completion, temporary_dir=slot)
+            core.sync_directory(journal.parent)
+            journal.unlink()
+
+    def _reconcile(self, workspace, *, retention_locked=False):
         journal = self.root / 'journals' / f'{workspace}.json'
-        if not os.path.lexists(journal):
-            return
+        try:
+            published = journal.lstat()
+        except FileNotFoundError:
+            published = None
+        record = core.read_json(journal) if published is not None else None
+        completed = {'format': 1, 'operation': 'rollback-finalized', 'workspace': workspace}
         registration = self.root / 'workspaces' / workspace / 'meta.json'
-        record = core.read_json(journal)
+        protection = self.root / 'protected' / f'{workspace}.json'
+        if entry_exists(protection.with_suffix('.restored')) or (record == completed and entry_exists(protection)):
+            kind = 'workspaces' if entry_exists(registration.parent) else 'trash'
+            path, meta = self.object(kind, workspace)
+            self._restore_evidence(workspace, path, meta)
+        if record is None:
+            return
+        if record == completed:
+            # A persisted completion can outlive a deliberate purge of recovery.
+            self._finish_image_journal(journal, completed, retention_locked=retention_locked)
+            return
         from ._native_recovery import ACTIONS, COMPOUND, validate_intent, pending_message
         if record.get('operation') in COMPOUND:
             raise core.StallionError(pending_message(record))
@@ -300,7 +419,7 @@ class Lifecycle:
             validate_intent(workspace, record)
             return  # Explicit current admission; never replay catalog or move mutations.
         if record.get('operation') in ('native-create', 'native-mount', 'native-unmount'):
-            if os.path.lexists(registration):
+            if entry_exists(registration):
                 metadata = core.read_json(registration)
                 if metadata.get('backend') == 'native-image' and metadata.get('ownership') == 'store-created':
                     from ._native import check_pending
@@ -309,10 +428,15 @@ class Lifecycle:
             if record.get('operation') == 'native-create':
                 raise core.StallionError(f'Native candidate intent retained without reconciliation: {journal}')
             raise core.StallionError('Native operation intent has no installed owned workspace')
-        if os.path.lexists(registration) and core.read_json(registration).get('backend') == 'native-image':
+        if entry_exists(registration) and core.read_json(registration).get('backend') == 'native-image':
             raise core.StallionError('Unexpected exchange journal for a native image registration; retained unchanged')
+        with self._retention_guard(retention_locked):
+            self._reconcile_rollback(workspace, journal, published, record, completed)
+
+    def _reconcile_rollback(self, workspace, journal, published, record, completed):
         _validate_rollback_record(record, workspace)
         path, meta = self.object('workspaces', workspace)
+        self._restore_evidence(workspace, path, meta)
         if record['outcome'] != 'intent' or record['backend'] != meta.get('backend', 'folder'):
             raise core.StallionError('Uncertain rollback journal; retained without changes')
         slot = self.root / 'recovery' / record['recovery']
@@ -321,7 +445,14 @@ class Lifecycle:
         _validate_rollback_record(saved, workspace)
         current = self._payload(path, meta)
         recovery = self._payload(slot, record)
-        pair = [identity(current), identity(recovery)]
+        image = record['backend'] == 'image'
+        info = recovery.lstat()
+        expected_type = stat.S_ISREG if image else stat.S_ISDIR
+        if not expected_type(info.st_mode):
+            raise core.StallionError('Uncertain rollback payload type; retained without changes')
+        if image and (info.st_uid != os.getuid() or info.st_nlink != 1):
+            raise core.StallionError('Expected an owned recovery image without hard links')
+        pair = [identity(current), [info.st_dev, info.st_ino]]
         if pair == [record['old'], record['candidate']]:
             outcome = 'not-exchanged'
         elif pair == [record['candidate'], record['old']]:
@@ -331,9 +462,22 @@ class Lifecycle:
         finalized = {**record, 'outcome': outcome}
         if saved != record and saved != finalized:
             raise core.StallionError(f'Conflicting rollback evidence at {slot}; retained without changes')
+        _prepare_rollback_journal(journal, published, slot, pre_exchange=outcome == 'not-exchanged')
+        if image and outcome == 'exchanged':
+            core.sync_directory(current.parent)
+            core.sync_directory(slot)
         replace_json(slot / 'meta.json', finalized)
-        self._open(workspace, path, meta)
-        journal.unlink()
+        self._open(workspace, path, meta, retention_locked=True)
+        if image:
+            # Keep the intent until both recovery and lifecycle records are durable.
+            core.sync_directory(slot)
+            core.sync_directory(slot.parent)
+            core.sync_directory(self._state(workspace).parent)
+            # Keep the same name visible to purge and cleanup until the original
+            # intent can no longer reappear. Only the inert completion may return.
+            self._finish_image_journal(journal, completed, retention_locked=True, slot=slot)
+        else:
+            journal.unlink()
 
     def rollback(self, workspace, snapshot, *, quiescent=False, continue_operation=None):
         native_result = [None]
@@ -373,14 +517,23 @@ class Lifecycle:
                           'old': identity(payload), 'candidate': identity(candidate), 'outcome': 'intent'}
                 journal = self.root / 'journals' / f'{workspace}.json'
                 try:
+                    image = saved['backend'] == 'image'
+                    if image:
+                        from . import images
+                        images.flush(candidate)
                     core.write_json(slot / 'meta.json', record)
-                    core.write_json(journal, record)
+                    if image:
+                        core.sync_directory(slot)
+                        core.sync_directory(slot.parent)
+                    core.write_json(journal, record, temporary_dir=slot)
+                    if image:
+                        core.sync_directory(journal.parent)
                     from ._scan import move
                     move(payload, candidate, exchange=True)
-                    self._reconcile(workspace)
+                    self._reconcile(workspace, retention_locked=True)
                 except BaseException as original:
                     try:
-                        self._reconcile(workspace)
+                        self._reconcile(workspace, retention_locked=True)
                     except BaseException as recovery_error:
                         original.add_note(f'Rollback reconciliation failed; retain {slot}: {recovery_error}')
                     raise
@@ -435,7 +588,7 @@ class Lifecycle:
             with self._lease(workspace) as lease_fd:
                 with core.lock(self.root / 'locks' / f'workspace-{workspace}', blocking=False):
                     if auto_retire:
-                        self._no_pending_rollback(workspace)
+                        self._no_pending_recovery(workspace)
                     else:
                         self._reconcile(workspace)
                     path, meta = self.object('workspaces', workspace)
@@ -459,11 +612,11 @@ class Lifecycle:
                     if meta.get('backend') == 'native-image':
                         native_access = access
                     repo = access['path']
-                options = {}
+                options = {'pass_fds': (lease_fd,)}
                 if auto_retire:
-                    options = {'pass_fds': (lease_fd,), 'env': {
+                    options['env'] = {
                         **os.environ, 'STALLIONFS_LEASE_FD': str(lease_fd),
-                        'STALLIONFS_LEASE_GENERATION': generation}}
+                        'STALLIONFS_LEASE_GENERATION': generation}
                 result = subprocess.run(command, cwd=repo, stdout=stdout, **options)
         except BaseException as error:
             if native_access is not None:
@@ -495,9 +648,16 @@ class Lifecycle:
                 replace_json(self.root / 'cleanup.json', value)
             return value
 
-    def _no_pending_rollback(self, workspace):
-        if os.path.lexists(self.root / 'journals' / f'{workspace}.json'):
+    def _no_pending_recovery(self, workspace):
+        if entry_exists(self.root / 'journals' / f'{workspace}.json'):
             raise core.StallionError('Pending rollback requires an explicit workspace operation')
+        self._no_pending_restore(workspace)
+        if entry_exists(self.root / 'protected' / f'{workspace}.json'):
+            raise core.StallionError('Existing protection requires explicit restore or purge')
+
+    def _no_pending_restore(self, workspace):
+        if entry_exists(self.root / 'protected' / f'{workspace}.restored'):
+            raise core.StallionError('Pending restore requires an explicit workspace operation')
 
     def _valid_state(self, workspace, path, meta, state, now):
         if (not finite_time(now) or state.get('id') != workspace or state.get('enrolled') is not True or
@@ -530,7 +690,7 @@ class Lifecycle:
             if generation is not None and state.get('generation') != generation:
                 return None
             return eligible(self, path, meta, state, now, observe=observe)
-        self._guard_native_tree(path)
+        self._guard_workspace_transition(path, meta)
         state = core.read_json(self._state(workspace))
         if not self._valid_state(workspace, path, meta, state, now):
             return None
@@ -565,7 +725,7 @@ class Lifecycle:
                 if not self._policy()['enabled']:
                     return
                 with self._workspace_lock(workspace, reconcile=False):
-                    self._no_pending_rollback(workspace)
+                    self._no_pending_recovery(workspace)
                     self._eligible(workspace, time.time(), observe=True, generation=generation)
         except (core.StallionError, OSError, ValueError, TypeError):
             pass  # A later apply can observe the exact still-enrolled session.
@@ -596,7 +756,7 @@ class Lifecycle:
                         result['enabled'] = False
                         return result
                     with self._workspace_lock(workspace, reconcile=False):
-                        self._no_pending_rollback(workspace)
+                        self._no_pending_recovery(workspace)
                         now = time.time()
                         eligible = self._eligible(workspace, now, observe=apply)
                         if eligible is None:
@@ -610,8 +770,6 @@ class Lifecycle:
                         elif apply:
                             with self._retention():
                                 protection = self.root / 'protected' / f'{workspace}.json'
-                                if os.path.lexists(protection):
-                                    raise core.StallionError('Existing protection requires explicit restore or purge')
                                 core.write_json(protection, {'id': workspace, 'object': identity(path),
                                                             'generation': state['generation'], 'retired_at': now})
                                 # Persist protection before a rename can expose the object to GC.
@@ -634,8 +792,9 @@ class Lifecycle:
             return None  # A successful requested operation stays successful if maintenance cannot run.
 
     def retained(self):
-        return {kind: [p.name for p in (self.root / kind).iterdir()]
-                for kind in ('snapshots', 'recovery', 'protected')}
+        with core.lock(self.root / 'locks' / 'retention', shared=True):
+            return {kind: [p.name for p in (self.root / kind).iterdir()]
+                    for kind in ('snapshots', 'recovery', 'protected')}
 
     def _check_purge_journals(self):
         from ._native import check_pending
@@ -651,7 +810,7 @@ class Lifecycle:
                 if (str(stage) != record['stage'] or '..' in stage.parts
                         or stage.parent != self.root / 'staging'
                         or record['candidate'] != str(candidate)
-                        or record['final'] != str(final) or os.path.lexists(final)):
+                        or record['final'] != str(final) or entry_exists(final)):
                     raise core.StallionError('Native creation locations are uncertain')
                 core.private_directory(stage)
                 core.private_directory(candidate)
@@ -675,37 +834,50 @@ class Lifecycle:
         try:
             with bounded, core.lock(self.root / '.lock'), workspace_lock, core.lock(self.root / 'locks' / 'retention'):
                 if kind == 'trash':
+                    self._no_pending_restore(value)
                     journal = self.root / 'journals' / (value + '.json')
-                    pending = core.read_json(journal) if os.path.lexists(journal) else {}
+                    pending = core.read_json(journal) if entry_exists(journal) else {}
                     state_path = self._state(value)
-                    state = core.read_json(state_path) if os.path.lexists(state_path) else {}
-                    metadata = core.read_json(path / 'meta.json') if os.path.lexists(path) else {}
+                    state = core.read_json(state_path) if entry_exists(state_path) else {}
+                    metadata = core.read_json(path / 'meta.json') if entry_exists(path) else {}
                     if (metadata.get('backend') == 'native-image'
                             or pending.get('operation') in ('native-purge', 'native-retire', 'native-return')
                             or state.get('operation') == 'native-purge-complete'):
                         from ._native_purge import purge_locked
                         native_result[0] = purge_locked(self, value, yes=yes)
                         return native_result[0]
-                    self._reconcile(value)
-                if not os.path.lexists(path):
+                    if entry_exists(path):
+                        if metadata.get('id') != value:
+                            raise core.StallionError(f'Metadata ID mismatch: {path}')
+                        self._restore_evidence(value, path, metadata)
+                    self._reconcile(value, retention_locked=True)
+                if not entry_exists(path):
                     raise core.StallionError('Retained object not found: ' + value)
                 core.private_directory(path)
                 self._guard_native_tree(path)
                 self._check_purge_journals()
                 self._no_mounts(path)
                 image = path / 'workspace.sparseimage'
-                if os.path.lexists(image):
+                if entry_exists(image):
                     from . import images
                     if images.mounted(image) is not None:
                         raise core.StallionError('Retained image is still attached')
                 if yes:
+                    if kind == 'trash':
+                        # Even an absent completion may have an outstanding unlink.
+                        core.sync_directory(self.root / 'protected')
                     with self.staging() as stage:
-                        if kind == 'trash':
-                            protection = self.root / 'protected' / f'{value}.json'
-                            if os.path.lexists(protection):
-                                protection.unlink()
                         expired = stage / 'expired'
                         path.rename(expired)
+                        if kind == 'trash':
+                            protection = self.root / 'protected' / f'{value}.json'
+                            if entry_exists(protection):
+                                # Keep GC protection until the relocation can survive restart.
+                                core.sync_directory(stage)
+                                core.sync_directory(stage.parent)
+                                core.sync_directory(path.parent)
+                                protection.unlink()
+                                core.sync_directory(protection.parent)
                         core.remove_tree(expired)
                         stage.rmdir()
                 return {'deleted' if yes else 'would_delete': str(path)}
