@@ -228,6 +228,45 @@ def workspace(executable, directory, case, reference, database):
     return row
 
 
+def work_bounds(case, reference, candidate, corpus):
+    """Per-pair structural limits. Wall time, CPU and RSS remain measurements."""
+    limits = {'read_bytes': reference['read_bytes'], 'write_bytes': reference['write_bytes'],
+              'growth': reference['growth']}
+    if case == 'sequential':
+        limits['reads'] = reference['reads'] // 4
+    elif case == 'resave':
+        limits.update(growth=8 * 4096, write_bytes=9 * 4096)
+    elif case == 'update':
+        limits['growth'] = reference['growth'] // 4
+    elif case in IMPORT_CASES:
+        # Each source pass enumerates each name and both dot entries per directory.
+        directories = {'wide': 1, 'resource_fork': 1, 'sparse_import': 1, 'allocated': 1,
+                       'vendored': 65}.get(case, corpus['entries'] - corpus['files'] + 1)
+        count = candidate['units'] - 1 + 2 * directories
+        if (candidate['inventory_dirents'], candidate['directory_entries']) != (count, 3 * count):
+            raise ValueError(f'{case} unexpected enumeration work')
+        limits['scratch_bytes'] = reference['scratch_bytes']
+        divisor = {'checkout': 2, 'mixed': 2, 'wide': 6, 'vendored': 10, 'allocated': 12}.get(case)
+        if divisor:
+            limits['growth'] //= divisor
+            limits['write_bytes'] //= divisor
+        if case == 'sparse_import':
+            limits['read_bytes'] = (2 << 20) + 32 * candidate['source_data_bytes']
+        if case == 'resource_fork':
+            # Four complete value passes. Include one one-byte capability probe per pass.
+            size = candidate['fork_bytes']
+            calls = 4 * ((size + 65535) // 65536 + 1)
+            limits.update(xattr_reads=calls, xattr_bytes=4 * size + 4, xattr_value_peak=65536)
+            if candidate['xattr_bytes'] < 4 * size or candidate['xattr_value_peak'] <= 0:
+                raise ValueError('incomplete resource-fork measurement')
+            # Each bounded scratch write replaces one whole-value transfer per pass.
+            limits['writes'] = reference['writes'] + (size + 65535) // 65536
+    for metric, limit in limits.items():
+        if not 0 <= candidate[metric] <= limit:
+            raise ValueError(f'{case} {metric}={candidate[metric]} exceeds {limit}')
+
+
+
 def compare(reference, scratch, repeats, suite):
     roots = {'reference': reference, 'candidate': CANDIDATE}
     commits = {k: run('git', 'rev-parse', 'HEAD', cwd=v) for k, v in roots.items()}
@@ -236,7 +275,7 @@ def compare(reference, scratch, repeats, suite):
     for path in roots.values():
         if run('git', 'status', '--porcelain', '--untracked-files=no', cwd=path):
             raise ValueError('modified tracked sources')
-    report = {'schema': 1, 'commits': commits, 'compiler': run('clang', '--version').splitlines()[0],
+    report = {'schema': 2, 'commits': commits, 'compiler': run('clang', '--version').splitlines()[0],
               'flags': FLAGS, 'os': platform.mac_ver()[0], 'arch': platform.machine(),
               'sqlite': sqlite3.sqlite_version, 'repeats': repeats, 'warmup_pairs': 1, 'cases': {}}
     for role, root in roots.items():
@@ -253,10 +292,12 @@ def compare(reference, scratch, repeats, suite):
                 image = Path(tmp) / 'image'
                 shutil.copyfile(seed / 'image', image)
                 image.chmod(0o600)
-                bad = subprocess.run([scratch / role, tmp, 'wrong-random-byte', tree, db, db],
-                                     capture_output=True, timeout=150)
-                if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', b'random read oracle mismatch\n'):
-                    raise ValueError(f'{role} did not reject incorrect random data')
+                for kind in ('random', 'sequential', 'sparse'):
+                    bad = subprocess.run([scratch / role, tmp, f'wrong-{kind}', tree, db, db],
+                                         capture_output=True, timeout=150)
+                    expected = f'{kind} read oracle mismatch\n'.encode()
+                    if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
+                        raise ValueError(f'{role} did not reject incorrect {kind} data')
     cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
              'storage': ('vendored', 'allocated'),
              'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
@@ -283,6 +324,7 @@ def compare(reference, scratch, repeats, suite):
             for metric in ('units', 'logical_bytes', 'source_data_bytes', 'fork_bytes'):
                 if pair['reference'].get(metric) != pair['candidate'].get(metric):
                     raise ValueError(f'work mismatch for {metric}')
+            work_bounds(case, pair['reference'], pair['candidate'], report['corpus'])
             if rep:
                 pairs.append(pair)
         summary = summarize(pairs)

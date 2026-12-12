@@ -2771,6 +2771,7 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source, pr
     uint8_t bytes[65536];
     uint64_t next = 0;
     while (left) {
+        if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
         uint64_t at = 0; size_t length = 0;
         if (source->data(source->context, &at, bytes, sizeof(bytes), &length)) return SFS_INCOMPLETE;
         if (!length || length > sizeof(bytes) || at < next || at % CELL || at >= n->e.size ||
@@ -2865,10 +2866,11 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
     if (!e && !reserve_cells(h, remaining)) e = SFS_LIMIT;
     load_files *copies = !e && count > 2 ? calloc(1, sizeof(*copies)) : NULL;
     reference blank = {0};
-    key previous = {0}; int error = 0;
+    key previous = {0}; int error = 0, input_error = 0;
     sfs_timestamp now = {0};
     enum sfs_phase phase = SFS_PHASE_RECORDS;
     for (sfs_inode id = 2; !e && id < ns.next_inode; ++id) {
+        if (source->cancelled && source->cancelled(source->context)) { e = SFS_INCOMPLETE; break; }
         sfs_load_entry input = {0};
         if (source->entry(source->context, id, &input)) { e = SFS_INCOMPLETE; break; }
         if (!input.parent || input.parent >= id || !valid_name(input.name, input.length) ||
@@ -2877,13 +2879,15 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
             (input.kind == SFS_DIRECTORY && input.size) || input.blocks > dense_count(input.size)) {
             e = SFS_INVALID; break;
         }
-        if (input.size > SFS_FILE_MAX) { h->limit_reason = SFS_LIMIT_FILE_SIZE; e = SFS_LIMIT; break; }
+        if (input.kind == SFS_FILE && input.size > SFS_FILE_MAX) {
+            h->limit_reason = SFS_LIMIT_FILE_SIZE; e = SFS_LIMIT; break;
+        }
         key name = name_key(input.parent, input.name, input.length);
         if (keycmp(&previous, &name) >= 0) { e = SFS_INVALID; break; }
         previous = name;
         e = initial_valid(&input.metadata, input.kind);
         if (!e) e = clock_sample(&now, &error);
-        if (e) break;
+        if (e) { input_error = 1; break; }
         node n = {.nlink=1, .attributes=initial_attributes(&input.metadata, now)};
         n.e.inode = id; n.e.parent = input.parent; n.e.kind = input.kind;
         n.e.size = input.size; n.e.name_length = input.length;
@@ -2912,7 +2916,8 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
     if (e == SFS_IO && !error) error = errno;
     free(copies);
     free(builders);
-    if (e == SFS_TIME_UNAVAILABLE) { discard(h); return result(h, e, SFS_PHASE_NONE, error, out); }
+    /* Unsupported caller flags are independent of the stored format. */
+    if (input_error) { discard(h); return result(h, e, SFS_PHASE_NONE, error, out); }
     if (e) return mutation_failure(h, e, phase, error, 1, out);
     h->staged.ns = ns;
     return result(h, SFS_OK, SFS_PHASE_NONE, 0, out);

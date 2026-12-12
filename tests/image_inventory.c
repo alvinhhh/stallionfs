@@ -1,4 +1,5 @@
 /* Check native producer work bounds independently of runner timing. */
+#undef clock_gettime
 #include <assert.h>
 #include <dirent.h>
 #include <errno.h>
@@ -8,10 +9,22 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include "../stallionfs/_native_import.h"
 
+static int fail_clock;
+int sfs_inventory_clock(clockid_t clock, struct timespec *value) {
+    if (fail_clock && clock == CLOCK_REALTIME) {
+        fail_clock = 0;
+        errno = ENXIO;
+        return -1;
+    }
+    return clock_gettime(clock, value);
+}
+
 static size_t visits, inventory_reads, fault_at;
+static int path_fault = -1;
 static uint64_t inventory_bytes;
 enum { MAP_REAL, MAP_DROP, MAP_MOVE, MAP_INNER, MAP_EXTRA };
 static int map_fault;
@@ -47,7 +60,15 @@ static struct dirent *count_readdir(DIR *dir) {
 static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
     inventory_reads++;
     inventory_bytes += size;
-    return pread(fd, p, size, offset);
+    ssize_t n = pread(fd, p, size, offset);
+    if (fd == path_fault && n > 0) memset(p, 0, (size_t)n);
+    return n;
+}
+static unsigned restore_calls, stop_restore;
+static enum sfs_status restore_metadata(sfs_image *h, sfs_inode id,
+                                        const sfs_metadata_update *u, sfs_result *out) {
+    if (++restore_calls == stop_restore) fail_clock = 1;
+    return sfs_image_set_metadata(h, id, u, out);
 }
 static int no_pool;
 static void *inventory_malloc(size_t n) {
@@ -59,7 +80,9 @@ static void *inventory_malloc(size_t n) {
 #define pread count_pread
 #define sfs_image_next_mapped_block query_map
 #define sfs_image_seek_region query_region
+#define sfs_image_set_metadata restore_metadata
 #include "../stallionfs/_native_import.c"
+#undef sfs_image_set_metadata
 #undef sfs_image_seek_region
 #undef sfs_image_next_mapped_block
 #undef pread
@@ -159,10 +182,11 @@ static void check_deep_reopen(void) {
     assert(!mkdir("deep", 0700));
     int fd = open("deep", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     int scratch = open("path.tmp", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
-    assert(fd >= 0 && scratch >= 0);
+    int names = open("ancestors.tmp", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    assert(fd >= 0 && scratch >= 0 && names >= 0);
     sfs_import_options opts = {0};
     sfs_import_report report = {0};
-    importer c = {.options=&opts, .report=&report, .root=fd, .inventory=scratch, .count=136};
+    importer c = {.options=&opts, .report=&report, .root=fd, .inventory=scratch, .names=names, .count=385};
     int cur = dup(fd);
     assert(cur >= 0);
     for (uint64_t i = 0; i < c.count; ++i) {
@@ -177,23 +201,28 @@ static void check_deep_reopen(void) {
     }
     struct stat last;
     assert(!fstat(cur, &last) && !close(cur));
-    const unsigned depths[] = {0, 1, 63, 64, 65, 128, 135};
+    const unsigned depths[] = {0, 1, 63, 64, 65, 127, 128, 129, 135, 256, 257, 384};
     for (size_t j = 0; j < sizeof(depths)/sizeof(*depths); ++j) {
         unsigned depth = depths[j];
         inventory_reads = 0;
         cur = open_record(&c, depth);
-        assert(cur >= 0 && inventory_reads <= 4 * depth + 1);
+        unsigned segments = depth ? (depth - 1) / 128 : 0;
+        assert(cur >= 0 && inventory_reads == (depth ? 2*depth + segments : 1));
+        assert(c.directory_scratch == segments * 128 * sizeof(uint64_t));
         record r;
         assert(!get_record(&c, depth, &r) && !check_fd(&c, cur, &r));
-        if (depth == 135) assert(stable_stat(&r.captured, &last));
+        if (depth == 384) assert(stable_stat(&r.captured, &last));
         assert(!close(cur));
     }
+    path_fault = names;
+    assert(open_record(&c, 384) < 0 && report.reason && !strcmp(report.reason, "source-changed"));
+    path_fault = -1; report = (sfs_import_report){0};
     record bad;
     assert(!get_record(&c, 65, &bad));
     bad.parent = 65;
     assert(!put_record(&c, 65, &bad) && open_record(&c, 135) < 0);
     assert(report.reason && !strcmp(report.reason, "source-changed"));
-    assert(!close(scratch) && !close(fd));
+    assert(!close(scratch) && !close(names) && !close(fd));
 }
 static void sparse_files(int fd) {
     int f = openat(fd, "islands", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
@@ -244,6 +273,46 @@ static void check_sparse(importer *c, const char *destination) {
     assert(verify_file(c, fd, &file, referenced) < 0);
     assert(c->report->reason && !strcmp(c->report->reason, "source-changed"));
     assert(sfs_image_close(c->image, &result) == SFS_OK && !close(c->ranges) && !close(fd));
+}
+static void check_restore_failure(void) {
+    for (unsigned pass = 1; pass <= 2; ++pass) {
+        const char *stage = pass == 1 ? "between-groups" : "final-group";
+        assert(!mkdir(stage, 0700) && !chdir(stage));
+        assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
+        int fd = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        assert(fd >= 0 && !mkdirat(fd, "d", 0700));
+        file_at(fd, "a");
+        assert(!linkat(fd, "a", fd, "b", 0) && !linkat(fd, "a", fd, "d/alias", 0));
+        file_at(fd, "d/z");
+        assert(!close(fd));
+        char source[PATH_MAX], destination[PATH_MAX];
+        assert(realpath("input/repo", source) && realpath("owned", destination));
+        struct stat s, d;
+        assert(!stat(source, &s) && !stat(destination, &d));
+        int calls = 0;
+        sfs_import_options opts = {
+            .source=source, .destination=destination, .capacity=UINT64_C(64) << 20,
+            .source_identity={(uint64_t)s.st_dev, (uint64_t)s.st_ino},
+            .destination_identity={(uint64_t)d.st_dev, (uint64_t)d.st_ino},
+            .before_create=before_create, .context=&calls
+        };
+        sfs_import_report report;
+        restore_calls = 0; stop_restore = pass;
+        sfs_native_import(&opts, &report);
+        stop_restore = 0;
+        assert(calls == 1 && !fail_clock && restore_calls == pass);
+        assert(report.reason && !strcmp(report.reason, "core") && !report.cleanup_error);
+        assert(report.failed_record == (pass == 1 ? 0u : 3u) && report.failure_path_length == 1);
+        assert(report.failure_path && !strcmp(report.failure_path, pass == 1 ? "." : "d"));
+        free(report.failure_path);
+        assert(report.original.status == SFS_TIME_UNAVAILABLE && report.original.system_errno == ENXIO);
+        assert(report.original.transaction_active && !report.import_committed && !report.candidate_complete);
+        assert(report.abort_attempted && report.abort.status == SFS_OK && !report.abort.transaction_active);
+        assert(report.close_attempted && report.close.status == SFS_OK && !report.reopen_attempted);
+        sfs_image *h = NULL; sfs_result r;
+        assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == 1);
+        assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
+    }
 }
 static void complete_import(void) {
     assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
@@ -310,10 +379,12 @@ static void complete_import(void) {
     assert(!close(inventory_fd));
 }
 enum run_fault { GOOD, UNORDERED, REPEAT, FORWARD, NON_DIRECTORY, BAD_RUN, BAD_EOF,
-                 DUPLICATE_BLOCK, NUL_TARGET, EMPTY_TARGET, LONG_TARGET, LINK_HOLE, STOP_DATA, STOP_ENTRY, STOP_FINISH, STOP_CHECK };
-typedef struct { enum run_fault fault; unsigned chunk; } stream_input;
+                 DUPLICATE_BLOCK, NUL_TARGET, EMPTY_TARGET, LONG_TARGET, LINK_HOLE,
+                 STOP_DATA, STOP_ENTRY, STOP_FINISH, STOP_EARLY, STOP_CHUNK, STOP_CHECK };
+typedef struct { enum run_fault fault; unsigned chunk, entries, finished; } stream_input;
 static int stream_entry(void *context, sfs_inode id, sfs_load_entry *e) {
     stream_input *input = context;
+    input->entries++;
     int dir = id == 2 && input->fault != NON_DIRECTORY;
     e->kind = dir ? SFS_DIRECTORY : SFS_FILE;
     e->metadata.mode = dir ? S_IFDIR|0700 : S_IFREG|0600;
@@ -356,8 +427,16 @@ static int stream_data(void *context, uint64_t *at, uint8_t *bytes, size_t capac
     }
     return 0;
 }
-static int stream_finish(void *context) { return ((stream_input *)context)->fault == STOP_FINISH; }
-static int stream_cancelled(void *context) { return ((stream_input *)context)->fault == STOP_CHECK; }
+static int stream_finish(void *context) {
+    stream_input *input = context;
+    input->finished++;
+    return input->fault == STOP_FINISH;
+}
+static int stream_cancelled(void *context) {
+    stream_input *input = context;
+    return input->fault == STOP_EARLY || (input->fault == STOP_CHUNK && input->chunk == 1) ||
+           (input->fault == STOP_CHECK && input->finished == 14);
+}
 static int fail_second_cell(void *context, size_t pos, uint8_t *data, size_t length) {
     size_t *calls = context;
     assert(pos == *calls * CELL && length == CELL);
@@ -423,6 +502,9 @@ static void check_sorted_stream(void) {
         if (fault) {
             assert(code == (fault >= STOP_DATA ? SFS_INCOMPLETE : SFS_INVALID));
             assert(!r.transaction_active && !r.poisoned);
+            if (fault == STOP_EARLY) assert(!input.entries && !input.chunk && r.physical_end == r.committed_end);
+            if (fault == STOP_CHUNK) assert(input.entries == 2 && input.chunk == 1 && input.finished == 1);
+            if (fault == STOP_CHECK) assert(input.finished == 14 && r.physical_end > r.committed_end);
         } else {
             assert(code == SFS_OK && r.transaction_active);
             assert(sfs_image_load_sorted(h, 1, &source, &r) == SFS_STATE);
@@ -464,12 +546,14 @@ static void check_sorted_stream(void) {
         assert(sfs_image_close(h, &r) == SFS_OK);
     }
 }
-typedef struct { unsigned id, reads, finished, interrupt; } copy_input;
+typedef struct { unsigned id, reads, finished, interrupt, flags_at, clock_at; } copy_input;
 static int copy_entry(void *context, sfs_inode id, sfs_load_entry *e) {
     copy_input *input = context;
     input->id = (unsigned)id;
     e->parent = 1; e->length = 1; e->name[0] = (uint8_t)('a' + id - 2);
     e->kind = SFS_FILE; e->metadata.mode = S_IFREG|0600;
+    if (id == input->flags_at) e->metadata.flags = 2;
+    if (id == input->clock_at) fail_clock = 1;
     e->size = id == 6 ? CELL+9 : 65536;
     e->blocks = (e->size+CELL-1) / CELL;
     return 0;
@@ -510,6 +594,36 @@ static void check_copy_bytes(sfs_image *h, sfs_view view, int changed) {
         if (id == 6) assert(bytes[n] == 0xcc);
     }
 }
+static void check_stream_input(void) {
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    for (int pass = 0; pass < 3; ++pass) {
+        const char *name = pass == 0 ? "bad-flags" : pass == 1 ? "late-flags" : "late-clock";
+        copy_input input = {.flags_at=pass == 0 ? 2 : pass == 1 ? 3 : 0, .clock_at=pass == 2 ? 3 : 0};
+        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL};
+        sfs_image *h = NULL;
+        sfs_result r;
+        assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+        uint64_t selected = r.physical_end, tail = selected + (pass ? 17*CELL : 0);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        enum sfs_status status = sfs_image_load_sorted(h, 5, &source, &r);
+        assert(status == (pass == 2 ? SFS_TIME_UNAVAILABLE : SFS_UNSUPPORTED));
+        assert(r.status == status && r.phase == SFS_PHASE_NONE && r.system_errno == (pass == 2 ? ENXIO : 0));
+        assert(!fail_clock && !r.poisoned && !r.transaction_active && !r.fence_attempted);
+        assert(input.finished == (pass ? 1u : 0u));
+        assert(r.generation == 1 && r.committed_end == selected && r.physical_end == tail);
+        assert(sfs_image_commit(h, &r) == SFS_STATE);
+        sfs_entry entry;
+        assert(sfs_image_lookup(h, 0, 1, "a", 1, &entry, &r) == SFS_NOT_FOUND);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        assert(sfs_image_abort(h, &r) == SFS_OK);
+        assert(sfs_image_close(h, &r) == SFS_OK);
+        assert(sfs_image_open_readonly(directory, name, &h, &r) == SFS_OK);
+        assert(r.generation == 1 && r.committed_end == selected && r.physical_end == tail);
+        assert(sfs_image_close(h, &r) == SFS_OK);
+    }
+}
 static void check_copies(void) {
     sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
     char directory[PATH_MAX];
@@ -530,9 +644,18 @@ static void check_copies(void) {
         if (pass < 2) {
             assert(code == (pass ? SFS_LIMIT : SFS_INCOMPLETE));
             assert(!r.transaction_active && !r.poisoned);
+            uint64_t selected = end - 41*CELL;
+            uint64_t tail = selected + (pass ? 36 : 17)*CELL;
+            assert(r.generation == 1 && r.committed_end == selected && r.physical_end == tail);
+            if (pass) assert(r.phase == SFS_PHASE_ADMISSION && !r.system_errno &&
+                             r.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
             if (!pass) assert(input.reads == 2 && input.finished == 2);
+            assert(sfs_image_commit(h, &r) == SFS_STATE);
             assert(sfs_image_close(h, &r) == SFS_OK);
             assert(sfs_image_open_readonly(directory, name, &h, &r) == SFS_OK && r.generation == 1);
+            assert(r.committed_end == selected && r.physical_end == tail);
+            sfs_entry entry;
+            assert(sfs_image_lookup(h, 0, 1, "a", 1, &entry, &r) == SFS_NOT_FOUND);
         } else {
             assert(code == SFS_OK && input.reads == 5 && input.finished == 5);
             assert(sfs_image_commit(h, &r) == SFS_OK && r.physical_end == end);
@@ -615,11 +738,13 @@ int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
     check_runs();
     check_deep_reopen();
+    check_restore_failure();
     complete_import();
     check_sorted_stream();
     check_fork();
     check_dirty_span();
     check_copies();
+    check_stream_input();
     puts("PASS inventory");
     return 0;
 }

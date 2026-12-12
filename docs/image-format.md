@@ -233,7 +233,8 @@ restorations. Legacy add also works on 0.3/0.4/0.5/0.6: fresh files use type+060
 type+0700, actual effective process UID/GID and flags 0. These defaults are not
 preserved source attributes or native permission-inheritance policy.
 
-One validated `CLOCK_REALTIME` sample supplies each effectful 0.3/0.4/0.5/0.6 operation before
+One validated `CLOCK_REALTIME` sample supplies each effectful single edit in
+0.3/0.4/0.5/0.6 before
 any required pending-batch seal or image append. Explicit create samples before
 exclusive image creation. All four fresh times default to that sample; selected
 restorations replace only birth/access/modification. Source ctime is not
@@ -808,13 +809,24 @@ that allowance. Metadata edits use their checked heights and known key edits;
 input and height checks occur before a required old-batch seal. Publication space
 is reserved once and cannot be consumed by earlier appends.
 
-Admission/cap `SFS_LIMIT` returns admission phase with errno 0, discards the whole
-staged transaction, and appends nothing for the rejected call, including no old
-batch seal. Earlier tails remain charged. Invalid arguments and early allocation
+For single edits, admission/cap `SFS_LIMIT` returns admission phase with errno
+0, discards the whole staged transaction, and appends nothing for the rejected
+call, including no old batch seal. Earlier tails remain charged. Invalid arguments and early allocation
 failure can retain unchanged prior staging; late failure after append/sealing
 starts discards the whole transaction. After non-I/O discard, commit returns
 `SFS_STATE`. I/O or integrity failure poisons the handle, and readiness returns
 `SFS_POISONED` before transaction-state errors. Close/reopen is required.
+
+The private fresh-image loader `sfs_image_load_sorted` accepts a stream of
+edits. It reserves the namespace, root and two namespace indexes up front,
+then the extent index and newly required RAW cells as each data run arrives.
+An admission failure can leave an uncommitted tail from earlier runs in
+that call. The loader also validates caller metadata and samples the clock
+before each entry. An unsupported flag or failed clock sample is nonpoisoning
+and reports phase NONE, even after earlier entries have appended cells.
+All three refusals discard staging, report both ends, and leave generation
+one selected on reopen. Restart the import on a new image. Individual file
+writes and their dirty batches keep the single-edit admission rule.
 
 Growth allocates no holes. Before extending a file, a lower-bound check against
 its old EOF rejects an extent at or beyond the first invalid block, including an
@@ -1024,10 +1036,17 @@ The importer sorts up to 256 names in a 64 KiB page. A shared, optional
 192 KiB pool can hold up to 4,096 names and 160 KiB of actual name bytes
 including terminators. If either bound is exceeded or the allocation fails,
 the same enumeration continues with external merges in the private name
-scratch file, with two 256-byte slots per name at peak. The reported scratch bound includes
-the larger of directory sort space and xattr name space. The two comparisons
+scratch file, with two 256-byte slots per name at peak. The two comparisons
 match each ordered name, identity and image inode, including aliases. A link
 component is looked up within its recorded parent's interval.
+
+For a source reopen at depth D, the importer walks the inventory up once,
+then opens and checks each component going down. For D greater than zero
+it reads 2D inventory records, including the root. A 128-index stack spills
+full segments to the private name scratch file as needed, one KiB per
+additional group of up to 128 levels. Path reopening, directory sorting
+and xattr enumeration use this file at separate times. The scratch
+estimate includes the largest of these three uses.
 
 The first occurrence of each file, directory and symlink in the inventory
 is already ordered by assigned inode and (parent inode, name). The fresh
@@ -1093,7 +1112,8 @@ It compares each window with the retained bytes before staging its image cells
 and checks the length again after each pass. A short read or changed byte
 stops the import. Other attributes and hosts without positioned reads use
 one complete value allocation at a time. `xattr_memory_high_water` counts
-the largest allocation for a source value. It excludes comparison buffers,
+the largest logical source buffer capacity. An empty value counts as zero
+and uses a one-byte allocation. The counter excludes comparison buffers,
 the image cache and the scratch mapping for Darwin's complete xattr-name
 list. There is no fixed tree-entry or xattr-value refusal threshold.
 Allocation, address-space, disk-capacity and core transaction failures retain

@@ -371,7 +371,11 @@ enum sfs_status sfs_image_begin(sfs_image *, sfs_result *);
  * of mapped blocks, with a short block allowed only at EOF. Symlink data is a
  * single nonempty target without embedded NUL bytes. No callbacks may
  * reenter the handle. The caller owns all source cleanup, commit and FULL
- * verification. A failed load never installs a partial namespace. */
+ * verification. Admission is incremental by run. A failed load (including
+ * a late SFS_LIMIT) never installs a partial namespace but can leave an
+ * uncommitted tail. Restart on a new image, never reuse that candidate.
+ * Cancellation is checked before each entry and data run and while
+ * validating the finished namespace. */
 typedef struct {
     sfs_inode parent;
     enum sfs_kind kind;

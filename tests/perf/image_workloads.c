@@ -72,6 +72,8 @@ static sfs_inode add(sfs_inode parent, const char *name, int directory) {
 static sfs_inode lookup(sfs_inode parent, const char *name) {
     sfs_entry entry;
     OK(sfs_image_lookup(image, 0, parent, name, strlen(name), &entry, &result));
+    CHECK(entry.parent == parent && entry.name_length == strlen(name) &&
+          !memcmp(entry.name, name, entry.name_length));
     return entry.inode;
 }
 static void put(sfs_inode id, const uint8_t *data, size_t length) {
@@ -241,8 +243,12 @@ int main(int argc, char **argv) {
     size_t size;
     uint8_t *db = NULL;
     uint8_t trace[CC_SHA256_DIGEST_LENGTH];
-    int inject = !strcmp(op, "wrong-random-byte");
-    int random_reads = inject || !strcmp(op, "random");
+    int inject = !strncmp(op, "wrong-", 6);
+    if (inject) op += 6;
+    int random_reads = !strcmp(op, "random");
+    int sequential = !strcmp(op, "sequential"), sparse = !strcmp(op, "sparse");
+    int mismatch = 0;
+    static uint8_t first[CHUNK], middle[CHUNK], last[CHUNK];
     int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");
     if (!strcmp(op, "seed")) {
         db = load(argv[4], &size);
@@ -251,14 +257,20 @@ int main(int argc, char **argv) {
         return 0;
     }
     if (change) db = load(argv[5], &size);
+    else if (sequential) db = load(argv[4], &size);
     else {
         struct stat st;
         CHECK(stat(argv[4], &st) == 0 && st.st_size > 0);
         size = (size_t)st.st_size;
     }
+    if (sparse) {
+        FILE *f = fopen(argv[4], "rb");
+        CHECK(f && fread(first, 1, BLOCK, f) == BLOCK && fclose(f) == 0);
+        memcpy(last + CHUNK - BLOCK, first, BLOCK);
+    }
     CHECK(size % BLOCK == 0);
     OK(sfs_image_open(argv[1], "image", &image, &result));
-    int tree = !strcmp(op, "tree"), sparse = !strcmp(op, "sparse");
+    int tree = !strcmp(op, "tree");
     if (tree) manifest(argv[3], 0);
     const char *name = sparse ? "disk.sparse" : !strcmp(op, "export") ? "export.sqlite" : "workload.sqlite";
     sfs_inode id = tree ? 0 : lookup(1, name);
@@ -281,12 +293,17 @@ int main(int argc, char **argv) {
         units = 20 * entries;
     } else if (random_reads) {
         units = random_trace(id, size, NULL, inject, trace);
-    } else if (sparse || !strcmp(op, "sequential")) {
+    } else if (sparse || sequential) {
+        /* Both roles include an exact comparison of every warmed read.
+         * The sequential case includes the resident SQLite oracle in RSS. */
         size_t end = sparse ? SPAN : size;
         for (unsigned repeat = 0; repeat < (sparse ? 4u : 8u); ++repeat)
             for (size_t pos = 0; pos < end; pos += CHUNK) {
                 size_t n = end - pos < CHUNK ? end - pos : CHUNK;
                 get(id, 0, pos, n);
+                if (inject && repeat == 2 && pos == CHUNK) buffer[n-1] ^= 1;
+                const uint8_t *expected = sparse ? (pos == 0 ? first : pos+n == end ? last : middle) : db+pos;
+                mismatch |= memcmp(buffer, expected, n) != 0;
                 units += n;
             }
     } else {
@@ -298,6 +315,11 @@ int main(int argc, char **argv) {
     CHECK(getrusage(RUSAGE_SELF, &stop) == 0 && stat(path, &after) == 0);
     uint64_t rd = bytes_in, wr = bytes_out, nr = reads, nw = writes;
     OK(sfs_image_close(image, &result));
+    if (mismatch) {
+        fprintf(stderr, "%s read oracle mismatch\n", op);
+        free(db);
+        return 2;
+    }
 
     /* Verify the persisted result in a fresh handle, outside the measured interval. */
     OK(sfs_image_open(argv[1], "image", &image, &result));
@@ -319,6 +341,8 @@ int main(int argc, char **argv) {
             CHECK(random_trace(id, size, db, 0, oracle) == units);
             if (memcmp(trace, oracle, sizeof(oracle))) {
                 fprintf(stderr, "random read oracle mismatch\n");
+                free(db);
+                OK(sfs_image_close(image, &result));
                 return 2;
             }
         }
@@ -329,6 +353,17 @@ int main(int argc, char **argv) {
             sfs_view snap;
             OK(sfs_image_snapshot_view(image, "original", 8, &snap, &result));
             compare(lookup(1, "workload.sqlite"), snap, db, size);
+            if (!strcmp(op, "export")) {
+                sfs_entry old;
+                sfs_metadata_entry meta;
+                OK(sfs_image_lookup(image, snap, 1, name, strlen(name), &old, &result));
+                CHECK(old.inode == id && old.kind == SFS_FILE && old.size == 0);
+                OK(sfs_image_stat_metadata(image, snap, id, &meta, &result));
+                CHECK(!meta.entry.size && !meta.referenced_data_bytes);
+                size_t n;
+                OK(sfs_image_read(image, snap, id, 0, buffer, sizeof(buffer), &n, &result));
+                CHECK(n == 0);
+            }
             verify();
         }
     }

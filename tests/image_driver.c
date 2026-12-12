@@ -2743,7 +2743,43 @@ static void symlink_versions(void) {
     f = indexed_fixture_version(2, 1, 0, 4); put32(f.p + 12, 3); put32(f.p + CELL + 12, 3); slot_hash(f.p); slot_hash(f.p + CELL); fixture_save(&f);
     reset("", 0); h = NULL; assert(sfs_image_open(root, "image", &h, &r) != SFS_OK && !h); image_unwritten(); retain(1306);
 }
+static int limited_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
+    assert(id == 2);
+    entry->kind = *(enum sfs_kind *)context;
+    entry->metadata = entry->kind == SFS_FILE ? metadata_input(SFS_FILE) : symlink_input();
+    entry->name[0] = 'x'; entry->length = 1; entry->parent = 1;
+    entry->size = 65; entry->blocks = 1;
+    return 0;
+}
+static int limited_data(void *context, uint64_t *at, uint8_t *data, size_t capacity, size_t *n) {
+    assert(*(enum sfs_kind *)context == SFS_SYMLINK && capacity >= 65);
+    *at = 0; *n = 65;
+    memset(data, 'y', *n);
+    return 0;
+}
+static int limited_finish(void *context) { return *(enum sfs_kind *)context != SFS_SYMLINK; }
+static void sorted_symlink_limit(void) {
+    sfs_image *h = NULL;
+    sfs_result r;
+    sfs_metadata_initial dir = metadata_input(SFS_DIRECTORY);
+    reset("", 0); metadata_clock(400);
+    OK(sfs_image_create_metadata_version(root, "image", TEST_CAPACITY, 6, &dir, &h, &r));
+    enum sfs_kind kind = SFS_FILE;
+    sfs_load_source source = {&kind, limited_entry, limited_data, limited_finish, NULL};
+    OK(sfs_image_begin(h, &r));
+    assert(sfs_image_load_sorted(h, 1, &source, &r) == SFS_LIMIT);
+    assert(r.limit_reason == SFS_LIMIT_FILE_SIZE && !r.transaction_active && r.physical_end == r.committed_end);
+    kind = SFS_SYMLINK;
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_load_sorted(h, 1, &source, &r));
+    metadata_commit(h); close_image(h);
+    open_image(&h);
+    unsigned char bytes[65]; memset(bytes, 'y', sizeof(bytes));
+    symlink_expect(h, 0, 2, bytes, sizeof(bytes));
+    symlink_full(h); close_image(h); retain(1307);
+}
 static void symlink_bytes(void) {
+    if (SFS_FILE_MAX == 64) sorted_symlink_limit();
     sfs_image *h; sfs_result r; symlink_create(&h, TEST_CAPACITY); OK(sfs_image_begin(h, &r));
     static const unsigned char opaque[] = {0xFF, '/', '.', '.', '/', 0x80, '/', '.'};
     const char *classes[] = {"x", "missing", "../directory", "/outside/not-present", ".", "..", "a//b/./../c", "target-7"};

@@ -186,37 +186,46 @@ static int open_record(importer *c, uint64_t target) {
     if (fd < 0) { fail(c,"io",errno); return -1; }
     record r;
     if (get_record(c,0,&r) || check_fd(c,fd,&r)) goto failed;
-    uint64_t current=0;
-    while (current != target) {
-        /* Keep the next segment of the path, even for arbitrarily deep
-         * inputs. Ascend once per segment instead of once per component. */
-        enum { SEGMENT = 64 };
-        uint64_t path[SEGMENT], child=target, steps=0;
-        do {
-            if (get_record(c,child,&r)) goto failed;
-            if (r.parent>=child || r.parent<current) { fail(c,"source-changed",ESTALE); goto failed; }
-            path[steps++ % SEGMENT]=child;
-            child=r.parent;
-        } while (child!=current);
-        unsigned count=steps>SEGMENT ? SEGMENT : (unsigned)steps;
-        for (unsigned j=0;j<count;++j) {
-            child=path[--steps % SEGMENT];
-            if (j && get_record(c,child,&r)) goto failed;
-            if (r.parent!=current || (child!=target && !S_ISDIR(r.captured.st_mode))) {
-                fail(c,"source-changed",ESTALE); goto failed;
-            }
-            struct stat named;
-            if (fstatat(fd,r.name,&named,AT_SYMLINK_NOFOLLOW)) { fail(c,"io",errno); goto failed; }
-            if (!stable_stat(&r.captured,&named)) { fail(c,"source-changed",ESTALE); goto failed; }
-            int flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK;
-            flags|=S_ISLNK(r.captured.st_mode) ? O_SYMLINK : O_NOFOLLOW;
-            if (S_ISDIR(r.captured.st_mode)) flags|=O_DIRECTORY;
-            int next=openat(fd,r.name,flags);
-            if (next < 0) { fail(c,"io",errno); goto failed; }
-            int failed=check_fd(c,next,&r);
-            if (close_fd(c,fd)) failed=1;
-            if (failed) { close_fd(c,next); return -1; }
-            fd=next; current=child;
+    /* Push each component once on ascent, then pop in forward path order.
+     * No name enumeration or attribute mapping is active during a reopen.
+     * Borrow their scratch file only for stretches deeper than the stack. */
+    enum { SEGMENT = 128 };
+    uint64_t path[SEGMENT], saved=0, current=0;
+    unsigned used=0;
+    for (uint64_t child=target;child;child=r.parent) {
+        if (used==SEGMENT) {
+            if (transfer(c,c->names,path,sizeof(path),saved,1)) goto failed;
+            saved+=sizeof(path);
+            if (saved>c->directory_scratch) c->directory_scratch=saved;
+            used=0;
+        }
+        if (get_record(c,child,&r)) goto failed;
+        if (r.parent>=child) { fail(c,"source-changed",ESTALE); goto failed; }
+        path[used++]=child;
+    }
+    while (used) {
+        uint64_t child=path[--used];
+        if (current && get_record(c,child,&r)) goto failed;
+        if (child<=current || child>target || r.parent!=current ||
+            (child==target)!=(used==0 && saved==0) || (child!=target && !S_ISDIR(r.captured.st_mode))) {
+            fail(c,"source-changed",ESTALE); goto failed;
+        }
+        struct stat named;
+        if (fstatat(fd,r.name,&named,AT_SYMLINK_NOFOLLOW)) { fail(c,"io",errno); goto failed; }
+        if (!stable_stat(&r.captured,&named)) { fail(c,"source-changed",ESTALE); goto failed; }
+        int flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK;
+        flags|=S_ISLNK(r.captured.st_mode) ? O_SYMLINK : O_NOFOLLOW;
+        if (S_ISDIR(r.captured.st_mode)) flags|=O_DIRECTORY;
+        int next=openat(fd,r.name,flags);
+        if (next < 0) { fail(c,"io",errno); goto failed; }
+        int failed=check_fd(c,next,&r);
+        if (close_fd(c,fd)) failed=1;
+        if (failed) { close_fd(c,next); return -1; }
+        fd=next; current=child;
+        if (!used && saved) {
+            saved-=sizeof(path);
+            if (transfer(c,c->names,path,sizeof(path),saved,0)) goto failed;
+            used=SEGMENT;
         }
     }
     return fd;
@@ -834,10 +843,14 @@ static int populate_ordered(importer *c) {
 }
 /* Linking changes only the parent's restorable modification time. Aliases
  * are contiguous by parent, so restore each affected directory once. */
-static int restore_parent(importer *c,const record *parent) {
+static int restore_parent(importer *c,uint64_t index,const record *parent) {
     sfs_metadata_update update={.fields=SFS_META_MODIFICATION,
         .modification=timestamp(parent->captured.st_mtimespec)};
-    return core(c,sfs_image_set_metadata(c->image,parent->inode,&update,&c->report->original));
+    uint64_t current=c->current;
+    c->current=index;
+    if (core(c,sfs_image_set_metadata(c->image,parent->inode,&update,&c->report->original))) return -1;
+    c->current=current;
+    return 0;
 }
 static int populate_extras(importer *c) {
     if (!c->has_attributes && c->count==c->unique) return 0;
@@ -852,7 +865,7 @@ static int populate_extras(importer *c) {
             if (r.first>=i || r.parent>=i || !r.length || r.length>255)
                 return fail(c,"source-changed",ESTALE);
             if (previous!=r.parent) {
-                if (previous!=NONE && restore_parent(c,&parent)) return -1;
+                if (previous!=NONE && restore_parent(c,previous,&parent)) return -1;
                 if (get_record(c,r.parent,&parent)) return -1;
                 previous=r.parent;
             }
@@ -873,7 +886,7 @@ static int populate_extras(importer *c) {
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
-    return previous==NONE ? 0 : restore_parent(c,&parent);
+    return previous==NONE ? 0 : restore_parent(c,previous,&parent);
 }
 static int populate(importer *c) {
     if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;

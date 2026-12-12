@@ -448,6 +448,7 @@ class ImageCore(unittest.TestCase):
         try:
             executable = self.base / 'inventory'
             command = [*self.common, '-DSFS_IMAGE_DIAGNOSTIC_TESTING=1',
+                       '-Dclock_gettime=sfs_inventory_clock',
                        str(self.source / 'tests/image_inventory.c'),
                        str(self.source / 'filesystem/image.c'), '-o', str(executable)]
             result = _owned_command(command, cwd=None, timeout=60,
