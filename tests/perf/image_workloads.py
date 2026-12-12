@@ -292,7 +292,10 @@ def compare(reference, scratch, repeats, suite):
     for path in roots.values():
         if run('git', 'status', '--porcelain', '--untracked-files=no', cwd=path):
             raise ValueError('modified tracked sources')
-    report = {'schema': 2, 'commits': commits, 'compiler': run('clang', '--version').splitlines()[0],
+    harness = {name: hashlib.sha256(Path(__file__).with_name(name).read_bytes()).hexdigest()
+               for name in ('image_workloads.py', 'image_workloads.c', 'image_io.h')}
+    report = {'schema': 2, 'commits': commits, 'suite': suite, 'harness_sha256': harness,
+              'compiler': run('clang', '--version').splitlines()[0],
               'flags': FLAGS, 'os': platform.mac_ver()[0], 'arch': platform.machine(),
               'sqlite': sqlite3.sqlite_version, 'repeats': repeats, 'warmup_pairs': 1, 'cases': {}}
     for role, root in roots.items():

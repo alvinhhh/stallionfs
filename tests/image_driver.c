@@ -46,11 +46,11 @@ static int competing, cut, model, cut_at, events;
 static struct {
     int enabled, mode, armed, complete, fd, injections, anchor, slot_written, initialization;
     unsigned reads;
-    size_t consumed;
+    size_t consumed, length;
     uint64_t minimum;
     off_t offset;
     sfs_inode *public_out, canary;
-    unsigned char written[CELL];
+    unsigned char written[2 * CELL];
 } append_readback;
 static struct {
     int enabled, target_slot, fd, parent_fd, auxiliary_parent_fd, image_captured, calls[2], caller_unchanged[2], injections;
@@ -196,6 +196,7 @@ static void reset(const char *kind, int nth) {
     fault = kind; target = nth; reads = writes = fulls = syncs = slots = records = locks = closes = hit = events = 0;
     competing = cut = model = 0; tracked_fd = -1; order[0] = 0;
     memset(&append_readback, 0, sizeof(append_readback));
+    append_readback.length = CELL;
     memset(&creation_write, 0, sizeof(creation_write));
     free(durable); durable = NULL; durable_size = 0;
     image_read_bytes = image_read_attempts = image_append_bytes = 0;
@@ -245,12 +246,12 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
     reads++;
     image_read_attempts += n;
     int targeted_readback = append_readback.enabled && append_readback.armed && !append_readback.complete &&
-        fd == append_readback.fd && at >= append_readback.offset && at < append_readback.offset + CELL;
+        fd == append_readback.fd && at >= append_readback.offset && at < append_readback.offset + (off_t)append_readback.length;
     if (targeted_readback) {
         if (append_readback.anchor) assert(fulls == (append_readback.initialization ? 3 : 2) &&
             slots == (append_readback.initialization ? 2 : 1) && fd == locked_fd);
         if (append_readback.initialization) assert(syncs == 1);
-        assert(at == append_readback.offset + (off_t)append_readback.consumed && n == CELL - append_readback.consumed);
+        assert(at == append_readback.offset + (off_t)append_readback.consumed && n == append_readback.length - append_readback.consumed);
         if (append_readback.public_out) assert(*append_readback.public_out == append_readback.canary);
         append_readback.reads++;
         if (!append_readback.injections && append_readback.mode != 1) {
@@ -283,10 +284,10 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
     if (is("read_short") && n > 17) n = 17;
     ssize_t result = pread(fd, p, n, at);
     if (targeted_readback && result > 0) {
-        assert((size_t)result <= CELL - append_readback.consumed &&
+        assert((size_t)result <= append_readback.length - append_readback.consumed &&
                !memcmp(p, append_readback.written + append_readback.consumed, (size_t)result));
         append_readback.consumed += (size_t)result;
-        append_readback.complete = append_readback.consumed == CELL;
+        append_readback.complete = append_readback.consumed == append_readback.length;
     }
     if (result > 0 && is("flip_read") && reads == target) { ((unsigned char *)p)[0] ^= 1; hit++; }
     if (result == 8 * CELL && is("damage_append") && records && !hit) {
@@ -356,7 +357,7 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
     if (cut && slot) stop_at(fd, p, n < 73 ? n : 73, at);
     ssize_t result = pwrite(fd, p, n, at);
     if (append_readback.enabled && !append_readback.armed && !append_readback.slot_written &&
-        slot == append_readback.anchor && n == CELL && result == CELL &&
+        slot == append_readback.anchor && n == append_readback.length && result == (ssize_t)n &&
         (!append_readback.initialization || (uint64_t)at == append_readback.minimum)) {
         int saved = errno;
         assert(!(at % CELL));
@@ -366,7 +367,8 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
         if (append_readback.public_out) assert(*append_readback.public_out == append_readback.canary);
         append_readback.armed = !append_readback.anchor; append_readback.slot_written = append_readback.anchor;
         append_readback.fd = fd; append_readback.offset = at;
-        memcpy(append_readback.written, p, CELL); errno = saved;
+        assert(n <= sizeof(append_readback.written));
+        memcpy(append_readback.written, p, n); errno = saved;
     }
     if (result > 0 && !slot) image_append_bytes += (size_t)result;
     if (result > 0 && cut && !slot && records == 1) stop_at(fd, NULL, 0, 0);
@@ -914,11 +916,11 @@ static void append_readback_io(void) {
     reset("", 0); create(&h); initial_files(h, &a, &b); close_image(h);
     size_t n; unsigned char *baseline = bytes("image", &n); assert(n >= 4 * CELL && !(n % CELL));
     assert(rename("image", "baseline") == 0);
-    const char *operations[] = {"raw", "add", "commit"};
+    const char *operations[] = {"raw", "add", "commit", "raw-pair"};
     const char *modes[] = {"eintr", "short", "eof", "eio"};
     const char added_name[] = "readback-new";
-    unsigned char payload[2 * CELL]; memset(payload, 'N', sizeof(payload));
-    for (unsigned operation = 0; operation < 3; operation++) for (unsigned mode = 0; mode < 4; mode++) {
+    unsigned char payload[2 * CELL]; memset(payload, 'N', CELL); memset(payload + CELL, 'P', CELL);
+    for (unsigned operation = 0; operation < 4; operation++) for (unsigned mode = 0; mode < 4; mode++) {
         save("image", baseline, n); reset("", 0); int before_descriptors = descriptors(); open_image(&h);
         sfs_result prior; OK(sfs_image_verify(h, &generous, &r)); prior = r;
         assert(prior.generation == 2 && prior.committed_end == n && prior.physical_end == n);
@@ -926,15 +928,17 @@ static void append_readback_io(void) {
         sfs_inode output = UINT64_MAX;
         reset("append-readback", 0);
         append_readback.enabled = 1; append_readback.mode = (int)mode; append_readback.minimum = n;
+        size_t length = operation == 3 ? sizeof(payload) : CELL;
+        append_readback.length = length;
         append_readback.canary = output;
         if (operation == 1) append_readback.public_out = &output;
-        enum sfs_status status = operation == 0 ? sfs_image_write(h, a, 0, payload, sizeof(payload), &r) :
+        enum sfs_status status = (operation == 0 || operation == 3) ? sfs_image_write(h, a, 0, payload, length, &r) :
             operation == 1 ? sfs_image_add(h, SFS_ROOT_INODE, added_name, sizeof(added_name) - 1, SFS_FILE, &output, &r) :
                              sfs_image_commit(h, &r);
         sfs_result observed = r;
         assert(append_readback.armed && append_readback.fd == locked_fd && append_readback.offset == (off_t)n && hit);
-        assert(append_readback.reads == (mode == 0 ? 2u : mode == 1 ? (CELL + 16) / 17 : 1u));
-        assert(append_readback.injections == (mode == 1 ? (int)(CELL / 17) : 1));
+        assert(append_readback.reads == (mode == 0 ? 2u : mode == 1 ? (length + 16) / 17 : 1u));
+        assert(append_readback.injections == (mode == 1 ? (int)((length - 1) / 17) : 1));
         char label[80]; assert(snprintf(label, sizeof(label), "append-readback-%s-%s", operations[operation], modes[mode]) < (int)sizeof(label));
         receipt(label, &observed);
         printf("{\"append_readback\":\"%s\",\"operation\":\"%s\",\"mode\":\"%s\",\"armed_after_full_write\":true,\"offset\":%llu,\"reads\":%u,\"injections\":%d,\"bytes\":%zu,\"complete\":%d,\"records\":%d,\"slots\":%d,\"fulls\":%d,\"output_canary\":%s}\n",
@@ -944,7 +948,7 @@ static void append_readback_io(void) {
         fflush(stdout);
         if (mode < 2) {
             ok(status, &observed);
-            assert(append_readback.complete && append_readback.consumed == CELL && !observed.poisoned && !observed.system_errno);
+            assert(append_readback.complete && append_readback.consumed == length && !observed.poisoned && !observed.system_errno);
             if (operation == 1) assert(output != UINT64_MAX && output > b);
             if (operation != 2) {
                 assert(observed.generation == prior.generation && observed.transaction_active && !slots && !fulls &&
@@ -958,10 +962,10 @@ static void append_readback_io(void) {
             assert(status == SFS_IO && observed.status == SFS_IO && observed.phase == SFS_PHASE_RECORDS && observed.system_errno == EIO);
             assert(observed.generation == prior.generation && observed.committed_end == prior.committed_end &&
                    !memcmp(observed.root_digest, prior.root_digest, sizeof(prior.root_digest)));
-            assert(observed.poisoned && !observed.transaction_active && observed.physical_end == n + CELL &&
+            assert(observed.poisoned && !observed.transaction_active && observed.physical_end == n + length &&
                    !observed.fence_attempted && !observed.fence_succeeded);
             assert(!append_readback.complete && !append_readback.consumed && records == 1 && writes == 1 &&
-                   image_append_bytes == CELL && !slots && !fulls && !syncs);
+                   image_append_bytes == length && !slots && !fulls && !syncs);
             if (operation == 1) assert(output == UINT64_MAX);
             /* No failed cell is accepted as a next record, sealed tree or root. */
             assert(sfs_image_begin(h, &r) == SFS_POISONED && sfs_image_commit(h, &r) == SFS_POISONED);
@@ -972,17 +976,17 @@ static void append_readback_io(void) {
         if (mode >= 2) assert(records == 1 && writes == 1 && !slots && !fulls && !syncs);
         size_t retained_size; unsigned char *retained = bytes("image", &retained_size);
         if (mode < 2) assert(retained_size > n && !memcmp(retained + 8192, baseline + 8192, n - 8192));
-        else assert(retained_size == n + CELL && !memcmp(retained, baseline, n) &&
-                    !memcmp(retained + n, append_readback.written, CELL));
+        else assert(retained_size == n + length && !memcmp(retained, baseline, n) &&
+                    !memcmp(retained + n, append_readback.written, length));
         reset("", 0); open_image(&h); OK(sfs_image_verify(h, &generous, &r));
         assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE && !r.poisoned && !r.transaction_active);
         assert(r.generation == (mode < 2 ? 3u : 2u));
-        if (mode >= 2) assert(r.committed_end == prior.committed_end && r.physical_end == n + CELL &&
+        if (mode >= 2) assert(r.committed_end == prior.committed_end && r.physical_end == n + length &&
                              !memcmp(r.root_digest, prior.root_digest, sizeof(prior.root_digest)));
-        if (mode < 2 && operation == 0) {
+        if (mode < 2 && (operation == 0 || operation == 3)) {
             unsigned char actual[2 * CELL]; size_t got = 0;
             OK(sfs_image_read(h, 0, a, 0, actual, sizeof(actual), &got, &r));
-            assert(got == sizeof(payload) && !memcmp(actual, payload, sizeof(payload)));
+            assert(got == length && !memcmp(actual, payload, length));
         } else expect(h, 0, a, "old-a");
         expect(h, 0, b, "old-b");
         sfs_entry entry; enum sfs_status found = sfs_image_lookup(h, 0, SFS_ROOT_INODE, added_name, sizeof(added_name) - 1, &entry, &r);
@@ -4912,7 +4916,10 @@ static void range_reads(void) {
         OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
         assert(count == 16 * CELL && !memcmp(got, expected, count));
         reset(pass == 0 ? "" : pass == 1 ? "flip_group" : "short_group", 1);
+        assert(!clock_calls);
         enum sfs_status status = sfs_image_write(h, id, 7, expected + 7, 16 * CELL - 12, &r);
+        assert(clock_calls == 1);
+        clock_calls = 0;
         image_unwritten();
         if (!pass) {
             assert(status == SFS_OK && reads == 2 && raw_hashes == 16);
@@ -4932,7 +4939,10 @@ static void range_reads(void) {
         OK(sfs_image_begin(h, &r));
         uint64_t before = r.physical_end, generation = r.generation;
         reset(short_write ? "short_append" : "damage_append", 0);
+        assert(!clock_calls);
         enum sfs_status status = sfs_image_write(h, id, 16 * CELL, expected, 16 * CELL, &r);
+        assert(clock_calls == 1);
+        clock_calls = 0;
         assert(status == (short_write ? SFS_IO : SFS_CORRUPT));
         assert(hit == (short_write ? 2 : 1) && r.poisoned && !r.transaction_active);
         assert(r.phase == SFS_PHASE_RECORDS && r.generation == generation);

@@ -19,6 +19,12 @@ on:
         type: string
         default: '1'
         required: false
+      workload-platform:
+        description: Runner for offline image measurements
+        type: choice
+        options: [macos-15, xcode-27, macos-26-intel]
+        default: macos-15
+        required: false
       workload-set:
         description: Offline image workloads to measure
         type: choice
@@ -31,8 +37,8 @@ jobs:
   image-workloads:
     name: Offline image workloads
     if: github.event_name == 'workflow_dispatch' && inputs.mode == 'image-workloads'
-    runs-on: macos-15
-    timeout-minutes: 25
+    runs-on: ${{ inputs.workload-platform == 'macos-26-intel' && 'macos-26-intel' || inputs.workload-platform == 'xcode-27' && 'xcode-27' || 'macos-15' }}
+    timeout-minutes: ${{ inputs.workload-platform == 'macos-26-intel' && 60 || 40 }}
     steps:
       - name: Require the selected revision
         env:
