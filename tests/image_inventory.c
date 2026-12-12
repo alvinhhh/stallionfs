@@ -534,12 +534,12 @@ static void check_fork(void) {
     sfs_import_report report = {0};
     importer c = {.options=&opts, .report=&report, .values=saved};
     record file = {.inode=1};
-    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, 1, 0));
+    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, VALUE_CAPTURE));
     assert(report.xattr_memory_high_water == FORK_WINDOW);
-    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, 0, 0));
+    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, VALUE_RECHECK));
     bytes[length - 1] ^= 1;
     assert(!fsetxattr(fd, name, bytes, length, 0, 0));
-    assert(attribute_value(&c, fd, &file, name, strlen(name), 9, length, 0, 0));
+    assert(attribute_value(&c, fd, &file, name, strlen(name), 9, length, VALUE_RECHECK));
     assert(report.reason && !strcmp(report.reason, "source-changed") && report.local_error == ESTALE);
     assert(!close(saved) && !close(fd));
     free(bytes);
@@ -561,6 +561,85 @@ static void check_fork(void) {
     uint64_t size;
     assert(sfs_image_xattr_size(h, 0, 1, name, strlen(name), &size, &r) == SFS_NOT_FOUND);
     assert(sfs_image_close(h, &r) == SFS_OK);
+}
+
+static void check_attribute_passes(void) {
+    const char *fork = "com.apple.ResourceFork";
+    static unsigned char bytes[FORK_WINDOW + 37];
+    for (size_t i = 0; i < sizeof(bytes); ++i) bytes[i] = (unsigned char)(i % 251);
+    int fd = open("tagged", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    sfs_import_options opts = {0};
+    sfs_import_report report = {0};
+    importer c = {.options=&opts, .report=&report, .values=open("saved-tags", O_CREAT|O_EXCL|O_RDWR, 0600),
+                  .names=open("tag-names", O_CREAT|O_EXCL|O_RDWR, 0600)};
+    assert(fd >= 0 && c.names >= 0 && c.values >= 0);
+    assert(!fsetxattr(fd, "org.test.aa", "a\0b", 3, 0, 0));
+    assert(!fsetxattr(fd, fork, bytes, sizeof(bytes), 0, 0));
+    assert(!fsetxattr(fd, "org.test.a", "prefix", 6, 0, 0));
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_result r;
+    assert(sfs_image_create_metadata_version(directory, "tags", UINT64_C(64)<<20, 6, &root, &c.image, &r) == SFS_OK);
+    record file = {.inode=1};
+    assert(!attributes(&c, fd, &file, VALUE_CAPTURE));
+    assert(sfs_image_begin(c.image, &r) == SFS_OK);
+    assert(!attributes(&c, fd, &file, VALUE_LOAD));
+    assert(sfs_image_commit(c.image, &report.commit) == SFS_OK);
+    assert(c.value_end > sizeof(bytes));
+    for (int pass = 0; pass < 2; ++pass) {
+        inventory_bytes = 0;
+        assert(!attributes(&c, fd, &file, VALUE_COMPARE));
+        assert(inventory_bytes == c.value_end);
+    }
+    /* Enumeration must detect even an unexpected empty value. */
+    assert(sfs_image_begin(c.image, &r) == SFS_OK);
+    assert(sfs_image_set_xattr(c.image, 1, "extra", 5, NULL, 0, &r) == SFS_OK);
+    assert(sfs_image_commit(c.image, &report.commit) == SFS_OK);
+    assert(attributes(&c, fd, &file, VALUE_COMPARE));
+    assert(report.reason && !strcmp(report.reason, "verification-mismatch"));
+    report = (sfs_import_report){0};
+    /* A different but structurally valid final window must also fail. */
+    bytes[sizeof(bytes)-1] ^= 1;
+    assert(sfs_image_begin(c.image, &r) == SFS_OK);
+    assert(sfs_image_remove_xattr(c.image, 1, "extra", 5, &r) == SFS_OK);
+    assert(sfs_image_set_xattr(c.image, 1, fork, strlen(fork), bytes, sizeof(bytes), &r) == SFS_OK);
+    assert(sfs_image_commit(c.image, &report.commit) == SFS_OK);
+    assert(attributes(&c, fd, &file, VALUE_COMPARE));
+    assert(report.reason && !strcmp(report.reason, "verification-mismatch"));
+    assert(sfs_image_close(c.image, &r) == SFS_OK);
+    assert(!close(c.names) && !close(c.values) && !close(fd));
+}
+
+static void check_many_attribute_names(void) {
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_result r;
+    sfs_import_options opts = {0};
+    sfs_import_report report = {0};
+    importer c = {.options=&opts, .report=&report, .values=open("many-tags", O_CREAT|O_EXCL|O_RDWR, 0600)};
+    record file = {.inode=1};
+    assert(c.values >= 0);
+    assert(sfs_image_create_metadata_version(directory, "many", UINT64_C(64)<<20, 6, &root, &c.image, &r) == SFS_OK);
+    assert(sfs_image_begin(c.image, &r) == SFS_OK);
+    for (unsigned i = ATTRIBUTE_RUN + 1; i; --i) {
+        char key[32];
+        int n = snprintf(key, sizeof(key), "tag-%04u", i);
+        assert(n == 8);
+        attribute a = {.name_length=(uint32_t)n};
+        assert(!transfer(&c, c.values, &a, sizeof(a), file.attributes_end, 1));
+        file.attributes_end += sizeof(a);
+        assert(!transfer(&c, c.values, key, (size_t)n, file.attributes_end, 1));
+        file.attributes_end += (size_t)n;
+        assert(sfs_image_set_xattr(c.image, 1, key, (size_t)n, NULL, 0, &r) == SFS_OK);
+    }
+    assert(sfs_image_commit(c.image, &report.commit) == SFS_OK);
+    assert(!verify_attribute_names(&c, &file, NULL, ATTRIBUTE_RUN+1));
+    assert(pwrite(c.values, "X", 1, sizeof(attribute)) == 1);
+    assert(verify_attribute_names(&c, &file, NULL, ATTRIBUTE_RUN+1));
+    assert(report.reason && !strcmp(report.reason, "verification-mismatch"));
+    assert(sfs_image_close(c.image, &r) == SFS_OK && !close(c.values));
 }
 
 enum { ALIAS_COUNT = 149 };
@@ -1000,6 +1079,8 @@ int main(int argc, char **argv) {
     complete_import();
     check_sorted_stream();
     check_sorted_links();
+    check_attribute_passes();
+    check_many_attribute_names();
     check_fork();
     check_value_capacity();
     check_repeated_writes();

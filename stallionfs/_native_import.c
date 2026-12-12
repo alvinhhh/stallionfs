@@ -310,16 +310,40 @@ static int names_digest(importer *c,const char *names,size_t length,unsigned cha
 /* Only the Darwin resource fork admits positioned xattr reads. Keep one
  * window for the current source bytes. During comparison the scratch read
  * is bounded by the same window and every byte must agree before use. */
-enum { FORK_WINDOW = 65536 };
+enum { FORK_WINDOW = 65536, ATTRIBUTE_RUN = 256 };
+enum attribute_pass { VALUE_CAPTURE, VALUE_RECHECK, VALUE_LOAD, VALUE_COMPARE };
+typedef struct { const char *name; size_t length; uint64_t size; } expected_attribute;
+
+static int core(importer *c,enum sfs_status status);
+static int verify_attribute_names(importer *,const record *,expected_attribute *,size_t);
+
+/* Compare the same source window with both the retained bytes and the
+ * committed image. Reuse the scratch buffer only after its bytes match. */
+static int check_value(importer *c,sfs_inode id,const char *name,size_t n,
+                       uint64_t saved,size_t pos,const unsigned char *source,
+                       unsigned char *scratch,size_t count,int comparing) {
+    if (transfer(c,c->values,scratch,count,saved+pos,0)) return -1;
+    if (memcmp(source,scratch,count)) return fail(c,"source-changed",ESTALE);
+    if (comparing) {
+        size_t got=0;
+        enum sfs_status status=sfs_image_read_xattr(c->image,0,id,name,n,pos,scratch,count,
+                                                    &got,&c->report->original);
+        if (status==SFS_NOT_FOUND) return fail(c,"verification-mismatch",EIO);
+        if (core(c,status)) return -1;
+        if (got!=count || memcmp(source,scratch,count)) return fail(c,"verification-mismatch",EIO);
+    }
+    return 0;
+}
 typedef struct {
     importer *c;
     int fd;
     const char *name;
-    size_t length, start, available;
+    size_t length, start, available, name_length;
     uint64_t saved;
+    sfs_inode id;
     unsigned char *bytes;
 } fork_reader;
-static int fork_read(fork_reader *f,size_t pos,int capture) {
+static int fork_read(fork_reader *f,size_t pos,enum attribute_pass pass) {
     importer *c=f->c;
     unsigned char previous[FORK_WINDOW];
     if (poll(c)) return -1;
@@ -327,25 +351,24 @@ static int fork_read(fork_reader *f,size_t pos,int capture) {
     if (count>FORK_WINDOW) count=FORK_WINDOW;
     ssize_t n=fgetxattr(f->fd,f->name,f->bytes,count,(uint32_t)pos,XATTR_SHOWCOMPRESSION);
     if (n!=(ssize_t)count) return fail(c,"source-changed",n<0 ? errno : ESTALE);
-    if (capture) {
+    if (pass==VALUE_CAPTURE) {
         if (transfer(c,c->values,f->bytes,count,f->saved+pos,1)) return -1;
-    } else {
-        if (transfer(c,c->values,previous,count,f->saved+pos,0)) return -1;
-        if (memcmp(f->bytes,previous,count)) return fail(c,"source-changed",ESTALE);
-    }
+    } else if (check_value(c,f->id,f->name,f->name_length,f->saved,pos,f->bytes,
+                           previous,count,pass==VALUE_COMPARE)) return -1;
     f->start=pos; f->available=count;
     return 0;
 }
 static int fork_cell(void *context,size_t pos,uint8_t *data,size_t length) {
     fork_reader *f=context;
-    if (pos==f->start+f->available && fork_read(f,pos,0)) return -1;
+    if (pos==f->start+f->available && fork_read(f,pos,VALUE_LOAD)) return -1;
     if (pos<f->start || pos>f->start+f->available || length>f->start+f->available-pos)
         return fail(f->c,"verification-mismatch",EIO);
     memcpy(data,f->bytes+(pos-f->start),length);
     return 0;
 }
 static int attribute_value(importer *c,int fd,const record *r,const char *name,size_t n,
-                           uint64_t offset,size_t size,int capture,int importing) {
+                           uint64_t offset,size_t size,enum attribute_pass pass) {
+    int capture=pass==VALUE_CAPTURE, importing=pass==VALUE_LOAD;
     int positioned=0;
     if (size>FORK_WINDOW && size-1<=UINT32_MAX && !strcmp(name,"com.apple.ResourceFork")) {
         unsigned char tail;
@@ -360,13 +383,14 @@ static int attribute_value(importer *c,int fd,const record *r,const char *name,s
     if (capacity>c->report->xattr_memory_high_water) c->report->xattr_memory_high_water=capacity;
     int failed=0;
     if (positioned) {
-        fork_reader f={.c=c,.fd=fd,.name=name,.length=size,.saved=offset,.bytes=value};
+        fork_reader f={.c=c,.fd=fd,.name=name,.name_length=n,.length=size,
+                       .saved=offset,.bytes=value,.id=r->inode};
         if (importing) {
             if (sfs_image_load_xattr(c->image,r->inode,name,n,size,fork_cell,&f,&c->report->original)!=SFS_OK)
                 failed=fail(c,"core",0);
         } else {
             for (size_t pos=0;pos<size;pos+=f.available)
-                if (fork_read(&f,pos,capture)) { failed=1; break; }
+                if (fork_read(&f,pos,pass)) { failed=1; break; }
         }
         if (!failed) {
             ssize_t current=fgetxattr(fd,name,NULL,0,0,XATTR_SHOWCOMPRESSION);
@@ -380,8 +404,8 @@ static int attribute_value(importer *c,int fd,const record *r,const char *name,s
             unsigned char block[65536];
             for (size_t pos=0;pos<size;) {
                 size_t take=size-pos>sizeof(block) ? sizeof(block) : size-pos;
-                if (transfer(c,c->values,block,take,offset+pos,0) || memcmp(block,value+pos,take)) {
-                    failed=fail(c,"source-changed",ESTALE); break;
+                if (check_value(c,r->inode,name,n,offset,pos,value+pos,block,take,pass==VALUE_COMPARE)) {
+                    failed=1; break;
                 }
                 pos+=take;
             }
@@ -392,7 +416,8 @@ static int attribute_value(importer *c,int fd,const record *r,const char *name,s
     free(value);
     return failed ? -1 : 0;
 }
-static int attributes(importer *c,int fd,record *r,int capture,int importing) {
+static int attributes(importer *c,int fd,record *r,enum attribute_pass pass) {
+    int capture=pass==VALUE_CAPTURE;
     ssize_t length=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
     if (length < 0) return fail(c,"io",errno);
     if (!length) {
@@ -400,7 +425,8 @@ static int attributes(importer *c,int fd,record *r,int capture,int importing) {
         else if (r->attributes!=r->attributes_end) return fail(c,"source-changed",ESTALE);
         /* Repeat the list query even when there was no payload to copy. */
         ssize_t again=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
-        return !again ? 0 : fail(c,"source-changed",again<0 ? errno : ESTALE);
+        if (again) return fail(c,"source-changed",again<0 ? errno : ESTALE);
+        return pass==VALUE_COMPARE ? verify_attribute_names(c,r,NULL,0) : 0;
     }
     size_t mapped=(size_t)length;
     if (ftruncate(c->names,(off_t)mapped)) return fail(c,"io",errno);
@@ -409,6 +435,8 @@ static int attributes(importer *c,int fd,record *r,int capture,int importing) {
     if (mapped>c->report->xattr_names_scratch_high_water) c->report->xattr_names_scratch_high_water=mapped;
     int failed=0;
     if (flistxattr(fd,names,(size_t)length,XATTR_SHOWCOMPRESSION)!=length) { fail(c,"source-changed",errno ? errno : ESTALE); failed=1; goto done; }
+    expected_attribute expected[ATTRIBUTE_RUN];
+    size_t count=0;
     uint64_t offset=capture ? c->value_end : r->attributes;
     if (capture) r->attributes=offset;
     for (size_t at=0; at<(size_t)length;) {
@@ -432,11 +460,15 @@ static int attributes(importer *c,int fd,record *r,int capture,int importing) {
         }
         uint64_t end;
         if (failed || add_size(c,offset,(uint64_t)size,&end) ||
-            attribute_value(c,fd,r,name,n,offset,(size_t)size,capture,importing)) { failed=1; break; }
+            attribute_value(c,fd,r,name,n,offset,(size_t)size,pass)) { failed=1; break; }
+        if (pass==VALUE_COMPARE && count<ATTRIBUTE_RUN)
+            expected[count]=(expected_attribute){name,n,(uint64_t)size};
+        ++count;
         offset=end; at+=n+1;
     }
     if (!failed && capture) { c->value_end=offset; r->attributes_end=offset; }
     if (!failed && !capture && offset!=r->attributes_end) { fail(c,"source-changed",ESTALE); failed=1; }
+    if (!failed && pass==VALUE_COMPARE && verify_attribute_names(c,r,expected,count)) failed=1;
     if (!failed) {
         unsigned char before[32],after[32];
         if (names_digest(c,names,(size_t)length,before)) { failed=1; goto done; }
@@ -657,7 +689,7 @@ static int inventory(importer *c) {
             r.inode=owner.inode;
         }
         int fd=open_record(c,i); if (fd<0) return -1;
-        int failed=empty_acl(c,fd) || attributes(c,fd,&r,1,0);
+        int failed=empty_acl(c,fd) || attributes(c,fd,&r,VALUE_CAPTURE);
         if (!failed && r.attributes!=r.attributes_end) c->has_attributes=1;
         if (!failed && S_ISREG(r.captured.st_mode)) failed=capture_ranges(c,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {
@@ -916,7 +948,7 @@ static int load_finish(void *context) {
         (input->range_index!=r->range_count || input->data.start!=input->data.end)))
         return fail(c,"source-changed",ESTALE);
     /* Nonempty attributes are read and compared while being installed. */
-    int failed=(r->attributes==r->attributes_end && attributes(c,input->fd,r,0,0)) ||
+    int failed=(r->attributes==r->attributes_end && attributes(c,input->fd,r,VALUE_RECHECK)) ||
         check_fd(c,input->fd,r);
     if (close_fd(c,input->fd)) failed=1;
     input->fd=-1;
@@ -940,7 +972,7 @@ static int populate_extras(importer *c) {
         if (poll(c) || get_record(c,i,&r)) return -1;
         if (r.first!=i || r.attributes==r.attributes_end) continue;
         int fd=open_record(c,i); if (fd<0) return -1;
-        int failed=attributes(c,fd,&r,0,1) || check_fd(c,fd,&r);
+        int failed=attributes(c,fd,&r,VALUE_LOAD) || check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
@@ -969,41 +1001,44 @@ static int verification_budget(importer *c) {
     return 0;
 }
 static int equal_time(sfs_timestamp a,struct timespec b) { return a.seconds==b.tv_sec && a.nanoseconds==(uint32_t)b.tv_nsec; }
-static int verify_attributes(importer *c,const record *r) {
-    unsigned char after[255]; size_t after_length=0; uint64_t seen=0,expected=0;
+static int attribute_order(const void *a,const void *b) {
+    const expected_attribute *x=a,*y=b;
+    int cmp=memcmp(x->name,y->name,x->length<y->length ? x->length : y->length);
+    if (cmp) return cmp;
+    return (x->length>y->length)-(x->length<y->length);
+}
+/* Very large name lists retain the bounded disk lookup. Payload bytes were
+ * already compared in source order, including for the last partial window. */
+static int match_saved_attribute(importer *c,const record *r,const sfs_xattr_entry *entry) {
     for (uint64_t offset=r->attributes;offset<r->attributes_end;) {
-        attribute a; if (transfer(c,c->values,&a,sizeof(a),offset,0)) return -1;
-        if (add_size(c,offset,sizeof(a)+a.name_length,&offset) || add_size(c,offset,a.length,&offset)) return -1;
-        expected++;
+        attribute a; char name[255];
+        if (transfer(c,c->values,&a,sizeof(a),offset,0) || add_size(c,offset,sizeof(a),&offset) ||
+            !a.name_length || a.name_length>sizeof(name) || transfer(c,c->values,name,a.name_length,offset,0) ||
+            add_size(c,offset,a.name_length,&offset) || add_size(c,offset,a.length,&offset) ||
+            offset>r->attributes_end) return fail(c,"source-changed",ESTALE);
+        if (a.name_length==entry->name_length && !memcmp(name,entry->name,a.name_length))
+            return a.length==entry->size ? 0 : fail(c,"verification-mismatch",EIO);
     }
+    return fail(c,"verification-mismatch",EIO);
+}
+static int verify_attribute_names(importer *c,const record *r,expected_attribute *expected,size_t count) {
+    unsigned char after[255]; size_t after_length=0,seen=0;
+    if (count>1 && count<=ATTRIBUTE_RUN) qsort(expected,count,sizeof(*expected),attribute_order);
     for (;;) {
+        if (poll(c)) return -1;
         sfs_xattr_entry entry; int found=0;
         if (core(c,sfs_image_next_xattr(c->image,0,c->report->commit.generation,c->report->commit.root_digest,r->inode,
             after_length ? after : NULL,after_length,&entry,&found,&c->report->original))) return -1;
         if (!found) break;
-        uint64_t value_offset=0; int matched=0;
-        for (uint64_t offset=r->attributes;offset<r->attributes_end;) {
-            attribute a; char name[255];
-            if (transfer(c,c->values,&a,sizeof(a),offset,0) || add_size(c,offset,sizeof(a),&offset) ||
-                a.name_length>sizeof(name) || transfer(c,c->values,name,a.name_length,offset,0) || add_size(c,offset,a.name_length,&offset)) return fail(c,"source-changed",ESTALE);
-            if (a.name_length==entry.name_length && !memcmp(name,entry.name,a.name_length)) {
-                if (a.length!=entry.size) return fail(c,"verification-mismatch",EIO);
-                value_offset=offset; matched=1; break;
-            }
-            if (add_size(c,offset,a.length,&offset)) return -1;
-        }
-        if (!matched) return fail(c,"verification-mismatch",EIO);
-        unsigned char original[65536],stored[65536];
-        for (uint64_t pos=0;pos<entry.size;) {
-            size_t size=entry.size-pos>sizeof(original) ? sizeof(original) : (size_t)(entry.size-pos),got=0;
-            if (transfer(c,c->values,original,size,value_offset+pos,0) ||
-                core(c,sfs_image_read_xattr(c->image,0,r->inode,entry.name,entry.name_length,pos,stored,size,&got,&c->report->original))) return -1;
-            if (got!=size || memcmp(original,stored,size)) return fail(c,"verification-mismatch",EIO);
-            pos+=size;
-        }
+        if (seen==count) return fail(c,"verification-mismatch",EIO);
+        if (count<=ATTRIBUTE_RUN) {
+            const expected_attribute *item=&expected[seen];
+            if (item->length!=entry.name_length || item->size!=entry.size ||
+                memcmp(item->name,entry.name,item->length)) return fail(c,"verification-mismatch",EIO);
+        } else if (match_saved_attribute(c,r,&entry)) return -1;
         memcpy(after,entry.name,entry.name_length); after_length=entry.name_length; seen++;
     }
-    return seen==expected ? 0 : fail(c,"verification-mismatch",EIO);
+    return seen==count ? 0 : fail(c,"verification-mismatch",EIO);
 }
 static int verify_directory(importer *c,uint64_t index,int fd,const record *r) {
     directory_names list; raw_name name={0};
@@ -1096,7 +1131,7 @@ static int compare(importer *c) {
             !equal_time(m.access,r.captured.st_atimespec) || !equal_time(m.modification,r.captured.st_mtimespec) ||
             m.link_count!=(S_ISDIR(r.captured.st_mode) ? 1 : (uint64_t)r.captured.st_nlink) ||
             (!S_ISDIR(r.captured.st_mode) && m.entry.size!=(uint64_t)r.captured.st_size))) failed=fail(c,"verification-mismatch",EIO);
-        if (!failed) failed=empty_acl(c,fd) || attributes(c,fd,&r,0,0) || verify_attributes(c,&r);
+        if (!failed) failed=empty_acl(c,fd) || attributes(c,fd,&r,VALUE_COMPARE);
         if (!failed && S_ISREG(r.captured.st_mode)) failed=verify_file(c,fd,&r,m.referenced_data_bytes);
         if (!failed && S_ISDIR(r.captured.st_mode)) failed=verify_directory(c,i,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {

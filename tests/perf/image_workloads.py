@@ -20,14 +20,14 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'initialize', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
+IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'tags', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
 MUTATIONS = frozenset(('export', 'initialize', 'resave', 'update', *FORK_CASES))
 
 
 SUITES = {
     'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
-    'storage': ('vendored', 'allocated'), 'image': CASES, 'resource': ('resource_fork',),
+    'storage': ('vendored', 'allocated'), 'image': CASES, 'resource': ('resource_fork', 'tags'),
     'attributes': FORK_CASES, 'all': (*CASES, *FORK_CASES, *IMPORT_CASES),
 }
 METRICS = frozenset(('wall_ns', 'cpu_us', 'peak_rss', 'units', 'growth', 'allocated_delta',
@@ -221,6 +221,21 @@ def resource_fixture(source, database):
     return {'fork_bytes': size}
 
 
+def tag_fixture(source, database):
+    """Checksums for 48 pages on each of eight binary objects."""
+    with database.open('rb') as db:
+        for index in range(8):
+            document = source / f'chunk-{index}'
+            content = db.read(48 * 4096)
+            if len(content) != 48 * 4096:
+                raise ValueError('database too small for tagged objects')
+            document.write_bytes(content)
+            for page in reversed(range(48)):
+                key = f'org.stallionfs.page.{page:02d}'.encode()
+                digest = hashlib.sha256(content[page * 4096:(page+1) * 4096]).digest()
+                set_attribute(document, key, digest)
+
+
 def set_attribute(path, name, value):
     libc = ctypes.CDLL(None, use_errno=True)
     libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
@@ -256,6 +271,9 @@ def workspace(executable, directory, case, reference, database):
     elif case == 'allocated':
         expected = 2
         geometry = allocation_fixture(source, database)
+    elif case == 'tags':
+        expected = 9
+        tag_fixture(source, database)
     elif case == 'resource_fork':
         expected = 2
         geometry = resource_fixture(source, database)
@@ -300,7 +318,7 @@ def work_bounds(case, reference, candidate, corpus):
             limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case in IMPORT_CASES:
         # Each source pass enumerates each name and both dot entries per directory.
-        directories = {'wide': 1, 'resource_fork': 1, 'sparse_import': 1, 'allocated': 1,
+        directories = {'wide': 1, 'resource_fork': 1, 'tags': 1, 'sparse_import': 1, 'allocated': 1,
                        'vendored': 65, 'linked': 65}.get(case, corpus['entries'] - corpus['files'] + 1)
         count = candidate['units'] - 1 + 2 * directories
         if (candidate['inventory_dirents'], candidate['directory_entries']) != (count, 3 * count):
@@ -317,7 +335,13 @@ def work_bounds(case, reference, candidate, corpus):
             limits['growth'] = reference['growth'] // 4
         if case == 'sparse_import':
             limits['read_bytes'] = (2 << 20) + 32 * candidate['source_data_bytes']
+        if case == 'tags':
+            if candidate['xattr_bytes'] < 4 * 8 * 48 * 32:
+                raise ValueError('incomplete tag coverage')
+            limits['reads'] = reference['reads'] // 2
         if case == 'resource_fork':
+            # Each verification pass saves a full scratch read of the value.
+            limits['read_bytes'] = reference['read_bytes'] - 2 * candidate['fork_bytes']
             # Four complete value passes. Include one one-byte capability probe per pass.
             size = candidate['fork_bytes']
             calls = 4 * ((size + 65535) // 65536 + 1)
@@ -347,7 +371,7 @@ def check_row(name, row, corpus):
         'tree': 20 * entries, 'browse': 20 * (entries + 3), 'random': 8192 * 4096,
         'sequential': 8 * db, 'sparse': 4 * (64 << 20), 'initialize': (32 << 20) + 29,
         'checkout': entries + 1, 'mixed': entries + 4, 'wide': 2049, 'linked': 385,
-        'vendored': 385, 'allocated': 2, 'resource_fork': 2, 'sparse_import': 3,
+        'vendored': 385, 'allocated': 2, 'resource_fork': 2, 'tags': 9, 'sparse_import': 3,
         **dict.fromkeys(FORK_CASES, (1 << 20) - 23),
     }.get(name, db)
     keys = METRICS | IMPORT_METRICS if name in IMPORT_CASES else METRICS

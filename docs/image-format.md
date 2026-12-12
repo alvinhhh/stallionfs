@@ -1168,8 +1168,13 @@ The native importer reads large `com.apple.ResourceFork` values in 64 KiB
 windows when the last byte is addressable and the host supports Darwin's
 [positioned xattr reads](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getxattr.2).
 It compares each window with the retained bytes before staging its image cells
-and checks the length again after each pass. A short read or changed byte
-stops the import. Other attributes and hosts without positioned reads use
+and checks the length again after each pass. During both comparisons
+the importer checks the live bytes against the saved value, then reuses
+the comparison buffer to read the same range from the image. A short
+read or changed byte stops the import. It separately enumerates image
+attribute names and lengths, including empty values. Up to 256 names
+per object are sorted as references into the current host list. Larger
+lists use the bounded on-disk lookup without a new attribute count limit. Other attributes and hosts without positioned reads use
 one complete value allocation at a time. `xattr_memory_high_water` counts
 the largest logical source buffer capacity. An empty value counts as zero
 and uses a one-byte allocation. The counter excludes comparison buffers,
