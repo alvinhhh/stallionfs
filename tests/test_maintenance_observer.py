@@ -459,18 +459,39 @@ class Inert(unittest.TestCase):
         self.assertEqual(retained_request,before)
 
 class Compatibility(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location(
+            'compatibility_writer_fixture', HERE.parent/'tools/package_fskit.py')
+        cls.package = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(cls.package)
+
     def setUp(self):
         self.observer = OBSERVER.read_bytes()
         self.build = dict(bundle_id='com.alvinhhh.stallionfs', bundle_version='9',
                           package_version='0.7.0', source_build_id='a'*64)
-        self.data = o.create_compatibility(self.observer, self.build)
+        self.data = self.create_compatibility(self.observer)
         self.value = json.loads(self.data)
         self.pair = dict(predecessor_descriptor_sha256='b'*64, candidate_build=self.build,
             runtime_contract=o.RUNTIME_CONTRACT, parser_contract=o.PARSER_CONTRACT,
             observer_sha256=hashlib.sha256(self.observer).hexdigest())
 
+    def create_compatibility(self, observer, predecessors=None):
+        return self.package.create_compatibility(observer, self.build, predecessors, maintenance=vars(o))
+
     def encode(self, value):
         return json.dumps(value).encode()
+
+    def test_writer_binds_inert_observer_bytes_at_limit(self):
+        observer = b'\xff' * o.OBSERVER_LIMIT
+        data = self.create_compatibility(observer)
+        value = o.validate_compatibility(data, observer, self.build)
+        self.assertEqual(value['observer'],
+                         dict(sha256=hashlib.sha256(observer).hexdigest(), size=o.OBSERVER_LIMIT))
+        self.assertEqual(data, (json.dumps(value, sort_keys=True, indent=2, allow_nan=False)+'\n').encode())
+        with self.assertRaises(o.Refusal) as refused:
+            self.create_compatibility(observer + b'\xff')
+        self.assertEqual(refused.exception.code, 'compatibility-observer-size')
 
     def test_empty_support_refuses_and_synthetic_exact_tuple_is_only_structural(self):
         self.assertEqual(o.validate_compatibility(self.data, self.observer, self.build), self.value)
@@ -518,7 +539,7 @@ class Compatibility(unittest.TestCase):
 
     def test_exact_predecessor_inventory_and_descriptor_declaration(self):
         predecessor = dict(predecessor_artifact_id='1'*64, predecessor_descriptor_sha256='b'*64)
-        data = o.create_compatibility(self.observer, self.build, [predecessor])
+        data = self.create_compatibility(self.observer, [predecessor])
         value = o.validate_compatibility(data, self.observer, self.build)
         self.assertEqual(value['schema'], 2)
         pair = dict(self.pair, predecessor_artifact_id='1'*64)
@@ -530,8 +551,8 @@ class Compatibility(unittest.TestCase):
                 o.compatible_predecessor(data, self.observer, self.build, dict(pair, **{field:'2'*64}))
         for rows in ([predecessor]*2, [dict(predecessor, qualified=True)], [dict(predecessor_artifact_id=True)]):
             with self.subTest(rows=rows), self.assertRaises(o.Refusal):
-                o.create_compatibility(self.observer, self.build, rows)
-        self.assertEqual(o.create_compatibility(self.observer, self.build), self.data)
+                self.create_compatibility(self.observer, rows)
+        self.assertEqual(self.create_compatibility(self.observer), self.data)
         self.assertEqual(json.loads(self.data)['public_upgrade_support'], [])
 
 

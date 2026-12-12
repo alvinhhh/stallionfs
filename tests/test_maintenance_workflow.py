@@ -21,6 +21,10 @@ o = importlib.util.module_from_spec(spec); spec.loader.exec_module(o)
 INSTALLED_VALIDATORS = o.installed_validators
 ACQUIRE_ATTACHMENTS = o.acquire_attachments
 ACQUIRE_NATIVE = o.acquire_native
+package_spec = importlib.util.spec_from_file_location(
+    'maintenance_workflow_packager', SOURCE/'tools/package_fskit.py')
+package = importlib.util.module_from_spec(package_spec)
+package_spec.loader.exec_module(package)
 
 
 @contextmanager
@@ -232,7 +236,7 @@ class Upgrade(unittest.TestCase):
              package_version=build['package_version'], bundle_version=build['bundle_version'])))
         write(o.RESOURCE_ROLES['observer'], observer)
         write(o.RESOURCE_ROLES['native'], b'inert native leaf', 0o755)
-        compatibility = o.create_compatibility(observer, build, predecessors)
+        compatibility = package.create_compatibility(observer, build, predecessors, maintenance=vars(o))
         write(o.RESOURCE_ROLES['compatibility'], compatibility)
         rows = o.app_inventory(app)
         sha = lambda data: hashlib.sha256(data).hexdigest()

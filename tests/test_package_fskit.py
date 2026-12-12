@@ -1054,32 +1054,29 @@ class RuntimeAssembly(unittest.TestCase):
 
     def test_generated_maintenance_contract_faults_refuse_with_partial_output_retained(self):
         self.inputs()
-        load = package._maintenance_source
+        create = package.create_compatibility
         refusals = {'duplicate': 'compatibility-json', 'unknown': 'compatibility-schema',
                     'oversized': 'compatibility-size', 'build': 'compatibility-build-mismatch',
                     'role': 'compatibility-roles', 'abi': 'compatibility-contract',
                     'parser': 'compatibility-contract', 'support': 'compatibility-tuple'}
         for fault, expected_code in refusals.items():
             self.app = self.root / (fault + '.app'); self.manifest = self.root / (fault + '.json')
-            def source():
-                path, data, module = load()
-                create = module['create_compatibility']
-                def invalid(observer,build):
-                    resource = create(observer,build)
-                    if fault == 'duplicate': return resource.replace(b'"schema": 1',b'"schema": 1, "schema": 1')
-                    if fault == 'oversized': return b' '*32769
-                    value = json.loads(resource)
-                    if fault == 'unknown': value['verified'] = True
-                    elif fault == 'build': value['build']['bundle_version'] = '10'
-                    elif fault == 'role': value['roles']['observer'] = value['roles']['compatibility']
-                    elif fault == 'abi': value['runtime_contract']['soabi'] = 'cpython-314-darwin'
-                    elif fault == 'parser': value['parser_contract']['store_format'] = 2
-                    else: value['public_upgrade_support'] = [{}]
-                    return json.dumps(value).encode()
-                return path, data, dict(module,create_compatibility=invalid)
-            with self.subTest(fault=fault), patch.object(package,'_maintenance_source',side_effect=source):
+            def invalid(observer, build, predecessors=None, *, maintenance):
+                resource = create(observer, build, predecessors, maintenance=maintenance)
+                if fault == 'duplicate': return resource.replace(b'"schema": 1',b'"schema": 1, "schema": 1')
+                if fault == 'oversized': return b' '*32769
+                value = json.loads(resource)
+                if fault == 'unknown': value['verified'] = True
+                elif fault == 'build': value['build']['bundle_version'] = '10'
+                elif fault == 'role': value['roles']['observer'] = value['roles']['compatibility']
+                elif fault == 'abi': value['runtime_contract']['soabi'] = 'cpython-314-darwin'
+                elif fault == 'parser': value['parser_contract']['store_format'] = 2
+                else: value['public_upgrade_support'] = [{}]
+                return json.dumps(value).encode()
+            with self.subTest(fault=fault), patch.object(package, 'create_compatibility', side_effect=invalid) as writer:
                 with self.assertRaises(ValueError) as refused:
                     self.assemble()
+                writer.assert_called_once()
                 self.assertEqual(type(refused.exception).__name__, 'Refusal')
                 self.assertEqual(getattr(refused.exception, 'code', None), expected_code)
                 self.assertTrue(self.app.is_dir())

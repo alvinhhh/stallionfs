@@ -943,29 +943,6 @@ def compatibility_tuple(value, schema=1):
     return value
 
 
-def create_compatibility(observer, build, predecessors=None):
-    """Describe unsigned build inputs; final descriptor identity remains external."""
-    require(type(observer) is bytes and 0 < len(observer) <= OBSERVER_LIMIT, 'compatibility-observer-size')
-    compatibility_build(build)
-    support = []
-    if predecessors is not None:
-        require(type(predecessors) is list and len(predecessors) <= 16, 'compatibility-support-limit')
-        for row in predecessors:
-            require(type(row) is dict and set(row) == {'predecessor_artifact_id',
-                    'predecessor_descriptor_sha256'}, 'compatibility-predecessor')
-            support.append(dict(row, candidate_build=copy.deepcopy(build),
-                runtime_contract=copy.deepcopy(RUNTIME_CONTRACT),
-                parser_contract=copy.deepcopy(PARSER_CONTRACT),
-                observer_sha256=sha256(observer)))
-    value = {'schema': 1 if predecessors is None else 2, 'roles': dict(RESOURCE_ROLES), 'build': copy.deepcopy(build),
-             'observer': {'sha256': sha256(observer), 'size': len(observer)},
-             'runtime_contract': copy.deepcopy(RUNTIME_CONTRACT),
-             'parser_contract': copy.deepcopy(PARSER_CONTRACT), 'public_upgrade_support': support}
-    data = (json.dumps(value, sort_keys=True, indent=2, allow_nan=False)+'\n').encode()
-    validate_compatibility(data, observer, build)
-    return data
-
-
 def validate_compatibility(data, observer, expected_build):
     """Compare separately retained bytes and build fields; authenticate nothing."""
     require(type(data) is bytes and 0 < len(data) <= RESOURCE_LIMIT, 'compatibility-size')

@@ -4,6 +4,7 @@ import ast
 import base64
 import csv
 from contextlib import nullcontext
+import copy
 import io
 import importlib.util
 import hashlib
@@ -366,15 +367,16 @@ def _runtime_identity(info):
                  'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns'))
 
 
-def _runtime_read_at(root, name, *, max_bytes=RUNTIME_MAX_FILE):
+def _runtime_read_at(root, name, *, max_bytes=RUNTIME_MAX_FILE, size_message=None):
     parts = _runtime_relative(name).split('/')
     parent = _runtime_subdir(root, '/'.join(parts[:-1])) if len(parts) > 1 else os.dup(root)
     try:
         fd = os.open(parts[-1], os.O_RDONLY | os.O_NONBLOCK | RUNTIME_NOFOLLOW, dir_fd=parent)
         try:
             before = os.fstat(fd)
-            _runtime_require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1 and before.st_size <= max_bytes,
-                    'Nonordinary, hardlinked or oversized input')
+            input_error = 'Nonordinary, hardlinked or oversized input'
+            _runtime_require(stat.S_ISREG(before.st_mode) and before.st_nlink == 1, input_error)
+            _runtime_require(before.st_size <= max_bytes, size_message or input_error)
             _runtime_require(before.st_uid == os.getuid() and not stat.S_IMODE(before.st_mode) & 0o7022,
                              'Unsafe input ownership or permissions')
             with os.fdopen(os.dup(fd), 'rb') as stream:
@@ -389,11 +391,11 @@ def _runtime_read_at(root, name, *, max_bytes=RUNTIME_MAX_FILE):
         os.close(parent)
 
 
-def _runtime_read(path, expected=None, *, max_bytes=RUNTIME_MAX_FILE):
+def _runtime_read(path, expected=None, *, max_bytes=RUNTIME_MAX_FILE, size_message=None):
     path = Path(path)
     parent = _runtime_directory(path.parent)
     try:
-        data = _runtime_read_at(parent, path.name, max_bytes=max_bytes)
+        data = _runtime_read_at(parent, path.name, max_bytes=max_bytes, size_message=size_message)
     finally:
         os.close(parent)
     _runtime_require(expected is None or _runtime_sha(data) == expected, 'Input digest mismatch: ' + str(path))
@@ -831,11 +833,40 @@ def _runtime_admit_git(git, pins, *, architecture):
 def _maintenance_source(expected=None):
     # Load only the fixed repository source, from the bytes retained for staging.
     path = Path(__file__).resolve().parents[1] / 'filesystem/fskit/maintenance_observer.py'
-    data = _runtime_read(path, expected)
-    _runtime_require(0 < len(data) <= 128 * 1024, 'Maintenance observer exceeds its limit')
+    limit = 128 * 1024
+    size_message = 'Maintenance observer exceeds its limit'
+    data = _runtime_read(path, expected, max_bytes=limit, size_message=size_message)
+    _runtime_require(0 < len(data) <= limit, size_message)
     namespace = {'__file__': str(path), '__name__': 'maintenance_observer_resource'}
     exec(compile(data, str(path), 'exec'), namespace)
     return path, data, namespace
+
+
+def create_compatibility(observer, build, predecessors=None, *, maintenance):
+    """Describe unsigned build inputs; final descriptor identity remains external."""
+    require = maintenance['require']
+    require(type(observer) is bytes and 0 < len(observer) <= maintenance['OBSERVER_LIMIT'],
+            'compatibility-observer-size')
+    maintenance['compatibility_build'](build)
+    support = []
+    if predecessors is not None:
+        require(type(predecessors) is list and len(predecessors) <= 16, 'compatibility-support-limit')
+        for row in predecessors:
+            require(type(row) is dict and set(row) == {'predecessor_artifact_id',
+                    'predecessor_descriptor_sha256'}, 'compatibility-predecessor')
+            support.append(dict(row, candidate_build=copy.deepcopy(build),
+                runtime_contract=copy.deepcopy(maintenance['RUNTIME_CONTRACT']),
+                parser_contract=copy.deepcopy(maintenance['PARSER_CONTRACT']),
+                observer_sha256=_runtime_sha(observer)))
+    value = {'schema': 1 if predecessors is None else 2, 'roles': dict(maintenance['RESOURCE_ROLES']),
+             'build': copy.deepcopy(build),
+             'observer': {'sha256': _runtime_sha(observer), 'size': len(observer)},
+             'runtime_contract': copy.deepcopy(maintenance['RUNTIME_CONTRACT']),
+             'parser_contract': copy.deepcopy(maintenance['PARSER_CONTRACT']),
+             'public_upgrade_support': support}
+    data = (json.dumps(value, sort_keys=True, indent=2, allow_nan=False)+'\n').encode()
+    maintenance['validate_compatibility'](data, observer, build)
+    return data
 
 
 def _prepare_runtime(path, output, native_path, host, extension):
@@ -986,8 +1017,7 @@ def _stage_runtime(output, prepared, bundle_version, bundle_id):
                  'package_version': PACKAGE_VERSION, 'source_build_id': prepared['source_build_id']}
         observer = prepared['observer']
         predecessors = prepared.get('upgrade_predecessors')
-        compatibility = (maintenance['create_compatibility'](observer, build) if predecessors is None else
-                         maintenance['create_compatibility'](observer, build, predecessors))
+        compatibility = create_compatibility(observer, build, predecessors, maintenance=maintenance)
         roles = dict(maintenance['RESOURCE_ROLES'])
         for role, data in (('observer', observer), ('native', prepared['native']), ('compatibility', compatibility)):
             mode = 0o755 if role == 'native' else 0o644
@@ -1091,10 +1121,10 @@ def main():
         _runtime_require(len(declarations) <= 32768, 'Upgrade declarations exceed their limit')
         runtime['upgrade_predecessors'] = json.loads(declarations,
             object_pairs_hook=runtime['maintenance']['unique_object'])
-        runtime['maintenance']['create_compatibility'](runtime['observer'],
+        create_compatibility(runtime['observer'],
             dict(bundle_id=values[0]['CFBundleIdentifier'], bundle_version=args.bundle_version,
                  package_version=PACKAGE_VERSION, source_build_id=runtime['source_build_id']),
-            runtime['upgrade_predecessors'])
+            runtime['upgrade_predecessors'], maintenance=runtime['maintenance'])
         runtime['pins'][str(args.upgrade_predecessors.absolute())] = _runtime_sha(declarations)
     plists = []
     for index, value in enumerate(values):
