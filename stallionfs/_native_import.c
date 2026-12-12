@@ -257,7 +257,7 @@ static int names_digest(importer *c,const char *names,size_t length,unsigned cha
 /* Only the Darwin resource fork admits positioned xattr reads. Keep one
  * window for the current source bytes. During comparison the scratch read
  * is bounded by the same window and every byte must agree before use. */
-enum { FORK_WINDOW = 32768 };
+enum { FORK_WINDOW = 65536 };
 typedef struct {
     importer *c;
     int fd;
@@ -938,15 +938,22 @@ static int verify_file(importer *c,int fd,const record *r,uint64_t referenced) {
             if (got!=n || memcmp(host,stored,n)) return fail(c,"verification-mismatch",EIO);
             at+=n;
         }
-        uint64_t end=area.end/CELL+!!(area.end%CELL);
-        for (uint64_t block=area.start/CELL;block<end;block++) {
-            int found=0;
-            if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
-                r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
-            if (!found || actual!=block) return fail(c,"verification-mismatch",EIO);
-            if (mapped>UINT64_MAX-CELL) return fail(c,"representation-limit",EOVERFLOW);
-            mapped+=CELL; seek=actual+1;
+        /* The successor proves the entire preceding gap and the first
+         * mapping. The first hole search checks every following row of the
+         * run using one budgeted cursor. The next successor (including the
+         * final one below) rejects any mappings beyond this host range. */
+        uint64_t first=area.start/CELL,end=area.end/CELL+!!(area.end%CELL);
+        int found=0;
+        if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
+            r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
+        if (!found || actual!=first) return fail(c,"verification-mismatch",EIO);
+        if (end-first>1) {
+            if (core(c,sfs_image_seek_region(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
+                r->inode,area.start,SFS_SEEK_HOLE,&c->report->budget,&actual,&found,&c->report->original))) return -1;
+            if (!found || actual<area.end) return fail(c,"verification-mismatch",EIO);
         }
+        if (end-first>(UINT64_MAX-mapped)/CELL) return fail(c,"representation-limit",EOVERFLOW);
+        mapped+=(end-first)*CELL; seek=end;
     }
     if (present<0) return -1;
     if (count!=r->range_count) return fail(c,"source-changed",ESTALE);

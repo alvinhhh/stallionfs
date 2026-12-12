@@ -1775,7 +1775,8 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
  * Combine adjacent logical AND physical cells, within the requested range.
  * A short transfer can expose only its independently verified whole cells. */
 static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned available,
-                                  uint64_t position, uint64_t end, uint8_t *out, size_t *count) {
+                                  uint64_t position, uint64_t end, uint64_t dense_size,
+                                  uint8_t *out, size_t *count) {
     reader *r = c->reader;
     enum { CELLS = 8 };
     uint8_t bytes[CELLS * CELL];
@@ -1793,6 +1794,10 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
         if (got < (i+1) * CELL) { r->error = error; r->phase = SFS_PHASE_READ; return SFS_IO; }
         const uint8_t *data = bytes + i * CELL;
         uint8_t digest[32]; unsigned visible = get16(row + 64);
+        if (dense_size) {
+            uint64_t left = dense_size - (block + i) * CELL;
+            if (visible != (left < CELL ? left : CELL)) return SFS_CORRUPT;
+        }
         hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
         if (memcmp(digest, row + 32, sizeof(digest)) || !zero(data + visible, CELL - visible)) return SFS_CORRUPT;
         size_t first = position % CELL;
@@ -1805,6 +1810,32 @@ static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned availa
     c->frames[c->depth-1].index += run;
     return SFS_OK;
 }
+static enum sfs_status read_extents(reader *r, reference extent, uint64_t size, int dense,
+                                    uint64_t offset, uint64_t end, void *data, size_t *read_count) {
+    if (offset >= end) return SFS_OK;
+    /* Seek once. The next validated mapping also bounds a whole hole. Do
+     * not fetch the following mapping after satisfying the caller's range. */
+    cursor extents;
+    key start = number_key(offset / CELL);
+    enum sfs_status e = cursor_start(&extents, r, extent, MAP_EXTENT, UINT64_MAX, size, &start);
+    while (!e && offset + *read_count < end) {
+        uint64_t position = offset + *read_count;
+        const uint8_t *row; unsigned available;
+        e = cursor_window(&extents, &row, &available); if (e) break;
+        uint64_t mapped = available ? get64(row) * CELL : end;
+        if (mapped > position) {
+            if (dense) return SFS_CORRUPT;
+            size_t gap = (size_t)((mapped < end ? mapped : end) - position);
+            memset((uint8_t *)data + *read_count, 0, gap);
+            *read_count += gap;
+            position += gap;
+            if (position == end) break;
+        }
+        if (!available) { e = SFS_CORRUPT; break; }
+        e = read_cells(&extents, row, available, position, end, dense ? size : 0, data, read_count);
+    }
+    return e;
+}
 static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, const sfs_pin *pin, uint64_t offset, void *data, size_t capacity, size_t *read_count, sfs_result *result_out) {
     enum sfs_status e = pin ? pin_gate(h, 0, 0, result_out) : ready(h, 0, 0, result_out); if (e) return e; if (!read_count || (capacity && !data)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out); *read_count = 0;
     uint64_t end; if (!add64(offset, capacity, &end)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
@@ -1815,26 +1846,7 @@ static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, co
     if (!e && n.e.kind != SFS_FILE) e = SFS_INVALID;
     if (e || !capacity || offset >= n.e.size) return touched_result(&r, e, result_out);
     if (end > n.e.size) end = n.e.size;
-    /* Seek once. The next validated mapping also bounds a whole hole. Do
-     * not fetch the following mapping after satisfying the caller's range. */
-    cursor extents;
-    key start = number_key(offset / CELL);
-    e = cursor_start(&extents, &r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &start);
-    while (!e && offset + *read_count < end) {
-        uint64_t position = offset + *read_count;
-        const uint8_t *row; unsigned available;
-        e = cursor_window(&extents, &row, &available); if (e) break;
-        uint64_t mapped = available ? get64(row) * CELL : end;
-        if (mapped > position) {
-            size_t gap = (size_t)((mapped < end ? mapped : end) - position);
-            memset((uint8_t *)data + *read_count, 0, gap);
-            *read_count += gap;
-            position += gap;
-            if (position == end) break;
-        }
-        if (!available) { e = SFS_CORRUPT; break; }
-        e = read_cells(&extents, row, available, position, end, data, read_count);
-    }
+    e = read_extents(&r, n.extent, n.e.size, 0, offset, end, data, read_count);
     return touched_result(&r, e, result_out);
 }
 
@@ -1892,15 +1904,7 @@ static enum sfs_status read_xattr_target(sfs_image *h, sfs_view view, sfs_inode 
     e = xattr_read_target(&r, view, id, pin, name, length, row); if (e) return touched_result(&r, e, result_out);
     uint64_t size = get64(row + 272); if (!decode_ref(row + 280, &extent)) return touched_result(&r, SFS_CORRUPT, result_out);
     if (end > size) end = size;
-    while (offset < end) {
-        uint64_t block = offset / CELL; key k = number_key(block); int found;
-        e = index_get(&r, extent, MAP_EXTENT, UINT64_MAX, size, &k, row, &found); if (e) break;
-        unsigned visible = block + 1 == dense_count(size) && size % CELL ? (unsigned)(size % CELL) : CELL;
-        reference raw; if (!found || get64(row) != block || get16(row + 64) != visible || !decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; break; }
-        uint8_t bytes[CELL]; e = raw_read(&r, &raw, extent.offset, visible, 0, bytes); if (e) break;
-        size_t start = (size_t)(offset % CELL), count = visible - start; if (count > end - offset) count = (size_t)(end - offset);
-        memcpy((uint8_t *)data + *read_count, bytes + start, count); *read_count += count; offset += count;
-    }
+    e = read_extents(&r, extent, size, 1, offset, end, data, read_count);
     return touched_result(&r, e, result_out);
 }
 enum sfs_status sfs_image_read_xattr(sfs_image *h, sfs_view v, sfs_inode id, const void *n, size_t len, uint64_t offset, void *data, size_t size, size_t *count, sfs_result *r) { return read_xattr_target(h, v, id, NULL, n, len, offset, data, size, count, r); }

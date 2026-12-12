@@ -660,7 +660,7 @@ for line in sys.stdin:
                 {'directory': str(destination), 'parent': pair(destination), 'component': 'image.sfs',
                  'before_create': lambda: None}, 1 << 28)
             assert result['candidate_complete'], result
-            assert result['resources']['xattr_memory_high_water'] == 32768, result
+            assert result['resources']['xattr_memory_high_water'] == 65536, result
             assert result['resources']['scratch_bytes'] > len(value), result
             print(json.dumps({'directory': str(destination), 'size': len(value), 'sha256': hashlib.sha256(value).hexdigest(), 'result': result}))
         ''')

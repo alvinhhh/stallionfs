@@ -3303,7 +3303,7 @@ static void xattr_values(void) {
     const size_t lengths[] = {4095, 4096, 4097, 65537};
     for (unsigned which = 0; which < 4; which++) {
         size_t n = lengths[which]; unsigned char *value = malloc(n), *out = malloc(n + 2); assert(value && out);
-        for (size_t i = 0; i < n; i++) value[i] = (unsigned char)(i * 73 + 19);
+        for (size_t i = 0; i < n; i++) value[i] = (unsigned char)(i * 73 + 19 + i / CELL);
         XEXPECT(sfs_image_begin(h, &r), SFS_OK); metadata_clock(650 + which); XEXPECT(sfs_image_set_xattr(h, 1, "range", 5, value, n, &r), SFS_OK); assert(clock_calls == 1); metadata_commit(h); xattr_expect(h, 0, 1, "range", 5, value, n);
         const uint64_t offsets[] = {0, 4094, 4096, n, n + 1};
         for (unsigned j = 0; j < 5; j++) {
@@ -3311,6 +3311,24 @@ static void xattr_values(void) {
             XEXPECT(sfs_image_read_xattr(h, 0, 1, "range", 5, offsets[j], capacity ? out + 1 : NULL, capacity, &got, &r), SFS_OK);
             size_t expected = offsets[j] >= n ? 0 : n - (size_t)offsets[j]; if (expected > capacity) expected = capacity;
             assert(got == expected && (!got || !memcmp(out + 1, value + offsets[j], got)) && out[0] == 0xA5 && out[expected + 1] == 0xA5);
+        }
+        if (n == 65537) {
+            /* The warmed extent leaf describes 17 consecutive cells. Dense
+             * reads use the same verified-prefix boundary as file reads. */
+            reset("", 0);
+            xattr_expect(h, 0, 1, "range", 5, value, n);
+            assert(reads == 3 && image_read_bytes == 17*CELL);
+            for (unsigned fault = 0; fault < 2; ++fault) {
+                xattr_expect(h, 0, 1, "range", 5, value, n);
+                reset(fault ? "short_group" : "flip_group", 1);
+                size_t got = 0; memset(out, 0xA5, n + 2);
+                XEXPECT(sfs_image_read_xattr(h, 0, 1, "range", 5, 9, out, n, &got, &r), fault ? SFS_IO : SFS_CORRUPT);
+                assert(hit == 1 && r.poisoned && got == 2*CELL-9 && !memcmp(out, value+9, got));
+                for (size_t i = got; i < n+2; ++i) assert(out[i] == 0xA5);
+                reset("", 0);
+                close_image(h);
+                open_image(&h);
+            }
         }
         free(value); free(out);
     }

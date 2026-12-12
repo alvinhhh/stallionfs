@@ -13,17 +13,29 @@
 
 static size_t visits, inventory_reads, fault_at;
 static uint64_t inventory_bytes;
-enum { MAP_REAL, MAP_DROP, MAP_MOVE, MAP_EXTRA };
+enum { MAP_REAL, MAP_DROP, MAP_MOVE, MAP_INNER, MAP_EXTRA };
 static int map_fault;
+static size_t successors, holes;
 static enum sfs_status query_map(sfs_image *image, sfs_view view, uint64_t generation,
         const uint8_t digest[32], sfs_inode id, uint64_t start, const sfs_verify_budget *budget,
         uint64_t *block, int *found, sfs_result *result) {
+    ++successors;
     enum sfs_status status = sfs_image_next_mapped_block(image, view, generation, digest,
                                                         id, start, budget, block, found, result);
     if (status != SFS_OK) return status;
     if (map_fault == MAP_DROP && *found && *block == 8192) *found = 0;
     if (map_fault == MAP_MOVE && *found && *block == 8192) --*block;
     if (map_fault == MAP_EXTRA && !*found) { *block = start; *found = 1; }
+    return status;
+}
+static enum sfs_status query_region(sfs_image *image, sfs_view view, uint64_t generation,
+        const uint8_t digest[32], sfs_inode id, uint64_t start, enum sfs_seek_region region,
+        const sfs_verify_budget *budget, uint64_t *offset, int *found, sfs_result *result) {
+    assert(region == SFS_SEEK_HOLE);
+    ++holes;
+    enum sfs_status status = sfs_image_seek_region(image, view, generation, digest,
+                                                  id, start, region, budget, offset, found, result);
+    if (status == SFS_OK && map_fault == MAP_INNER && *found && !start) *offset = 4096;
     return status;
 }
 static struct dirent *count_readdir(DIR *dir) {
@@ -40,7 +52,9 @@ static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
 #define readdir count_readdir
 #define pread count_pread
 #define sfs_image_next_mapped_block query_map
+#define sfs_image_seek_region query_region
 #include "../stallionfs/_native_import.c"
+#undef sfs_image_seek_region
 #undef sfs_image_next_mapped_block
 #undef pread
 #undef readdir
@@ -137,7 +151,10 @@ static void check_deep_reopen(void) {
 static void sparse_files(int fd) {
     int f = openat(fd, "islands", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
     char zero[4096] = {0};
-    assert(f >= 0 && pwrite(f, "abc", 3, 0) == 3);
+    assert(f >= 0);
+    for (off_t i = 0; i < (1 << 20); i += (off_t)sizeof(zero))
+        assert(pwrite(f, zero, sizeof(zero), i) == (ssize_t)sizeof(zero));
+    assert(pwrite(f, "abc", 3, 0) == 3);
     assert(pwrite(f, zero, sizeof(zero), 32 << 20) == (ssize_t)sizeof(zero));
     assert(pwrite(f, "z", 1, 64 << 20) == 1 && !close(f));
     f = openat(fd, "blank", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
@@ -162,7 +179,9 @@ static void check_sparse(importer *c, const char *destination) {
     assert(first_end >= (off_t)CELL && first_end < (16 << 20));
     assert(zero_end >= (32 << 20) + (off_t)CELL && zero_end < (64 << 20));
     assert(referenced == (uint64_t)first_end + (uint64_t)(zero_end - (32 << 20)) + CELL);
+    successors = holes = 0;
     assert(!verify_file(c, fd, &file, referenced));
+    assert(successors == 4 && holes >= 1 && holes <= 3);
     for (map_fault = MAP_DROP; map_fault <= MAP_EXTRA; ++map_fault) {
         c->report->reason = NULL;
         assert(verify_file(c, fd, &file, referenced) < 0);

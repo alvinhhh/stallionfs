@@ -1070,7 +1070,7 @@ file as data gets a full byte comparison. Missing, additional or displaced
 mappings, invalid boundaries and changes to either data or range membership
 block publication.
 
-The native importer reads large `com.apple.ResourceFork` values in 32 KiB
+The native importer reads large `com.apple.ResourceFork` values in 64 KiB
 windows when the last byte is addressable and the host supports Darwin's
 [positioned xattr reads](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getxattr.2).
 It compares each window with the retained bytes before staging its image cells
