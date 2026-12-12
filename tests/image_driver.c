@@ -272,6 +272,10 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
     if (is("read_eintr") && !hit++) { errno = EINTR; return -1; }
     if (is("read_zero") && reads == target) { hit++; return 0; }
     if (is("read_error") && reads == target) { hit++; errno = EIO; return -1; }
+    if (is("short_group")) {
+        if (reads == 1) { assert(n == 8 * CELL); n = 2 * CELL + 31; }
+        else { hit++; errno = EIO; return -1; }
+    }
     if (is("read_short") && n > 17) n = 17;
     ssize_t result = pread(fd, p, n, at);
     if (targeted_readback && result > 0) {
@@ -281,6 +285,10 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
         append_readback.complete = append_readback.consumed == CELL;
     }
     if (result > 0 && is("flip_read") && reads == target) { ((unsigned char *)p)[0] ^= 1; hit++; }
+    if (result > 0 && is("flip_group") && reads == 1) {
+        assert(result == 8 * CELL);
+        ((unsigned char *)p)[2 * CELL + 19] ^= 1; hit++;
+    }
     if (result > 0) image_read_bytes += (size_t)result;
     if (result > 0) for (unsigned i = 0; i < watch_count; i++) {
         uint64_t start = (uint64_t)at, end = start + (size_t)result;
@@ -4674,6 +4682,33 @@ static void range_reads(void) {
     assert(!count);
     OK(sfs_image_read(h, 0, id, size - 10, got, 10, &count, &r));
     assert(count == 10 && !memcmp(expected + size - 10, got, count));
+    /* One leaf of consecutive data. Test both an invalid digest in the
+     * middle of a group and an I/O error partway through its third cell. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_add_metadata(h, 1, "compact", 7, SFS_FILE, &mode, &id, &r));
+    for (size_t i = 0; i < 16 * CELL; ++i) expected[i] = (unsigned char)(i / CELL + 1);
+    OK(sfs_image_write(h, id, 0, expected, 16 * CELL, &r));
+    OK(sfs_image_commit(h, &r));
+    clock_calls = 0;
+    for (unsigned pass = 0; pass < 2; ++pass) {
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count));
+        reset("", 0);
+        OK(sfs_image_read(h, 0, id, 7, got, 16 * CELL - 12, &count, &r));
+        assert(count == 16 * CELL - 12 && !memcmp(got, expected + 7, count));
+        assert(reads == 2 && image_read_bytes == 16 * CELL);
+        reset("", 0);
+        OK(sfs_image_read(h, 0, id, 1, got, CELL, &count, &r));
+        assert(reads == 1 && image_read_bytes == 2 * CELL && count == CELL);
+        reset(pass ? "short_group" : "flip_group", 1);
+        memset(got, 0xa5, 16 * CELL);
+        assert(sfs_image_read(h, 0, id, 7, got, 16 * CELL - 7, &count, &r) == (pass ? SFS_IO : SFS_CORRUPT));
+        assert(hit == 1 && r.poisoned && count == 2 * CELL - 7 && !memcmp(got, expected + 7, count));
+        for (size_t i = count; i < 16 * CELL; ++i) assert(got[i] == 0xa5);
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+    }
     close_image(h);
     free(expected); free(got);
 }

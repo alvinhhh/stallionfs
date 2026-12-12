@@ -790,8 +790,11 @@ retains per-row checks and charges.
 
 Range reads seek the first applicable extent once and follow the checked
 cursor. Each gap up to the next mapping or requested end produces zero bytes.
-Mapped data is reread and hashed before copying. A failure leaves only the
-already verified prefix in the caller's buffer.
+Within one checked leaf, up to eight logically and physically consecutive
+cells share one positional read into a 32 KiB buffer. The last cell must
+intersect the request. Every cell is reread, hashed and checked for hidden
+tail zeros before copying. A corrupt cell or short read followed by an error
+leaves only the already verified prefix in the caller's buffer.
 
 Let E be actual EOF including tails, K the tentative batch's exact changed extent
 pages and Hi the checked inode height. A same-batch write of c changed cells reserves

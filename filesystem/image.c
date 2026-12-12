@@ -205,8 +205,18 @@ static enum sfs_status read_result(sfs_image *h, enum sfs_status code, enum sfs_
     if (h && h->policy != RECOVERY && (code == SFS_IO || code == SFS_CORRUPT || code == SFS_RECOVERY_REQUIRED || code == SFS_UNSUPPORTED)) { h->poisoned = 1; h->phase = phase; discard(h); }
     return result(h, code, phase, error, r);
 }
+static size_t read_prefix(int fd, void *buffer, size_t n, uint64_t at) {
+    size_t done = 0;
+    while (done < n) {
+        ssize_t k = pread(fd, (uint8_t *)buffer + done, n - done, (off_t)(at + done));
+        if (k < 0) { if (errno == EINTR) continue; break; }
+        if (!k || (size_t)k > n - done) { errno = EIO; break; }
+        done += (size_t)k;
+    }
+    return done;
+}
 static int read_exact(int fd, void *buffer, size_t n, uint64_t at) {
-    uint8_t *p = buffer; while (n) { ssize_t k = pread(fd, p, n, (off_t)at); if (k < 0 && errno == EINTR) continue; if (k <= 0) { if (!k) errno = EIO; return -1; } if ((size_t)k > n) { errno = EIO; return -1; } p += k; n -= (size_t)k; at += (uint64_t)k; } return 0;
+    return read_prefix(fd, buffer, n, at) == n ? 0 : -1;
 }
 static int write_exact(int fd, const void *buffer, size_t n, uint64_t at) {
     const uint8_t *p = buffer; while (n) { ssize_t k = pwrite(fd, p, n, (off_t)at); if (k < 0 && errno == EINTR) continue; if (k <= 0) { if (!k) errno = EIO; return -1; } if ((size_t)k > n) { errno = EIO; return -1; } p += k; n -= (size_t)k; at += (uint64_t)k; } return 0;
@@ -592,20 +602,35 @@ static enum sfs_status cursor_start(cursor *c, reader *r, reference root, unsign
         c->frames[c->depth++] = (cursor_frame){ .ref = child, .before = f->ref.offset, .context = ctx };
     }
 }
-static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) {
-    *found = 0;
+/* Borrow a checked leaf until the next metadata access on this handle. */
+static enum sfs_status cursor_window(cursor *c, const uint8_t **rows, unsigned *count) {
+    *count = 0;
     while (c->depth) {
         cursor_frame *f = &c->frames[c->depth - 1]; const uint8_t *b;
         enum sfs_status e = page_read(c->reader, &f->ref, f->before, f->context, &b); if (e) return e;
         unsigned n = page_count(b); if (f->index > n) return SFS_CORRUPT;
         if (f->index == n) { c->depth--; continue; }
+        if (!f->context.level) {
+            *rows = row_at(b, c->map, f->index, c->reader->a.minor);
+            *count = n - f->index;
+            return SFS_OK;
+        }
         unsigned i = f->index++;
-        if (!f->context.level) { memset(out, 0, MAX_ROW); memcpy(out, row_at(b, c->map, i, c->reader->a.minor), stride(c->map, 0, c->reader->a.minor)); *found = 1; return SFS_OK; }
         if (c->depth == MAX_HEIGHT) return SFS_CORRUPT;
         reference child; if (!child_ref(row_at(b, c->map, i, c->reader->a.minor), c->map, &child)) return SFS_CORRUPT;
         context ctx = child_context(b, i, f->context);
         c->frames[c->depth++] = (cursor_frame){ .ref = child, .before = f->ref.offset, .context = ctx };
     } return SFS_OK;
+}
+static enum sfs_status cursor_next(cursor *c, uint8_t out[MAX_ROW], int *found) {
+    const uint8_t *rows; unsigned count; *found = 0;
+    enum sfs_status e = cursor_window(c, &rows, &count);
+    if (e || !count) return e;
+    c->frames[c->depth-1].index++;
+    memset(out, 0, MAX_ROW);
+    memcpy(out, rows, stride(c->map, 0, c->reader->a.minor));
+    *found = 1;
+    return SFS_OK;
 }
 static enum sfs_status index_get(reader *r, reference root, unsigned map, uint64_t next, uint64_t eof, const key *k, uint8_t out[MAX_ROW], int *found) {
     cursor c; enum sfs_status e = cursor_start(&c, r, root, map, next, eof, k); if (e) return e;
@@ -1677,6 +1702,41 @@ enum sfs_status sfs_image_lookup(sfs_image *h, sfs_view view, sfs_inode parent, 
     if (!e) { e = node_get(&r, &ns, get64(row + 267), 1, &n); if (e == SFS_NOT_FOUND) e = SFS_CORRUPT; if (!e) { e = r.a.minor == 6 ? name_member(&r, &ns, &n, &k) : (n.e.parent != parent || n.e.name_length != length || memcmp(n.e.name, name, length)) ? SFS_CORRUPT : SFS_OK; if (!e) { n.e.parent = parent; n.e.name_length = length; memset(n.e.name, 0, sizeof(n.e.name)); memcpy(n.e.name, name, length); } } }
     if (!e) *out = n.e; return touched_result(&r, e, result_out);
 }
+/* A leaf has already authenticated all row fields and bounds. Borrow its
+ * bytes only while doing raw I/O (no intervening metadata cache accesses).
+ * Combine adjacent logical AND physical cells, within the requested range.
+ * A short transfer can expose only its independently verified whole cells. */
+static enum sfs_status read_cells(cursor *c, const uint8_t *row, unsigned available,
+                                  uint64_t position, uint64_t end, uint8_t *out, size_t *count) {
+    reader *r = c->reader;
+    enum { CELLS = 8 };
+    uint8_t bytes[CELLS * CELL];
+    uint64_t block = get64(row), physical = get64(row + 16);
+    if (block != position / CELL) return SFS_CORRUPT;
+    unsigned run = 1;
+    while (run < available && run < CELLS && (block + run) * CELL < end) {
+        const uint8_t *next = row + run * 72;
+        if (get64(next) != block + run || get64(next + 16) != physical + run * CELL) break;
+        run++;
+    }
+    size_t got = read_prefix(r->h->fd, bytes, run * CELL, physical);
+    int error = errno;
+    for (unsigned i = 0; i < run; ++i, row += 72) {
+        if (got < (i+1) * CELL) { r->error = error; r->phase = SFS_PHASE_READ; return SFS_IO; }
+        const uint8_t *data = bytes + i * CELL;
+        uint8_t digest[32]; unsigned visible = get16(row + 64);
+        hash_cell(data, RAW, r->a.uuid, digest, r->a.minor);
+        if (memcmp(digest, row + 32, sizeof(digest)) || !zero(data + visible, CELL - visible)) return SFS_CORRUPT;
+        size_t first = position % CELL;
+        size_t n = CELL - first;
+        if (n > end - position) n = (size_t)(end - position);
+        memcpy(out + *count, data + first, n);
+        *count += n;
+        position += n;
+    }
+    c->frames[c->depth-1].index += run;
+    return SFS_OK;
+}
 static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, const sfs_pin *pin, uint64_t offset, void *data, size_t capacity, size_t *read_count, sfs_result *result_out) {
     enum sfs_status e = pin ? pin_gate(h, 0, 0, result_out) : ready(h, 0, 0, result_out); if (e) return e; if (!read_count || (capacity && !data)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out); *read_count = 0;
     uint64_t end; if (!add64(offset, capacity, &end)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
@@ -1694,9 +1754,9 @@ static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, co
     e = cursor_start(&extents, &r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &start);
     while (!e && offset + *read_count < end) {
         uint64_t position = offset + *read_count;
-        uint8_t row[MAX_ROW]; int found;
-        e = cursor_next(&extents, row, &found); if (e) break;
-        uint64_t mapped = found ? get64(row) * CELL : end;
+        const uint8_t *row; unsigned available;
+        e = cursor_window(&extents, &row, &available); if (e) break;
+        uint64_t mapped = available ? get64(row) * CELL : end;
         if (mapped > position) {
             size_t gap = (size_t)((mapped < end ? mapped : end) - position);
             memset((uint8_t *)data + *read_count, 0, gap);
@@ -1704,13 +1764,8 @@ static enum sfs_status read_target(sfs_image *h, sfs_view view, sfs_inode id, co
             position += gap;
             if (position == end) break;
         }
-        reference raw; uint8_t bytes[CELL];
-        if (!found || position - mapped >= CELL || !decode_ref(row + 8, &raw)) { e = SFS_CORRUPT; break; }
-        e = raw_read(&r, &raw, r.a.end, get16(row + 64), 0, bytes); if (e) break;
-        size_t amount = CELL - (size_t)(position - mapped);
-        if (amount > end - position) amount = (size_t)(end - position);
-        memcpy((uint8_t *)data + *read_count, bytes + (size_t)(position - mapped), amount);
-        *read_count += amount;
+        if (!available) { e = SFS_CORRUPT; break; }
+        e = read_cells(&extents, row, available, position, end, data, read_count);
     }
     return touched_result(&r, e, result_out);
 }
