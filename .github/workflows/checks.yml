@@ -22,7 +22,7 @@ on:
       workload-set:
         description: Offline image workloads to measure
         type: choice
-        options: [all, image, workspace]
+        options: [all, image, workspace, sparse]
         default: all
         required: false
 permissions:
@@ -67,8 +67,24 @@ jobs:
         working-directory: candidate
         run: |
           python -I -B -m unittest discover -s tests -p test_native_directory_clone_probe.py -k test_workflow_routes_each_mode_and_artifact_explicitly -v
-          python -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py -k test_phase_coverage_and_legacy_context_convergence -v
           python -I -B -m unittest discover -s tests -p test_image.py -v
+      - name: Check the native importer and diagnostic routing in isolation
+        if: always() && !cancelled()
+        working-directory: candidate
+        run: |
+          # These tests import both extensions. Build the bridge without the Git payload.
+          python -I -B -m venv --without-pip "$RUNNER_TEMP/image-env"
+          py="$RUNNER_TEMP/image-env/bin/python"
+          pkg=$("$py" -I -B -c 'import sysconfig; print(sysconfig.get_path("platlib"))')/stallionfs
+          mkdir "$pkg"
+          cp stallionfs/*.py "$pkg/"
+          include=$("$py" -I -B -c 'import sysconfig; print(sysconfig.get_path("include"))')
+          version=$("$py" -I -B -c 'import stallionfs; print(stallionfs.__version__)')
+          clang -O2 -bundle -undefined dynamic_lookup -I"$include" stallionfs/{_scan,_tree,_walk}.c -o "$pkg/_scan.so"
+          clang -O2 -bundle -undefined dynamic_lookup -I"$include" -Ifilesystem stallionfs/{_image,_native_import}.c filesystem/image.c -o "$pkg/_image.so"
+          clang -O2 -DSTALLIONFS_VERSION="\"$version\"" stallionfs/{_main,_tree,_walk}.c -o "$RUNNER_TEMP/image-env/bin/sfs"
+          "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py -k test_phase_coverage_and_legacy_context_convergence -v
+          "$py" -I -B -m unittest discover -s tests -p test_cli.py -k test_native_import -v
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})

@@ -1043,6 +1043,16 @@ attributes, sparse ranges and contents are checked again during comparison.
 These checks detect observable change and require a quiescent private input;
 they do not make an atomic host snapshot.
 
+Both comparisons independently enumerate the host's data ranges using
+[Darwin's data and hole seeks](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/lseek.2#L122-L153).
+They check the ranges against the captured inventory, compare every data byte
+and exhaust the committed image's ordered block map, including allocated
+zero blocks. Matching file lengths and exactly matching maps let the importer
+skip the intervening holes on both sides. A host that describes an entire
+file as data gets a full byte comparison. Missing, additional or displaced
+mappings, invalid boundaries and changes to either data or range membership
+block publication.
+
 Xattr values use their actual reported/core/platform lengths and one complete
 value allocation at a time. Darwin's complete xattr-name list uses a retained
 scratch mapping. There is no fixed tree-entry or xattr-value refusal threshold.

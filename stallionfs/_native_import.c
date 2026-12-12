@@ -299,27 +299,33 @@ done:
     if (munmap(names,mapped)) { if (!c->report->cleanup_error) c->report->cleanup_error=errno; fail(c,"io",errno); failed=1; }
     return failed ? -1 : 0;
 }
-static int sparse_ranges(importer *c,int fd,record *r,int capture) {
-    uint64_t pos=0,count=0,offset=capture ? c->range_end : r->ranges, size=(uint64_t)r->captured.st_size;
-    if (capture) r->ranges=offset;
-    while (pos<size) {
-        if (poll(c)) return -1;
-        errno=0; off_t data=lseek(fd,(off_t)pos,SEEK_DATA);
-        if (data<0 && errno==ENXIO) break;
-        if (data<0) return fail(c,"unsupported-sparse-layout",errno);
-        off_t hole=lseek(fd,data,SEEK_HOLE);
-        if (hole<0) return fail(c,"unsupported-sparse-layout",errno);
-        if ((uint64_t)data<pos || (uint64_t)data>=size || hole<=data || (uint64_t)hole>size ||
-            (uint64_t)data % CELL || ((uint64_t)hole!=size && (uint64_t)hole % CELL)) return fail(c,"unsupported-sparse-layout",ENOTSUP);
-        range now={(uint64_t)data,(uint64_t)hole},saved;
-        if (capture) { if (transfer(c,c->ranges,&now,sizeof(now),offset,1)) return -1; }
-        else if (count>=r->range_count || transfer(c,c->ranges,&saved,sizeof(saved),offset,0) || saved.start!=now.start || saved.end!=now.end) return fail(c,"source-changed",ESTALE);
-        if (add_size(c,offset,sizeof(now),&offset)) return -1;
-        count++; pos=(uint64_t)hole;
+/* One checked interpretation of SEEK_DATA/SEEK_HOLE for both capture and
+ * verification. A filesystem that reports the entire file as data takes
+ * the dense path. Never infer a hole from zero contents or st_blocks. */
+static int next_range(importer *c,int fd,uint64_t pos,uint64_t size,range *area) {
+    if (pos>=size) return 0;
+    if (poll(c)) return -1;
+    errno=0; off_t data=lseek(fd,(off_t)pos,SEEK_DATA);
+    if (data<0 && errno==ENXIO) return 0;
+    if (data<0) return fail(c,"unsupported-sparse-layout",errno);
+    off_t hole=lseek(fd,data,SEEK_HOLE);
+    if (hole<0) return fail(c,"unsupported-sparse-layout",errno);
+    if ((uint64_t)data<pos || (uint64_t)data>=size || hole<=data || (uint64_t)hole>size ||
+        (uint64_t)data % CELL || ((uint64_t)hole!=size && (uint64_t)hole % CELL))
+        return fail(c,"unsupported-sparse-layout",ENOTSUP);
+    *area=(range){(uint64_t)data,(uint64_t)hole};
+    return 1;
+}
+static int capture_ranges(importer *c,int fd,record *r) {
+    uint64_t pos=0;
+    r->ranges=c->range_end; r->range_count=0;
+    range area; int found;
+    while ((found=next_range(c,fd,pos,(uint64_t)r->captured.st_size,&area))>0) {
+        if (transfer(c,c->ranges,&area,sizeof(area),c->range_end,1) ||
+            add_size(c,c->range_end,sizeof(area),&c->range_end)) return -1;
+        r->range_count++; pos=area.end;
     }
-    if (capture) { c->range_end=offset; r->range_count=count; }
-    else if (count!=r->range_count) return fail(c,"source-changed",ESTALE);
-    return 0;
+    return found;
 }
 /* Read a directory once in arbitrary host order. Small directories stay in
  * one 64 KiB page. For wider directories, merge sorted runs in the existing
@@ -434,7 +440,7 @@ static int inventory(importer *c) {
         c->current=i; record r; if (get_record(c,i,&r)) return -1;
         int fd=open_record(c,i); if (fd<0) return -1;
         int failed=empty_acl(c,fd) || attributes(c,fd,&r,1,0);
-        if (!failed && S_ISREG(r.captured.st_mode)) failed=sparse_ranges(c,fd,&r,1);
+        if (!failed && S_ISREG(r.captured.st_mode)) failed=capture_ranges(c,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {
             char target[4097]; size_t n=0;
             failed=read_target(c,&r,target,&n);
@@ -719,30 +725,41 @@ static int read_target(importer *c,const record *r,char target[4097],size_t *len
     if (!failed) *length=(size_t)n;
     return failed ? -1 : 0;
 }
-static int verify_file(importer *c,int fd,const record *r) {
-    if (sparse_ranges(c,fd,(record *)r,0)) return -1;
+static int verify_file(importer *c,int fd,const record *r,uint64_t referenced) {
+    /* EOF already matches. Compare the observed ranges to the inventory,
+     * every data byte to the image, and every mapped position to the observed
+     * ranges. Exhausting both maps proves both complements consist of holes. */
+    uint64_t pos=0,offset=r->ranges,count=0,seek=0,actual=0,mapped=0;
     unsigned char host[65536],stored[65536];
-    for (uint64_t at=0;at<(uint64_t)r->captured.st_size;) {
-        size_t n=(uint64_t)r->captured.st_size-at>sizeof(host) ? sizeof(host) : (size_t)((uint64_t)r->captured.st_size-at),got=0;
-        if (transfer(c,fd,host,n,at,0) || core(c,sfs_image_read(c->image,0,r->inode,at,stored,n,&got,&c->report->original))) return -1;
-        if (got!=n || memcmp(host,stored,n)) return fail(c,"verification-mismatch",EIO);
-        at+=n;
-    }
-    uint64_t seek=0,actual=0;
-    for (uint64_t i=0;i<r->range_count;i++) {
-        range area; if (transfer(c,c->ranges,&area,sizeof(area),r->ranges+i*sizeof(area),0)) return -1;
-        for (uint64_t block=area.start/CELL;block<(area.end/CELL+!!(area.end%CELL));block++) {
+    range area; int present;
+    while ((present=next_range(c,fd,pos,(uint64_t)r->captured.st_size,&area))>0) {
+        range saved;
+        if (count>=r->range_count || transfer(c,c->ranges,&saved,sizeof(saved),offset,0) ||
+            saved.start!=area.start || saved.end!=area.end) return fail(c,"source-changed",ESTALE);
+        if (add_size(c,offset,sizeof(saved),&offset)) return -1;
+        count++; pos=area.end;
+        for (uint64_t at=area.start;at<area.end;) {
+            size_t n=area.end-at>sizeof(host) ? sizeof(host) : (size_t)(area.end-at),got=0;
+            if (transfer(c,fd,host,n,at,0) || core(c,sfs_image_read(c->image,0,r->inode,at,stored,n,&got,&c->report->original))) return -1;
+            if (got!=n || memcmp(host,stored,n)) return fail(c,"verification-mismatch",EIO);
+            at+=n;
+        }
+        uint64_t end=area.end/CELL+!!(area.end%CELL);
+        for (uint64_t block=area.start/CELL;block<end;block++) {
             int found=0;
             if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
                 r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
             if (!found || actual!=block) return fail(c,"verification-mismatch",EIO);
-            seek=actual+1;
+            if (mapped>UINT64_MAX-CELL) return fail(c,"representation-limit",EOVERFLOW);
+            mapped+=CELL; seek=actual+1;
         }
     }
+    if (present<0) return -1;
+    if (count!=r->range_count) return fail(c,"source-changed",ESTALE);
     int found=0;
     if (core(c,sfs_image_next_mapped_block(c->image,0,c->report->commit.generation,c->report->commit.root_digest,
         r->inode,seek,&c->report->budget,&actual,&found,&c->report->original))) return -1;
-    return found ? fail(c,"verification-mismatch",EIO) : 0;
+    return found || mapped!=referenced ? fail(c,"verification-mismatch",EIO) : 0;
 }
 static int compare(importer *c) {
     for (uint64_t i=0;i<c->count;i++) {
@@ -759,18 +776,7 @@ static int compare(importer *c) {
             m.link_count!=(S_ISDIR(r.captured.st_mode) ? 1 : (uint64_t)r.captured.st_nlink) ||
             (!S_ISDIR(r.captured.st_mode) && m.entry.size!=(uint64_t)r.captured.st_size))) failed=fail(c,"verification-mismatch",EIO);
         if (!failed) failed=empty_acl(c,fd) || attributes(c,fd,&r,0,0) || verify_attributes(c,&r);
-        if (!failed && S_ISREG(r.captured.st_mode)) {
-            uint64_t mapped=0;
-            for (uint64_t j=0;j<r.range_count;j++) {
-                range area;
-                if (transfer(c,c->ranges,&area,sizeof(area),r.ranges+j*sizeof(area),0)) { failed=1; break; }
-                uint64_t blocks=area.end/CELL+!!(area.end%CELL)-area.start/CELL;
-                if (blocks>UINT64_MAX/CELL || mapped>UINT64_MAX-blocks*CELL) { failed=fail(c,"representation-limit",EOVERFLOW); break; }
-                mapped+=blocks*CELL;
-            }
-            if (!failed && mapped!=m.referenced_data_bytes) failed=fail(c,"verification-mismatch",EIO);
-            if (!failed) failed=verify_file(c,fd,&r);
-        }
+        if (!failed && S_ISREG(r.captured.st_mode)) failed=verify_file(c,fd,&r,m.referenced_data_bytes);
         if (!failed && S_ISDIR(r.captured.st_mode)) failed=verify_directory(c,i,fd,&r);
         if (!failed && S_ISLNK(r.captured.st_mode)) {
             char target[4097],original[4096],stored[4096]; size_t length=0,got=0;

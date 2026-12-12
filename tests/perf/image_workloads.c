@@ -1,4 +1,4 @@
-/* Paired offline image workloads. Only image.c is built with the I/O shims. */
+/* Paired offline image workloads. Instrument both the importer and image core. */
 #include "image.h"
 #include "_native_import.h"
 #include <dirent.h>
@@ -169,7 +169,7 @@ static void import_tree(const char *source, const char *destination, const char 
     struct stat s, d, st;
     CHECK(!stat(source, &s) && !stat(destination, &d));
     sfs_import_options options = {
-        .source = source, .destination = destination, .capacity = UINT64_C(2) << 30,
+        .source = source, .destination = destination, .capacity = UINT64_C(4) << 30,
         .source_identity = {(uint64_t)s.st_dev, (uint64_t)s.st_ino},
         .destination_identity = {(uint64_t)d.st_dev, (uint64_t)d.st_ino},
         .before_create = captured_inventory

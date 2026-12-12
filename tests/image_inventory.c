@@ -9,8 +9,23 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include "../stallionfs/_native_import.h"
 
 static size_t visits, inventory_reads, fault_at;
+static uint64_t inventory_bytes;
+enum { MAP_REAL, MAP_DROP, MAP_MOVE, MAP_EXTRA };
+static int map_fault;
+static enum sfs_status query_map(sfs_image *image, sfs_view view, uint64_t generation,
+        const uint8_t digest[32], sfs_inode id, uint64_t start, const sfs_verify_budget *budget,
+        uint64_t *block, int *found, sfs_result *result) {
+    enum sfs_status status = sfs_image_next_mapped_block(image, view, generation, digest,
+                                                        id, start, budget, block, found, result);
+    if (status != SFS_OK) return status;
+    if (map_fault == MAP_DROP && *found && *block == 8192) *found = 0;
+    if (map_fault == MAP_MOVE && *found && *block == 8192) --*block;
+    if (map_fault == MAP_EXTRA && !*found) { *block = start; *found = 1; }
+    return status;
+}
 static struct dirent *count_readdir(DIR *dir) {
     if (fault_at && visits == fault_at) { errno = EIO; return NULL; }
     struct dirent *d = readdir(dir);
@@ -19,11 +34,14 @@ static struct dirent *count_readdir(DIR *dir) {
 }
 static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
     inventory_reads++;
+    inventory_bytes += size;
     return pread(fd, p, size, offset);
 }
 #define readdir count_readdir
 #define pread count_pread
+#define sfs_image_next_mapped_block query_map
 #include "../stallionfs/_native_import.c"
+#undef sfs_image_next_mapped_block
 #undef pread
 #undef readdir
 
@@ -76,6 +94,44 @@ static int before_create(void *context) {
     (*calls)++;
     return 0;
 }
+static void sparse_files(int fd) {
+    int f = openat(fd, "islands", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+    char zero[4096] = {0};
+    assert(f >= 0 && pwrite(f, "abc", 3, 0) == 3);
+    assert(pwrite(f, zero, sizeof(zero), 32 << 20) == (ssize_t)sizeof(zero));
+    assert(pwrite(f, "z", 1, 64 << 20) == 1 && !close(f));
+    f = openat(fd, "blank", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+    assert(f >= 0 && !ftruncate(f, 128 << 20) && !close(f));
+}
+static void check_sparse(importer *c, const char *destination) {
+    record file;
+    uint64_t n;
+    assert(!child_named(c, 0, "islands", 7, &n, &file) && n != NONE && file.range_count == 3);
+    int fd = open("input/repo/islands", O_RDWR|O_CLOEXEC);
+    c->ranges = open("native-ranges", O_RDONLY|O_CLOEXEC);
+    assert(fd >= 0 && c->ranges >= 0);
+    sfs_result result;
+    assert(sfs_image_open_readonly(destination, "image.sfs", &c->image, &result) == SFS_OK);
+    sfs_metadata_entry metadata;
+    assert(sfs_image_stat_metadata(c->image, 0, file.inode, &metadata, &result) == SFS_OK);
+    uint64_t referenced = metadata.referenced_data_bytes;
+    assert(referenced == 3 * CELL && !verify_file(c, fd, &file, referenced));
+    for (map_fault = MAP_DROP; map_fault <= MAP_EXTRA; ++map_fault) {
+        c->report->reason = NULL;
+        assert(verify_file(c, fd, &file, referenced) < 0);
+        assert(c->report->reason && !strcmp(c->report->reason, "verification-mismatch"));
+    }
+    map_fault = MAP_REAL;
+    c->report->reason = NULL;
+    assert(pwrite(fd, "x", 1, 64 << 20) == 1);
+    assert(verify_file(c, fd, &file, referenced) < 0);
+    assert(c->report->reason && !strcmp(c->report->reason, "verification-mismatch"));
+    c->report->reason = NULL;
+    assert(pwrite(fd, "z", 1, 64 << 20) == 1 && pwrite(fd, "d", 1, 16 << 20) == 1);
+    assert(verify_file(c, fd, &file, referenced) < 0);
+    assert(c->report->reason && !strcmp(c->report->reason, "source-changed"));
+    assert(sfs_image_close(c->image, &result) == SFS_OK && !close(c->ranges) && !close(fd));
+}
 static void complete_import(void) {
     assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
     int fd = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -86,6 +142,7 @@ static void complete_import(void) {
         file_at(fd, name);
     }
     file_at(fd, "a"); file_at(fd, "aa");
+    sparse_files(fd);
     char longest[256]; memset(longest, 'z', 255); longest[255] = 0;
     file_at(fd, longest);
     assert(!mkdirat(fd, "sub", 0700));
@@ -104,13 +161,15 @@ static void complete_import(void) {
     };
     sfs_import_report report;
     inventory_reads = visits = 0;
+    inventory_bytes = 0;
     sfs_native_import(&opts, &report);
     if (report.reason) fprintf(stderr, "import failed: %s (%d) at %llu\n", report.reason, report.local_error, (unsigned long long)report.failed_record);
     assert(calls == 1 && report.candidate_complete && report.verified && !report.cleanup_error);
-    assert(report.entries == 2*NAME_PAGE + 7 && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    assert(report.entries == 2*NAME_PAGE + 9 && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
     /* One capture and both independent comparisons enumerate every name. */
     assert(visits == 3*(report.entries-1));
     assert(inventory_reads < 100*report.entries);
+    assert(inventory_bytes < (32u << 20));
     int inventory_fd = open("native-inventory", O_RDONLY|O_CLOEXEC);
     assert(inventory_fd >= 0);
     importer c = {.options=&opts, .report=&report, .inventory=inventory_fd, .count=report.entries};
@@ -121,6 +180,7 @@ static void complete_import(void) {
     assert(!child_named(&c, 0, "sub", 3, &sub, &link) && sub != NONE);
     assert(!child_named(&c, sub, "alias", 5, &alias, &link) && alias != NONE && link.inode == entry.inode);
     assert(!child_named(&c, sub, "aa", 2, &missing, &link) && missing == NONE);
+    check_sparse(&c, destination);
     assert(!close(inventory_fd));
 }
 int main(int argc, char **argv) {

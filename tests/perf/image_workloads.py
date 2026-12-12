@@ -1,5 +1,6 @@
 """Reproducible offline macOS image comparison. No mounts or external datasets."""
 import argparse
+import errno
 import hashlib
 import json
 import os
@@ -17,7 +18,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'wide')
+IMPORT_CASES = ('checkout', 'wide', 'sparse_import')
 MUTATIONS = frozenset(('export', 'resave', 'update'))
 
 
@@ -99,17 +100,54 @@ def summarize(pairs):
     return result
 
 
-def workspace(executable, directory, case, reference):
+def sparse_fixture(source, database):
+    """A mostly empty disk with a header, an allocated zero page and a partial tail."""
+    with (source / 'disk.raw').open('xb') as disk, database.open('rb') as db:
+        disk.write(db.read(4096))
+        disk.seek(1 << 30)
+        disk.write(bytes(4096))
+        disk.seek(2 << 30)
+        disk.write(b'StallionFS disk footer\n')
+    with (source / 'blank.raw').open('xb') as blank:
+        blank.truncate(512 << 20)
+    logical = data = 0
+    for path in source.iterdir():
+        size = path.stat().st_size
+        logical += size
+        with path.open('rb') as f:
+            pos = 0
+            while pos < size:
+                try:
+                    start = os.lseek(f.fileno(), pos, os.SEEK_DATA)
+                except OSError as exc:
+                    if exc.errno == errno.ENXIO:
+                        break
+                    raise
+                stop = os.lseek(f.fileno(), start, os.SEEK_HOLE)
+                if not pos <= start < stop <= size:
+                    raise ValueError('invalid sparse geometry')
+                data += stop - start
+                pos = stop
+    if not 8192 < data < 1 << 20:
+        raise ValueError('sparse fixture requires native hole reporting')
+    return {'logical_bytes': logical, 'source_data_bytes': data}
+
+
+def workspace(executable, directory, case, reference, database):
     source = directory / 'input' / 'repo'
     dest = directory / 'owned'
     source.mkdir(mode=0o700, parents=True)
     dest.mkdir(mode=0o700)
+    geometry = {}
     if case == 'checkout':
         files = source_paths(reference)
         for path in files:
             (source / path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             (source / path).write_bytes((reference / path).read_bytes())
         expected = len(files) + len({parent for path in files for parent in path.parents})
+    elif case == 'sparse_import':
+        expected = 3
+        geometry = sparse_fixture(source, database)
     else:
         # A flat cache of small, independently named objects in insertion order.
         expected = 2049
@@ -119,6 +157,7 @@ def workspace(executable, directory, case, reference):
     row = json.loads(run(executable, directory, 'import', source, dest, dest / 'image.sfs'))
     if row['units'] != expected:
         raise ValueError('incomplete tree import')
+    row.update(geometry)
     return row
 
 
@@ -139,10 +178,11 @@ def compare(reference, scratch, repeats, suite):
     report['corpus'] = corpus(reference, tree, db, revised)
     print('Corpus', report['corpus'], flush=True)
     seed = scratch / 'seed'
-    if suite != 'workspace':
+    if suite in ('all', 'image'):
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
-    cases = {'workspace': IMPORT_CASES, 'image': CASES, 'all': (*CASES, *IMPORT_CASES)}
+    cases = {'workspace': ('checkout', 'wide'), 'sparse': ('sparse_import',),
+             'image': CASES, 'all': (*CASES, *IMPORT_CASES)}
     for case in cases[suite]:
         pairs = []
         print('Measuring', case, flush=True)
@@ -152,7 +192,7 @@ def compare(reference, scratch, repeats, suite):
             for role in order:
                 with tempfile.TemporaryDirectory(dir=scratch) as tmp:
                     if case in IMPORT_CASES:
-                        row = workspace(scratch / role, Path(tmp), case, reference)
+                        row = workspace(scratch / role, Path(tmp), case, reference, db)
                     else:
                         dest = Path(tmp) / 'image'
                         shutil.copyfile(seed / 'image', dest)
@@ -163,8 +203,9 @@ def compare(reference, scratch, repeats, suite):
                     if case not in MUTATIONS and case not in IMPORT_CASES and any(row[k] for k in ('growth', 'writes', 'write_bytes')):
                         raise ValueError('read-only case wrote image bytes')
                     pair[role] = row
-            if pair['reference']['units'] != pair['candidate']['units']:
-                raise ValueError('work mismatch')
+            for metric in ('units', 'logical_bytes', 'source_data_bytes'):
+                if pair['reference'].get(metric) != pair['candidate'].get(metric):
+                    raise ValueError(f'work mismatch for {metric}')
             if rep:
                 pairs.append(pair)
         summary = summarize(pairs)
@@ -178,7 +219,7 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
-    parser.add_argument('--suite', choices=('all', 'workspace', 'image'), default='all')
+    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image'), default='all')
     args = parser.parse_args()
     if sys.platform != 'darwin' or os.geteuid() == 0:
         parser.error('run as an ordinary macOS user')
