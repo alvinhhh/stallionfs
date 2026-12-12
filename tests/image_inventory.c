@@ -391,6 +391,52 @@ static void check_global_admission(void) {
     assert(sfs_image_lookup(h, 0, 1, "repo", 4, &entry, &r) == SFS_NOT_FOUND);
     assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
 }
+/* An ordinary import fits exactly. Only the file attribute exceeds the
+ * limit, whether it arrives as a tag, a whole value or a positioned fork. */
+static void check_attribute_capacity(void) {
+    static unsigned char value[FORK_WINDOW+17];
+    const size_t lengths[] = {0, 32, 512, sizeof(value)};
+    for (size_t i = 0; i < sizeof(lengths)/sizeof(lengths[0]); ++i) {
+        char folder[32], source[PATH_MAX], destination[PATH_MAX];
+        snprintf(folder, sizeof(folder), "attr-cap-%zu", i);
+        assert(!mkdir(folder, 0700) && !chdir(folder));
+        assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
+        int fd = open("input/repo/z", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+        assert(fd >= 0 && write(fd, "x", 1) == 1);
+        if (lengths[i]) {
+            const char *name = i == 3 ? "com.apple.ResourceFork" : "org.test.tag";
+            assert(!fsetxattr(fd, name, value, lengths[i], 0, 0));
+        }
+        assert(!close(fd));
+        struct stat s, d;
+        assert(realpath("input/repo", source) && realpath("owned", destination));
+        assert(!stat(source, &s) && !stat(destination, &d));
+        int calls = 0;
+        sfs_import_options options = {
+            .source=source, .destination=destination, .capacity=10 * CELL,
+            .source_identity={(uint64_t)s.st_dev, (uint64_t)s.st_ino},
+            .destination_identity={(uint64_t)d.st_dev, (uint64_t)d.st_ino},
+            .before_create=before_create, .context=&calls
+        };
+        sfs_import_report report;
+        sfs_native_import(&options, &report);
+        assert(calls == 1 && report.entries == 2 && report.creation.status == SFS_OK);
+        assert(report.close_attempted && report.close.status == SFS_OK && !report.cleanup_error);
+        if (!i) {
+            assert(report.candidate_complete && report.commit.physical_end == 10 * CELL);
+        } else {
+            assert(report.reason && !strcmp(report.reason, "capacity"));
+            assert(report.failed_record == 1 && report.failure_path && !strcmp(report.failure_path, "z"));
+            assert(report.original.status == SFS_LIMIT && report.original.phase == SFS_PHASE_ADMISSION);
+            assert(report.original.limit_reason == SFS_LIMIT_APPEND_CAPACITY && report.original.physical_end == 9 * CELL);
+            assert(!report.original.transaction_active && !report.import_committed && !report.candidate_complete);
+            free(report.failure_path);
+        }
+        sfs_image *h = NULL; sfs_result r;
+        assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == (i ? 1u : 2u));
+        assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
+    }
+}
 static void complete_import(void) {
     assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
     int fd = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -643,7 +689,7 @@ static void check_many_attribute_names(void) {
 }
 
 enum { ALIAS_COUNT = 149 };
-enum alias_fault { ALIAS_OK, BAD_OWNER, DIRECTORY_OWNER, BAD_COUNT, WRONG_KEY, DUPLICATE_KEY, STOP_ALIAS };
+enum alias_fault { ALIAS_OK, BAD_OWNER, DIRECTORY_OWNER, BAD_COUNT, WRONG_KEY, DUPLICATE_KEY, ALIAS_FLAGS, ALIAS_TIME, STOP_ALIAS };
 typedef struct { enum alias_fault fault; unsigned entry, reverse; } alias_input;
 static int linked_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
     alias_input *src = context;
@@ -660,6 +706,8 @@ static int linked_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
         assert(id == 4);
         entry->parent = 3;
         entry->alias_of = src->fault == BAD_OWNER ? 4 : src->fault == DIRECTORY_OWNER ? 3 : 2;
+        if (src->fault == ALIAS_FLAGS) entry->metadata.flags = 2;
+        if (src->fault == ALIAS_TIME) entry->metadata.access.nanoseconds = 1;
         entry->length = 4;
         assert(snprintf((char *)entry->name, SFS_NAME_MAX, "k%03u", i-2) == 4);
     }
@@ -1112,6 +1160,7 @@ int main(int argc, char **argv) {
     check_runs();
     check_deep_reopen();
     check_alias_failure();
+    check_attribute_capacity();
     check_global_admission();
     complete_import();
     check_sorted_stream();

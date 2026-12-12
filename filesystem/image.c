@@ -3095,8 +3095,13 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
             e = SFS_INVALID; break;
         }
         if (input.alias_of) {
+            /* An extra name has no independent metadata. Check fields,
+             * never the implementation-defined padding in the input. */
+            const sfs_metadata_initial *m = &input.metadata;
             if (input.alias_of < 2 || input.alias_of >= id || input.kind || input.size || input.blocks ||
-                input.extra_names || !source->aliases) { e = SFS_INVALID; break; }
+                input.extra_names || !source->aliases || m->mode || m->uid || m->gid || m->flags || m->restore ||
+                m->birth.seconds || m->birth.nanoseconds || m->access.seconds || m->access.nanoseconds ||
+                m->modification.seconds || m->modification.nanoseconds) { e = SFS_INVALID; break; }
         } else if (id >= ns.next_inode || input.extra_names > aliases ||
                    (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY && input.kind != SFS_SYMLINK) ||
                    (input.kind == SFS_SYMLINK && (!input.size || input.size > SFS_SYMLINK_MAX || input.blocks != 1)) ||

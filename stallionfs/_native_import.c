@@ -397,8 +397,7 @@ static int attribute_value(importer *c,int fd,const record *r,const char *name,s
         fork_reader f={.c=c,.fd=fd,.name=name,.name_length=n,.length=size,
                        .saved=offset,.bytes=value,.id=r->inode};
         if (importing) {
-            if (sfs_image_load_xattr(c->image,r->inode,name,n,size,fork_cell,&f,&c->report->original)!=SFS_OK)
-                failed=fail(c,"core",0);
+            failed=core(c,sfs_image_load_xattr(c->image,r->inode,name,n,size,fork_cell,&f,&c->report->original));
         } else {
             for (size_t pos=0;pos<size;pos+=f.available)
                 if (fork_read(&f,pos,pass)) { failed=1; break; }
@@ -427,8 +426,7 @@ static int attribute_value(importer *c,int fd,const record *r,const char *name,s
                 tag->name=name; tag->name_length=n; tag->size=size;
                 memcpy(tag->bytes,value,size);
                 if (tags->count==SFS_LOAD_TAGS) failed=flush_tags(c,r,tags);
-            } else if (sfs_image_set_xattr(c->image,r->inode,name,n,value,size,&c->report->original)!=SFS_OK)
-                failed=fail(c,"core",0);
+            } else failed=core(c,sfs_image_set_xattr(c->image,r->inode,name,n,value,size,&c->report->original));
         }
     }
     free(value);
