@@ -17,7 +17,7 @@
 #define NONE UINT64_MAX
 /* These are private scratch records, never an image or recovery format.
  * Inventory and payloads remain disk-backed. Identity lookup uses O(unique
- * inodes) auxiliary RAM: 32-byte slots at at most half occupancy, with both
+ * inodes) auxiliary RAM: 16-byte slots at up to two-thirds occupancy, with both
  * tables resident while growing. Directory enumeration remains constant RAM. */
 typedef struct {
     struct stat captured;
@@ -31,7 +31,11 @@ typedef struct {
 } record;
 typedef struct { uint64_t start, end; } range;
 typedef struct { uint64_t length; uint32_t name_length; } attribute;
-typedef struct { uint64_t device, inode, earliest_plus_one, count; } identity_slot;
+/* All records belong to one admitted device. The index is needed only
+ * during capture, the link count only during the subsequent reverse pass. */
+typedef struct { uint64_t inode, state; } identity_slot;
+_Static_assert(sizeof(identity_slot)==16, "import identity slot");
+#define COUNTING_LINKS (UINT64_C(1)<<63)
 typedef struct {
     const sfs_import_options *options;
     sfs_import_report *report;
@@ -95,11 +99,12 @@ static uint64_t identity_hash(uint64_t device, uint64_t inode) {
     return key^(key>>31);
 }
 static identity_slot *identity_find(importer *c,identity_slot *table,size_t capacity,uint64_t device,uint64_t inode) {
+    if (device!=c->options->source_identity[0]) { fail(c,"unsafe-path",EXDEV); return NULL; }
     size_t at=(size_t)identity_hash(device,inode)&(capacity-1);
     for (size_t probes=0;probes<capacity;probes++,at=(at+1)&(capacity-1)) {
         if (poll(c)) return NULL;
         identity_slot *slot=&table[at];
-        if (!slot->earliest_plus_one || (slot->device==device && slot->inode==inode)) return slot;
+        if (!slot->state || slot->inode==inode) return slot;
     }
     fail(c,"representation-limit",EOVERFLOW); return NULL;
 }
@@ -113,8 +118,8 @@ static int identity_grow(importer *c) {
     for (size_t i=0;i<c->identity_capacity;i++) {
         if (poll(c)) { free(table); return -1; }
         identity_slot *old=&c->identities[i];
-        if (!old->earliest_plus_one) continue;
-        identity_slot *slot=identity_find(c,table,capacity,old->device,old->inode);
+        if (!old->state) continue;
+        identity_slot *slot=identity_find(c,table,capacity,c->options->source_identity[0],old->inode);
         if (!slot) { free(table); return -1; }
         *slot=*old;
     }
@@ -126,21 +131,57 @@ static int identity_capture(importer *c,uint64_t index,record *r) {
     uint64_t device=(uint64_t)r->captured.st_dev,inode=(uint64_t)r->captured.st_ino;
     identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,device,inode);
     if (!slot) return -1;
-    if (!slot->earliest_plus_one) {
-        if (c->identity_used>=c->identity_capacity/2) {
+    if (!slot->state) {
+        if (c->identity_used>=c->identity_capacity*2/3) {
             if (identity_grow(c)) return -1;
             slot=identity_find(c,c->identities,c->identity_capacity,device,inode);
             if (!slot) return -1;
         }
-        if (index==UINT64_MAX) return fail(c,"representation-limit",EOVERFLOW);
-        *slot=(identity_slot){.device=device,.inode=inode,.earliest_plus_one=index+1,.count=1};
+        if (index>INT64_MAX/sizeof(*r)) return fail(c,"representation-limit",EOVERFLOW);
+        *slot=(identity_slot){.inode=inode,.state=index+1};
         c->identity_used++; return 0;
     }
     record first;
-    if (get_record(c,slot->earliest_plus_one-1,&first)) return -1;
+    if (get_record(c,slot->state-1,&first)) return -1;
     if (S_ISDIR(r->captured.st_mode) || !stable_stat(&first.captured,&r->captured)) return fail(c,"source-changed",ESTALE);
-    if (slot->count==UINT64_MAX) return fail(c,"representation-limit",EOVERFLOW);
-    slot->count++; r->first=first.first; r->captured.st_atimespec=first.captured.st_atimespec;
+    r->first=first.first; r->captured.st_atimespec=first.captured.st_atimespec;
+    return 0;
+}
+/* First records precede every alias. Walk back to each first record so the
+ * last comparison has the complete group count. The signed inventory byte
+ * limit leaves the top bit free in both record indices and counts. */
+static int reconcile_links(importer *c) {
+    size_t pending=c->identity_used;
+    uint64_t mismatch=NONE;
+    for (uint64_t i=c->count;i;) {
+        c->current=--i;
+        record r;
+        if (get_record(c,i,&r)) return -1;
+        c->report->parent_steps=sfs_import_budget_add(c->report->parent_steps,r.depth,&c->report->budget_saturated);
+        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,
+                                         (uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
+        if (!slot) return -1;
+        if (!slot->state || slot->state==NONE || r.first>i) return fail(c,"source-changed",ESTALE);
+        if (!(slot->state&COUNTING_LINKS)) {
+            if (slot->state!=r.first+1) return fail(c,"source-changed",ESTALE);
+            slot->state=COUNTING_LINKS;
+        }
+        slot->state++;
+        if (r.first==i) {
+            uint64_t count=slot->state-COUNTING_LINKS;
+            if (S_ISDIR(r.captured.st_mode)) {
+                if (count!=1) return fail(c,"source-changed",ESTALE);
+            } else if (count!=(uint64_t)r.captured.st_nlink) mismatch=i;
+            slot->state=NONE;
+            pending--;
+        }
+    }
+    if (pending) return fail(c,"source-changed",ESTALE);
+    /* Preserve the forward scan's earliest failing path. */
+    if (mismatch!=NONE) {
+        c->current=mismatch;
+        return fail(c,"external-hardlink",ENOTSUP);
+    }
     return 0;
 }
 static int close_fd(importer *c, int fd) {
@@ -626,15 +667,7 @@ static int inventory(importer *c) {
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
-    for (uint64_t i=0;i<c->count;i++) {
-        c->current=i; record r; if (get_record(c,i,&r)) return -1;
-        c->report->parent_steps=sfs_import_budget_add(c->report->parent_steps,r.depth,&c->report->budget_saturated);
-        if (S_ISDIR(r.captured.st_mode)) continue;
-        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,(uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
-        if (!slot) return -1;
-        if (!slot->earliest_plus_one) return fail(c,"source-changed",ESTALE);
-        if (slot->count!=(uint64_t)r.captured.st_nlink) return fail(c,"external-hardlink",ENOTSUP);
-    }
+    if (reconcile_links(c)) return -1;
     c->report->entries=c->count;
     c->unique=c->identity_used;
     /* All link counts have been reconciled. Population, comparison and

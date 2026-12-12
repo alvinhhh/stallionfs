@@ -28,6 +28,33 @@ static uint64_t attribute_bytes, attribute_reads;
 static uint8_t buffer[CHUNK];
 static const sfs_metadata_initial dir_mode = {.mode = 0040755}, file_mode = {.mode = 0100644};
 
+/* Count explicitly requested importer heap bytes without changing allocation
+ * sizes. The core, system libraries, stack and allocator overhead are outside
+ * this metric. ru_maxrss still covers the entire worker. */
+static struct { void *ptr; size_t bytes; } live[16];
+static uint64_t import_heap, import_heap_peak;
+void *workload_malloc(size_t n) {
+    void *p = malloc(n);
+    if (!p) return NULL;
+    size_t i = 0;
+    while (i < 16 && live[i].ptr) ++i;
+    CHECK(i < 16 && n <= UINT64_MAX - import_heap);
+    live[i].ptr = p;
+    live[i].bytes = n;
+    import_heap += n;
+    if (import_heap > import_heap_peak) import_heap_peak = import_heap;
+    return p;
+}
+void workload_free(void *p) {
+    if (!p) return;
+    size_t i = 0;
+    while (i < 16 && live[i].ptr != p) ++i;
+    CHECK(i < 16 && live[i].bytes <= import_heap);
+    import_heap -= live[i].bytes;
+    live[i].ptr = NULL;
+    free(p);
+}
+
 struct dirent *workload_readdir(DIR *directory) {
     struct dirent *entry = readdir(directory);
     if (entry) ++directory_entries;
@@ -253,17 +280,17 @@ static void import_tree(const char *source, const char *destination, const char 
     CHECK(!report.reason && !report.cleanup_error && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
     CHECK(report.close_attempted && report.reopen_attempted && report.reopen_close_attempted);
     CHECK(!stat(image_path, &st) && (uint64_t)st.st_size == report.commit.physical_end);
-    CHECK(capture_dirents && report.entries);
+    CHECK(capture_dirents && report.entries && import_heap_peak && !import_heap);
     printf("{\"wall_ns\":%" PRIu64 ",\"cpu_us\":%" PRIu64 ",\"peak_rss\":%ld,"
            "\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"reads\":%" PRIu64 ",\"writes\":%" PRIu64
            ",\"growth\":%lld,\"allocated_delta\":%lld,\"units\":%" PRIu64 ",\"directory_entries\":%" PRIu64
            ",\"inventory_ns\":%" PRIu64 ",\"inventory_cpu_us\":%" PRIu64 ",\"inventory_read_bytes\":%" PRIu64
            ",\"inventory_dirents\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64
-           ",\"xattr_value_peak\":%" PRIu64 ",\"xattr_bytes\":%" PRIu64 ",\"xattr_reads\":%" PRIu64 "}\n",
+           ",\"import_heap_peak\":%" PRIu64 ",\"xattr_value_peak\":%" PRIu64 ",\"xattr_bytes\":%" PRIu64 ",\"xattr_reads\":%" PRIu64 "}\n",
            ns, cpu(&stop) - cpu(&start), stop.ru_maxrss, bytes_in, bytes_out, reads, writes,
            (long long)st.st_size, (long long)st.st_blocks * 512, report.entries, directory_entries,
            captured - t, cpu(&capture_usage) - cpu(&start), capture_reads, capture_dirents, report.scratch_bytes,
-           report.xattr_memory_high_water, attribute_bytes, attribute_reads);
+           import_heap_peak, report.xattr_memory_high_water, attribute_bytes, attribute_reads);
 }
 
 /* Directory, workload, tree manifest, original SQLite file, desired SQLite file. */

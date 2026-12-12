@@ -1052,6 +1052,15 @@ scratch file, with two 256-byte slots per name at peak. The two comparisons
 match each ordered name, identity and image inode, including aliases. A link
 component is looked up within its recorded parent's interval.
 
+The source is confined to one device. The importer checks that device on
+every identity lookup and stores the complete inode number in a 16-byte
+slot. The table grows at two-thirds occupancy and temporarily holds the
+old and new tables during growth. After capture, a backwards pass through
+the inventory counts every name for each inode before checking its first
+record. This reuses the record-index field for link counts and keeps the
+earliest failing path for external hardlinks. The table is freed before
+the image is created.
+
 For a source reopen at depth D, the importer walks the inventory up once,
 then opens and checks each component going down. For D greater than zero
 it reads 2D inventory records, including the root. A 128-index stack spills

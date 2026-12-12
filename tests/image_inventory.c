@@ -97,6 +97,45 @@ static int cancel_after_scan(void *unused) {
     (void)unused;
     return visits >= NAME_PAGE + 3;
 }
+static void check_identities(void) {
+    int fd = open("identities", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    assert(fd >= 0);
+    const sfs_import_options options = {.source_identity={19,0}};
+    /* Two groups collide during growth. Their aliases appear out of order
+     * after every rehash. Refusing either external link must name the first
+     * affected entry even though reconciliation reads backwards. */
+    uint64_t second = 2;
+    while ((identity_hash(19, second) & 4095) != (identity_hash(19, 1) & 4095)) second++;
+    for (unsigned external = 0; external <= 1; external++) {
+        sfs_import_report report = {0};
+        importer c = {.inventory=fd, .options=&options, .report=&report};
+        for (unsigned i = 0; i < 2052; ++i) {
+            unsigned first = i < 2049 ? i : (i == 2050 ? 2 : 1);
+            record r = {.first=i, .depth=i != 0};
+            r.captured.st_dev = 19;
+            r.captured.st_ino = first == 2 ? second : first > 2 ? second + first : first;
+            r.captured.st_mode = first ? S_IFREG : S_IFDIR;
+            r.captured.st_nlink = first == 1 ? 3 + external : first == 2 ? 2 + external : 1;
+            r.captured.st_atimespec.tv_sec = i;
+            c.current = i;
+            assert(!identity_capture(&c, i, &r) && r.first == first);
+            assert(r.captured.st_atimespec.tv_sec == first);
+            assert(!put_record(&c, i, &r));
+            c.count++;
+        }
+        assert(c.identity_capacity == 4096 && c.identity_used == 2049);
+        if (external) {
+            assert(reconcile_links(&c) && !strcmp(report.reason, "external-hardlink"));
+            assert(report.failed_record == 1 && report.local_error == ENOTSUP);
+        } else {
+            assert(!reconcile_links(&c) && report.parent_steps == c.count - 1);
+            assert(!identity_find(&c, c.identities, c.identity_capacity, 20, 1));
+            assert(!strcmp(report.reason, "unsafe-path") && report.local_error == EXDEV);
+        }
+        free(c.identities);
+    }
+    assert(!close(fd));
+}
 static void check_runs(void) {
     assert(!mkdir("names", 0700));
     int fd = open("names", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -768,6 +807,7 @@ static void check_dirty_span(void) {
 
 int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
+    check_identities();
     check_runs();
     check_deep_reopen();
     check_restore_failure();

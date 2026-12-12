@@ -19,7 +19,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'mixed', 'wide', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
+IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
 MUTATIONS = frozenset(('export', 'resave', 'update', *FORK_CASES))
 
@@ -37,7 +37,8 @@ def build(root, dest):
     flags = ('clang', *FLAGS, '-I', src, '-I', root / 'stallionfs')
     obj, importer = dest.with_suffix('.o'), dest.with_suffix('.import.o')
     for path, output in ((src / 'image.c', obj), (root / 'stallionfs/_native_import.c', importer)):
-        run(*flags, '-include', HERE / 'image_io.h', '-c', path, '-o', output)
+        tracking = ('-DWORKLOAD_IMPORT',) if output == importer else ()
+        run(*flags, *tracking, '-include', HERE / 'image_io.h', '-c', path, '-o', output)
     run(*flags, HERE / 'image_workloads.c', obj, importer, '-o', dest)
 
 
@@ -135,8 +136,8 @@ def sparse_fixture(source, database):
     return {'logical_bytes': logical, 'source_data_bytes': data}
 
 
-def vendored_fixture(source, reference):
-    """Independent package copies with distinct identifiers in each tree."""
+def vendored_fixture(source, reference, linked):
+    """Same source hierarchy as independent copies or a hardlinked package store."""
     common = {path.name: (reference / path).read_bytes() for path in map(Path, (
         'LICENSE', 'README.md', 'tests/perf/fixture/package.json', 'tests/perf/fixture/package-lock.json'))}
     logical = 0
@@ -144,9 +145,12 @@ def vendored_fixture(source, reference):
         package = source / f'project-{i:02d}'
         package.mkdir(mode=0o700)
         for name, data in {**common, 'index.js': f'export default {i};\n'.encode()}.items():
-            (package / name).write_bytes(data)
+            if linked and i and name in common:
+                os.link(source / 'project-00' / name, package / name)
+            else:
+                (package / name).write_bytes(data)
             logical += len(data)
-    return {'logical_bytes': logical, 'packages': 64}
+    return {'logical_bytes': logical, 'packages': 64, 'aliases': 63 * len(common) if linked else 0}
 
 
 def allocation_fixture(source, database):
@@ -204,9 +208,9 @@ def workspace(executable, directory, case, reference, database):
             set_attribute(shared, b'org.stallionfs.fixture', b'source\x00v1')
             set_attribute(source / 'tests', b'org.stallionfs.fixture', b'tests')
             expected += 3
-    elif case == 'vendored':
+    elif case in ('linked', 'vendored'):
         expected = 1 + 64 * 6
-        geometry = vendored_fixture(source, reference)
+        geometry = vendored_fixture(source, reference, case == 'linked')
     elif case == 'allocated':
         expected = 2
         geometry = allocation_fixture(source, database)
@@ -247,11 +251,14 @@ def work_bounds(case, reference, candidate, corpus):
     elif case in IMPORT_CASES:
         # Each source pass enumerates each name and both dot entries per directory.
         directories = {'wide': 1, 'resource_fork': 1, 'sparse_import': 1, 'allocated': 1,
-                       'vendored': 65}.get(case, corpus['entries'] - corpus['files'] + 1)
+                       'vendored': 65, 'linked': 65}.get(case, corpus['entries'] - corpus['files'] + 1)
         count = candidate['units'] - 1 + 2 * directories
         if (candidate['inventory_dirents'], candidate['directory_entries']) != (count, 3 * count):
             raise ValueError(f'{case} unexpected enumeration work')
         limits['scratch_bytes'] = reference['scratch_bytes']
+        limits['import_heap_peak'] = reference['import_heap_peak']
+        if case == 'wide':
+            limits['import_heap_peak'] = min(limits['import_heap_peak'], 288 * 1024)
         divisor = {'checkout': 2, 'mixed': 2, 'wide': 6, 'vendored': 10, 'allocated': 12}.get(case)
         if divisor:
             limits['growth'] //= divisor
@@ -308,7 +315,7 @@ def compare(reference, scratch, repeats, suite):
                     expected = f'{kind} read oracle mismatch\n'.encode()
                     if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
                         raise ValueError(f'{role} did not reject incorrect {kind} data')
-    cases = {'workspace': ('checkout', 'mixed', 'wide'), 'sparse': ('sparse_import',),
+    cases = {'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
              'storage': ('vendored', 'allocated'),
              'image': CASES, 'resource': ('resource_fork',), 'attributes': FORK_CASES,
              'all': (*CASES, *FORK_CASES, *IMPORT_CASES)}
