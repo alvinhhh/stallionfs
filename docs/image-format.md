@@ -759,10 +759,19 @@ sharing an immutable extent tree receive separate overlays. Splits and merges
 create fresh tokens. Appended cells, even uncommitted ones, are never modified.
 
 One file-write batch retains its inode row and extent overlay across caller
-chunks while its touched numeric block span remains at most 256. Changing inode,
+chunks while its edited numeric block span remains at most 256. Changing inode,
 exceeding that span, another mutating operation, or commit seals the batch.
 Sealing writes only reachable changed extent pages in child-before-parent order,
 the one existing inode path, and one namespace. It does not publish a slot.
+
+Each existing cell covered by a write is read and authenticated, including a
+full-cell overwrite. If the entire overwritten interval is already visible and
+byte-identical, its mapping stays in place. Only changed mappings need raw
+appends, readbacks and extent edits. A write of zeros into a hole still creates
+allocated data. A write that extends a cell's visible interval also goes through
+the ordinary edit path. A nonempty, entirely matching write updates the inode's
+modification and change times on metadata formats without widening the pending
+extent span. It follows the same commit, abort and snapshot rules.
 
 Two arenas are allocated lazily, each bounded by 5 MiB including at most 1024
 page bodies and bounded merge/path bookkeeping. A same-batch call clones only
@@ -785,7 +794,7 @@ Mapped data is reread and hashed before copying. A failure leaves only the
 already verified prefix in the caller's buffer.
 
 Let E be actual EOF including tails, K the tentative batch's exact changed extent
-pages and Hi the checked inode height. A same-batch write of c raw cells reserves
+pages and Hi the checked inode height. A same-batch write of c changed cells reserves
 `c + K + Hi + 1 namespace + 1 final root` cells beyond aligned E. Existing pending
 liability is replaced, not added twice. On a batch transition, add the old batch's
 exact seal cost and reserve the new call using `c*(3Hplus+3)` extent pages, where

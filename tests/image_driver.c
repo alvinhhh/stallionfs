@@ -4643,6 +4643,10 @@ static void range_reads(void) {
         OK(sfs_image_write(h, id, pos, expected + pos, 17, &r));
     }
     OK(sfs_image_commit(h, &r));
+    /* The fixture above uses timestamped mutations. Start the read-only
+     * clock assertion after construction, before verification and reads. */
+    assert(clock_calls > 0);
+    clock_calls = 0;
     OK(sfs_image_verify(h, &generous, &r));
     assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE);
     size_t count;
@@ -4672,6 +4676,113 @@ static void range_reads(void) {
     assert(count == 10 && !memcmp(expected + size - 10, got, count));
     close_image(h);
     free(expected); free(got);
+}
+
+static void metadata_rewrite(void) {
+    sfs_image *h; sfs_result r; sfs_inode id, holes; sfs_view snap;
+    const uint64_t far = 512 * CELL;
+    unsigned char original[3 * CELL], changed[3 * CELL], got[3 * CELL];
+    for (size_t i = 0; i < sizeof(original); i++) original[i] = (unsigned char)(i % 251);
+    hardlink_create(&h, TEST_CAPACITY);
+    OK(sfs_image_begin(h, &r));
+    sfs_metadata_initial mode = metadata_input(SFS_FILE);
+    OK(sfs_image_add_metadata(h, 1, "data", 4, SFS_FILE, &mode, &id, &r));
+    OK(sfs_image_add_metadata(h, 1, "holes", 5, SFS_FILE, &mode, &holes, &r));
+    OK(sfs_image_resize(h, holes, 2 * CELL, &r));
+    OK(sfs_image_write(h, id, 0, original, sizeof(original), &r));
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    OK(sfs_image_commit(h, &r));
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_snapshot(h, "old", 3, &snap, &r));
+    OK(sfs_image_commit(h, &r));
+    sfs_metadata_entry old = metadata_get(h, 0, id);
+    assert(old.referenced_data_bytes == 4 * CELL);
+    uint64_t before = r.physical_end;
+    reset("", 0); metadata_clock(1400);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    metadata_clock(1401);
+    OK(sfs_image_write(h, id, 1, original + 1, sizeof(original) - 2, &r));
+    assert(!writes && r.physical_end == before && raw_hashes == 4 && clock_calls == 1);
+    sfs_metadata_entry current = metadata_get(h, 0, id);
+    metadata_equal(&old, &current);
+    OK(sfs_image_commit(h, &r));
+    assert(clock_calls == 1 && r.fence_succeeded == 3 && r.physical_end == before + 3 * CELL);
+    current = metadata_get(h, 0, id);
+    metadata_changed(&current, 1401, 1);
+    assert(current.referenced_data_bytes == old.referenced_data_bytes);
+    current = metadata_get(h, snap, id);
+    metadata_equal(&old, &current);
+
+    /* A mixed request keeps only the changed middle cell. A later identical
+     * write must compare against the pending extent, even across a large gap. */
+    memcpy(changed, original, sizeof(changed));
+    changed[CELL + 31] ^= 1;
+    reset("", 0);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, id, 0, original, sizeof(original), &r));
+    OK(sfs_image_write(h, id, 0, changed, sizeof(changed), &r));
+    OK(sfs_image_write(h, id, 0, changed, sizeof(changed), &r));
+    metadata_clock(1402);
+    OK(sfs_image_write(h, id, far, "end", 3, &r));
+    assert(writes == 1 && image_append_bytes == CELL);
+    metadata_commit(h);
+    size_t count;
+    current = metadata_get(h, 0, id);
+    metadata_changed(&current, 1402, 1);
+    OK(sfs_image_read(h, 0, id, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, changed, count));
+    OK(sfs_image_read(h, snap, id, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, original, count));
+
+    /* Zero data in a hole still allocates. Extending a partial mapping
+     * cannot be mistaken for overwriting already-visible zero bytes. */
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, holes, 5, "\0", 1, &r));
+    OK(sfs_image_write(h, id, far + 3, "\0", 1, &r));
+    OK(sfs_image_commit(h, &r));
+    assert(metadata_get(h, 0, holes).referenced_data_bytes == CELL);
+    assert(metadata_get(h, 0, id).entry.size == far + 4);
+    assert(metadata_get(h, snap, id).entry.size == far + 3);
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_write(h, holes, 5, "\0", 1, &r));
+    OK(sfs_image_resize(h, holes, 7, &r));
+    OK(sfs_image_commit(h, &r));
+    current = metadata_get(h, 0, holes);
+    assert(current.entry.size == 7 && current.referenced_data_bytes == CELL);
+
+    /* Timestamp-only writes must remain private until commit, including
+     * after the last directory link goes away. */
+    sfs_pin pin; sfs_pin_stat status;
+    OK(sfs_image_pin_configure(h, 4, UINT64_C(65536), &r));
+    OK(sfs_image_pin_acquire(h, id, &pin, &r));
+    OK(sfs_image_begin(h, &r));
+    OK(sfs_image_unlink(h, 1, "data", 4, &r));
+    OK(sfs_image_commit(h, &r));
+    OK(sfs_image_pin_stat(h, pin, &status, &r));
+    assert(!status.linked);
+    old = status.metadata;
+    for (int commit = 0; commit < 2; ++commit) {
+        reset("", 0); metadata_clock(1500 + commit);
+        OK(sfs_image_begin(h, &r));
+        OK(sfs_image_pin_write(h, pin, 0, changed, sizeof(changed), &r));
+        OK(sfs_image_pin_write(h, pin, far, "end", 3, &r));
+        assert(!writes);
+        OK(sfs_image_pin_stat_transaction(h, pin, &status, &r));
+        metadata_changed(&status.metadata, 1500 + commit, 1);
+        OK(sfs_image_pin_stat(h, pin, &status, &r));
+        assert(timestamp_equal(status.metadata.change, old.change));
+        if (commit) OK(sfs_image_commit(h, &r));
+        else OK(sfs_image_abort(h, &r));
+        OK(sfs_image_pin_stat(h, pin, &status, &r));
+        if (commit) metadata_changed(&status.metadata, 1501, 1);
+        else assert(timestamp_equal(status.metadata.change, old.change));
+    }
+    OK(sfs_image_pin_read(h, pin, 0, got, sizeof(got), &count, &r));
+    assert(count == sizeof(got) && !memcmp(got, changed, count));
+    OK(sfs_image_pin_release(h, pin, &r));
+    OK(sfs_image_verify(h, &generous, &r));
+    close_image(h);
 }
 
 /* A separate finite group lets cache changes run without replaying unrelated campaigns. */
@@ -5879,6 +5990,7 @@ int main(int argc, char **argv) {
     const unsigned char sentinel[]="owned sentinel must remain unchanged"; save("sentinel",sentinel,sizeof(sentinel));
     if(!strcmp(argv[1],"basic")) basic(); else if(!strcmp(argv[1],"creation")) creation();
     else if(!strcmp(argv[1],"range-reads")) range_reads();
+    else if(!strcmp(argv[1],"metadata-rewrite")) metadata_rewrite();
     else if(!strcmp(argv[1],"creation-success-alteration")) creation_success_alteration();
     else if(!strcmp(argv[1],"creation-corrective")) creation_corrective();
     else if(!strcmp(argv[1],"creation-readback")) creation_readback_io();

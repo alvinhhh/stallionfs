@@ -441,6 +441,9 @@ class ImageCore(unittest.TestCase):
     def test_range_reads_span_sparse_leaves_and_stop_before_corrupt_bytes(self):
         self.scenario('range-reads')
 
+    def test_authenticated_rewrite_preserves_times_snapshots_holes_and_pins(self):
+        self.scenario('metadata-rewrite')
+
     def test_restore_committed_views_metadata_aliases_and_recovery(self):
         self.scenario('restore-basic')
 
