@@ -2784,7 +2784,7 @@ static void sorted_symlink_limit(void) {
     reset("", 0); metadata_clock(400);
     OK(sfs_image_create_metadata_version(root, "image", TEST_CAPACITY, 6, &dir, &h, &r));
     enum sfs_kind kind = SFS_FILE;
-    sfs_load_source source = {&kind, limited_entry, limited_data, limited_finish, NULL};
+    sfs_load_source source = {&kind, limited_entry, limited_data, limited_finish, NULL, 0, NULL};
     OK(sfs_image_begin(h, &r));
     assert(sfs_image_load_sorted(h, 1, &source, &r) == SFS_LIMIT);
     assert(r.limit_reason == SFS_LIMIT_FILE_SIZE && !r.transaction_active && r.physical_end == r.committed_end);

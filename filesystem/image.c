@@ -2913,40 +2913,89 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source, pr
     if (slot) remember_file(copies, slot, bytes, (unsigned)n->e.size, n->extent);
     return SFS_OK;
 }
+/* The extent builder is idle between files. Reuse its pages for the
+ * current inode's reverse index. Every primary name sorts before its aliases. */
+static enum sfs_status load_backrefs(sfs_image *h, const sfs_load_source *source, prefix_builder *builder,
+                                      node *n, uint64_t next_inode, uint64_t reserved) {
+    uint64_t cells = 0, required;
+    enum sfs_status e = load_shape(builder, h, MAP_BACKREF, n->nlink, &cells);
+    if (e || !add64(reserved, cells, &required) || !reserve_cells(h, required)) return SFS_LIMIT;
+    node item = *n;
+    key previous = {0};
+    for (uint64_t i = 0; i < n->nlink; ++i) {
+        if (i) {
+            if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
+            size_t length = 0;
+            item.e.parent = 0;
+            if (source->next_alias(source->context, &item.e.parent, item.e.name, &length)) return SFS_INCOMPLETE;
+            if (!item.e.parent || item.e.parent >= next_inode || !valid_name(item.e.name, length)) return SFS_INVALID;
+            item.e.name_length = length;
+        }
+        key current = name_key(item.e.parent, item.e.name, item.e.name_length);
+        if (i && keycmp(&previous, &current) >= 0) return SFS_INVALID;
+        uint8_t row[MAX_ROW];
+        encode_name(row, &item);
+        e = prefix_feed(builder, 0, row, current, current, &cells);
+        if (e) return e;
+        previous = current;
+    }
+    if (cells || !load_complete(builder)) return SFS_CORRUPT;
+    n->reverse = builder->root;
+    return SFS_OK;
+}
 /* Parents precede children, so a cycle is impossible. Check the type once
  * per consecutive parent group against the finished indexes before staging. */
 static enum sfs_status load_parents(reader *r, const namespace *ns, const sfs_load_source *source) {
     cursor names;
     enum sfs_status e = cursor_start(&names, r, ns->names, MAP_NAME, ns->next_inode, UINT64_MAX, NULL);
     if (e) return e;
-    uint64_t parent = SFS_ROOT_INODE;
+    uint64_t parent = SFS_ROOT_INODE, next = 2;
     uint8_t row[MAX_ROW]; int found;
-    for (uint64_t i = 0; i < ns->count; ++i) {
+    for (uint64_t i = 0; i < ns->name_count; ++i) {
         if (source->cancelled && source->cancelled(source->context)) return SFS_INCOMPLETE;
         e = cursor_next(&names, row, &found);
         if (e) return e;
-        if (!found || get64(row+267) != i+2) return SFS_CORRUPT;
+        if (!found) return SFS_CORRUPT;
+        sfs_inode id = get64(row+267);
+        if (id == next) ++next;
+        else {
+            /* Both streams are strictly sorted and have the same number
+             * of aliases. Checking each forward alias proves equality. */
+            if (id >= next) return SFS_CORRUPT;
+            node owner;
+            e = node_get(r, ns, id, 0, &owner);
+            if (e) return e;
+            if (owner.nlink < 2 || owner.e.kind == SFS_DIRECTORY) return SFS_INVALID;
+            key k = row_key(row, MAP_NAME, 0);
+            uint8_t member[MAX_ROW];
+            e = index_get(r, owner.reverse, MAP_BACKREF, ns->next_inode, id, &k, member, &found);
+            if (e) return e;
+            if (!found || get64(member+267) != id) return SFS_INVALID;
+        }
         if (parent != get64(row)) {
             parent = get64(row);
             e = directory_check(r, ns, parent);
             if (e) return e;
         }
     }
+    if (next != ns->next_inode) return SFS_CORRUPT;
     e = cursor_next(&names, row, &found);
     return e ? e : found ? SFS_CORRUPT : SFS_OK;
 }
 enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_load_source *source, sfs_result *out) {
     enum sfs_status e = mutation_start(h, out);
     if (e) return e;
-    if (!source || !source->entry || !source->data || !source->finish || !count)
+    if (!source || !source->entry || !source->data || !source->finish || !count ||
+        (source->aliases && !source->next_alias))
         return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
     namespace ns = h->staged.ns;
     if (h->current.minor != 6 || h->current.generation != 1 || h->batch || h->pins ||
         h->eof != h->current.end || ns.count || ns.next_inode != 2 || ns.xattrs.type || h->staged.count)
         return result(h, SFS_STATE, SFS_PHASE_NONE, 0, out);
-    if (count > SFS_ENTRY_MAX || !add64(count, 2, &ns.next_inode))
+    if (!add64(count, source->aliases, &ns.name_count) || ns.name_count > SFS_ENTRY_MAX ||
+        !add64(count, 2, &ns.next_inode))
         return mutation_failure(h, SFS_LIMIT, SFS_PHASE_ADMISSION, 0, 0, out);
-    ns.count = ns.name_count = count;
+    ns.count = count;
     prefix_builder *builders = calloc(3, sizeof(*builders));
     if (!builders) return result(h, SFS_NOMEM, SFS_PHASE_NONE, ENOMEM, out);
     prefix_builder *inodes = builders, *names = builders+1, *extents = builders+2;
@@ -2954,21 +3003,30 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
      * root. Each file separately reserves its data and extent index. */
     uint64_t remaining = 2;
     e = load_shape(inodes, h, MAP_INODE, count, &remaining);
-    if (!e) e = load_shape(names, h, MAP_NAME, count, &remaining);
+    if (!e) e = load_shape(names, h, MAP_NAME, ns.name_count, &remaining);
     if (!e && !reserve_cells(h, remaining)) e = SFS_LIMIT;
     load_files *copies = !e && count > 2 ? calloc(1, sizeof(*copies)) : NULL;
     reference blank = {0};
     key previous = {0}; int error = 0, input_error = 0;
     sfs_timestamp now = {0};
     enum sfs_phase phase = SFS_PHASE_RECORDS;
-    for (sfs_inode id = 2; !e && id < ns.next_inode; ++id) {
+    sfs_inode id = 2;
+    uint64_t aliases = source->aliases;
+    for (uint64_t i = 0; !e && i < ns.name_count; ++i) {
         if (source->cancelled && source->cancelled(source->context)) { e = SFS_INCOMPLETE; break; }
         sfs_load_entry input = {0};
         if (source->entry(source->context, id, &input)) { e = SFS_INCOMPLETE; break; }
-        if (!input.parent || input.parent >= id || !valid_name(input.name, input.length) ||
-            (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY && input.kind != SFS_SYMLINK) ||
-            (input.kind == SFS_SYMLINK && (!input.size || input.size > SFS_SYMLINK_MAX || input.blocks != 1)) ||
-            (input.kind == SFS_DIRECTORY && input.size) || input.blocks > dense_count(input.size)) {
+        if (!input.parent || input.parent >= id || !valid_name(input.name, input.length)) {
+            e = SFS_INVALID; break;
+        }
+        if (input.alias_of) {
+            if (input.alias_of < 2 || input.alias_of >= id || input.kind || input.size || input.blocks ||
+                input.extra_names || !source->aliases) { e = SFS_INVALID; break; }
+        } else if (id >= ns.next_inode || input.extra_names > aliases ||
+                   (input.kind != SFS_FILE && input.kind != SFS_DIRECTORY && input.kind != SFS_SYMLINK) ||
+                   (input.kind == SFS_SYMLINK && (!input.size || input.size > SFS_SYMLINK_MAX || input.blocks != 1)) ||
+                   (input.kind == SFS_DIRECTORY && (input.size || input.extra_names)) ||
+                   input.blocks > dense_count(input.size)) {
             e = SFS_INVALID; break;
         }
         if (input.kind == SFS_FILE && input.size > SFS_FILE_MAX) {
@@ -2977,25 +3035,35 @@ enum sfs_status sfs_image_load_sorted(sfs_image *h, uint64_t count, const sfs_lo
         key name = name_key(input.parent, input.name, input.length);
         if (keycmp(&previous, &name) >= 0) { e = SFS_INVALID; break; }
         previous = name;
-        e = initial_valid(&input.metadata, input.kind);
+        if (!input.alias_of) e = initial_valid(&input.metadata, input.kind);
         if (!e) e = clock_sample(&now, &error);
         if (e) { input_error = 1; break; }
-        node n = {.nlink=1, .attributes=initial_attributes(&input.metadata, now)};
-        n.e.inode = id; n.e.parent = input.parent; n.e.kind = input.kind;
+        node n = {.nlink=1 + input.extra_names};
+        n.e.inode = input.alias_of ? input.alias_of : id;
+        n.e.parent = input.parent; n.e.kind = input.kind;
         n.e.size = input.size; n.e.name_length = input.length;
         memcpy(n.e.name, input.name, input.length);
-        n.attributes.extents = input.blocks;
-        if (input.blocks) e = load_file(h, source, extents, &n, remaining, copies, &blank);
-        if (e) break;
+        if (!input.alias_of) {
+            aliases -= input.extra_names;
+            n.attributes = initial_attributes(&input.metadata, now);
+            n.attributes.extents = input.blocks;
+            if (input.blocks) e = load_file(h, source, extents, &n, remaining, copies, &blank);
+            if (!e && input.extra_names) e = load_backrefs(h, source, extents, &n, ns.next_inode, remaining);
+            if (e) break;
+        }
         if (source->finish(source->context)) { e = SFS_INCOMPLETE; break; }
-        uint8_t row[MAX_ROW]; key number = number_key(id);
-        encode_node(row, &n, h->current.minor);
-        e = prefix_feed(inodes, 0, row, number, number, &remaining);
+        uint8_t row[MAX_ROW];
+        if (!input.alias_of) {
+            key number = number_key(id++);
+            encode_node(row, &n, h->current.minor);
+            e = prefix_feed(inodes, 0, row, number, number, &remaining);
+        }
         if (!e) {
             encode_name(row, &n);
             e = prefix_feed(names, 0, row, name, name, &remaining);
         }
     }
+    if (!e && (id != ns.next_inode || aliases)) e = SFS_INVALID;
     if (!e && (remaining != 2 || !load_complete(names) || !load_complete(inodes))) e = SFS_CORRUPT;
     if (!e) {
         ns.inodes = inodes->root; ns.names = names->root;

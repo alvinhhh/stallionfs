@@ -64,11 +64,18 @@ static ssize_t count_pread(int fd, void *p, size_t size, off_t offset) {
     if (fd == path_fault && n > 0) memset(p, 0, (size_t)n);
     return n;
 }
-static unsigned restore_calls, stop_restore;
-static enum sfs_status restore_metadata(sfs_image *h, sfs_inode id,
-                                        const sfs_metadata_update *u, sfs_result *out) {
-    if (++restore_calls == stop_restore) fail_clock = 1;
-    return sfs_image_set_metadata(h, id, u, out);
+static unsigned alias_calls, stop_alias;
+static int (*entry_callback)(void *, sfs_inode, sfs_load_entry *);
+static int fault_alias_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
+    int failed = entry_callback(context, id, entry);
+    if (!failed && entry->alias_of && ++alias_calls == stop_alias) fail_clock = 1;
+    return failed;
+}
+static enum sfs_status fault_alias_load(sfs_image *h, uint64_t count, const sfs_load_source *source, sfs_result *out) {
+    sfs_load_source wrapped = *source;
+    entry_callback = source->entry;
+    wrapped.entry = fault_alias_entry;
+    return sfs_image_load_sorted(h, count, &wrapped, out);
 }
 static int no_pool;
 static void *inventory_malloc(size_t n) {
@@ -80,9 +87,9 @@ static void *inventory_malloc(size_t n) {
 #define pread count_pread
 #define sfs_image_next_mapped_block query_map
 #define sfs_image_seek_region query_region
-#define sfs_image_set_metadata restore_metadata
+#define sfs_image_load_sorted fault_alias_load
 #include "../stallionfs/_native_import.c"
-#undef sfs_image_set_metadata
+#undef sfs_image_load_sorted
 #undef sfs_image_seek_region
 #undef sfs_image_next_mapped_block
 #undef pread
@@ -313,7 +320,7 @@ static void check_sparse(importer *c, const char *destination) {
     assert(c->report->reason && !strcmp(c->report->reason, "source-changed"));
     assert(sfs_image_close(c->image, &result) == SFS_OK && !close(c->ranges) && !close(fd));
 }
-static void check_restore_failure(void) {
+static void check_alias_failure(void) {
     for (unsigned pass = 1; pass <= 2; ++pass) {
         const char *stage = pass == 1 ? "between-groups" : "final-group";
         assert(!mkdir(stage, 0700) && !chdir(stage));
@@ -336,17 +343,18 @@ static void check_restore_failure(void) {
             .before_create=before_create, .context=&calls
         };
         sfs_import_report report;
-        restore_calls = 0; stop_restore = pass;
+        alias_calls = 0; stop_alias = pass;
         sfs_native_import(&opts, &report);
-        stop_restore = 0;
-        assert(calls == 1 && !fail_clock && restore_calls == pass);
+        stop_alias = 0;
+        assert(calls == 1 && !fail_clock && alias_calls == pass);
         assert(report.reason && !strcmp(report.reason, "core") && !report.cleanup_error);
-        assert(report.failed_record == (pass == 1 ? 0u : 3u) && report.failure_path_length == 1);
-        assert(report.failure_path && !strcmp(report.failure_path, pass == 1 ? "." : "d"));
+        const char *path = pass == 1 ? "b" : "d/alias";
+        assert(report.failed_record == (pass == 1 ? 2u : 4u) && report.failure_path_length == strlen(path));
+        assert(report.failure_path && !strcmp(report.failure_path, path));
         free(report.failure_path);
         assert(report.original.status == SFS_TIME_UNAVAILABLE && report.original.system_errno == ENXIO);
-        assert(report.original.transaction_active && !report.import_committed && !report.candidate_complete);
-        assert(report.abort_attempted && report.abort.status == SFS_OK && !report.abort.transaction_active);
+        assert(!report.original.transaction_active && !report.original.poisoned && !report.abort_attempted);
+        assert(!report.import_committed && !report.candidate_complete && !report.original.fence_attempted);
         assert(report.close_attempted && report.close.status == SFS_OK && !report.reopen_attempted);
         sfs_image *h = NULL; sfs_result r;
         assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == 1);
@@ -555,6 +563,93 @@ static void check_fork(void) {
     assert(sfs_image_close(h, &r) == SFS_OK);
 }
 
+enum { ALIAS_COUNT = 149 };
+enum alias_fault { ALIAS_OK, BAD_OWNER, DIRECTORY_OWNER, BAD_COUNT, WRONG_KEY, DUPLICATE_KEY, STOP_ALIAS };
+typedef struct { enum alias_fault fault; unsigned entry, reverse; } alias_input;
+static int linked_entry(void *context, sfs_inode id, sfs_load_entry *entry) {
+    alias_input *src = context;
+    unsigned i = src->entry++;
+    if (i < 2) {
+        assert(id == i + 2);
+        entry->parent = 1;
+        entry->name[0] = (uint8_t)('a' + i);
+        entry->length = 1;
+        entry->kind = i ? SFS_DIRECTORY : SFS_FILE;
+        entry->metadata.mode = i ? S_IFDIR|0700 : S_IFREG|0600;
+        if (!i) entry->extra_names = ALIAS_COUNT + (src->fault == BAD_COUNT);
+    } else {
+        assert(id == 4);
+        entry->parent = 3;
+        entry->alias_of = src->fault == BAD_OWNER ? 4 : src->fault == DIRECTORY_OWNER ? 3 : 2;
+        entry->length = 4;
+        assert(snprintf((char *)entry->name, SFS_NAME_MAX, "k%03u", i-2) == 4);
+    }
+    return 0;
+}
+static int next_linked(void *context, sfs_inode *parent, uint8_t *name, size_t *length) {
+    alias_input *src = context;
+    unsigned i = src->reverse++;
+    if (src->fault == STOP_ALIAS && i == 100) return -1;
+    if (src->fault == DUPLICATE_KEY && i == 50) --i;
+    if (src->fault == WRONG_KEY && i == ALIAS_COUNT-1) ++i;
+    *parent = 3;
+    *length = 4;
+    assert(snprintf((char *)name, SFS_NAME_MAX, "k%03u", i) == 4);
+    return 0;
+}
+static int linked_finish(void *context) {
+    (void)context;
+    return 0;
+}
+static int no_data(void *context, uint64_t *offset, uint8_t *data, size_t capacity, size_t *length) {
+    (void)context; (void)offset; (void)data; (void)capacity; (void)length;
+    assert(0);
+    return -1;
+}
+static void check_sorted_links(void) {
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    for (int fault = ALIAS_OK; fault <= STOP_ALIAS; ++fault) {
+        char name[32];
+        snprintf(name, sizeof(name), "alias-%d", fault);
+        alias_input src = {.fault=(enum alias_fault)fault};
+        sfs_load_source source = {.context=&src, .entry=linked_entry, .data=no_data,
+            .finish=linked_finish, .aliases=ALIAS_COUNT, .next_alias=next_linked};
+        sfs_result r;
+        sfs_image *h = NULL;
+        assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+        assert(sfs_image_begin(h, &r) == SFS_OK);
+        enum sfs_status code = sfs_image_load_sorted(h, 2, &source, &r);
+        if (fault) {
+            assert(code == (fault == STOP_ALIAS ? SFS_INCOMPLETE : SFS_INVALID));
+            assert(r.generation == 1 && !r.transaction_active && !r.poisoned && !r.fence_attempted);
+            assert(sfs_image_commit(h, &r) == SFS_STATE);
+        } else {
+            assert(code == SFS_OK && src.entry == ALIAS_COUNT+2 && src.reverse == ALIAS_COUNT);
+            assert(sfs_image_commit(h, &r) == SFS_OK && r.generation == 2);
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK);
+        assert(sfs_image_open(directory, name, &h, &r) == SFS_OK && r.generation == (fault ? 1u : 2u));
+        sfs_entry entry;
+        assert(sfs_image_lookup(h, 0, 1, "a", 1, &entry, &r) == (fault ? SFS_NOT_FOUND : SFS_OK));
+        if (!fault) {
+            int saturated = 0;
+            sfs_verify_budget budget = sfs_import_default_budget(r.physical_end, ALIAS_COUNT+2, ALIAS_COUNT, &saturated);
+            assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+            sfs_metadata_entry m;
+            assert(sfs_image_stat_metadata(h, 0, 2, &m, &r) == SFS_OK && m.link_count == ALIAS_COUNT+1);
+            assert(sfs_image_begin(h, &r) == SFS_OK);
+            assert(sfs_image_unlink(h, 1, "a", 1, &r) == SFS_OK);
+            assert(sfs_image_commit(h, &r) == SFS_OK);
+            assert(sfs_image_stat_metadata(h, 0, 2, &m, &r) == SFS_OK && m.link_count == ALIAS_COUNT);
+            assert(m.entry.parent == 3 && m.entry.name_length == 4 && !memcmp(m.entry.name, "k000", 4));
+            assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK);
+    }
+}
+
 static void check_sorted_stream(void) {
     sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
     char directory[PATH_MAX];
@@ -563,7 +658,7 @@ static void check_sorted_stream(void) {
         char name[36];
         snprintf(name, sizeof(name), "ordered-%d", fault);
         stream_input input = {.fault=(enum run_fault)fault};
-        sfs_load_source source = {&input, stream_entry, stream_data, stream_finish, stream_cancelled};
+        sfs_load_source source = {&input, stream_entry, stream_data, stream_finish, stream_cancelled, 0, NULL};
         sfs_result r; sfs_image *h = NULL;
         assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
         assert(sfs_image_begin(h, &r) == SFS_OK);
@@ -670,7 +765,7 @@ static void check_stream_input(void) {
     for (int pass = 0; pass < 3; ++pass) {
         const char *name = pass == 0 ? "bad-flags" : pass == 1 ? "late-flags" : "late-clock";
         copy_input input = {.flags_at=pass == 0 ? 2 : pass == 1 ? 3 : 0, .clock_at=pass == 2 ? 3 : 0};
-        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL};
+        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL, 0, NULL};
         sfs_image *h = NULL;
         sfs_result r;
         assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
@@ -700,7 +795,7 @@ static void check_copies(void) {
     for (int pass = 0; pass < 3; ++pass) {
         const char *name = pass == 0 ? "cancel-copy" : pass == 1 ? "short-copy" : "copies";
         copy_input input = {.interrupt=pass == 0};
-        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL};
+        sfs_load_source source = {&input, copy_entry, copy_data, copy_finish, NULL, 0, NULL};
         sfs_image *h = NULL;
         sfs_result r;
         assert(sfs_image_create_metadata_version(directory, name, UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
@@ -840,10 +935,11 @@ int main(int argc, char **argv) {
     check_identities();
     check_runs();
     check_deep_reopen();
-    check_restore_failure();
+    check_alias_failure();
     check_global_admission();
     complete_import();
     check_sorted_stream();
+    check_sorted_links();
     check_fork();
     check_value_capacity();
     check_dirty_span();

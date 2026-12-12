@@ -267,6 +267,8 @@ def work_bounds(case, reference, candidate, corpus):
         if divisor:
             limits['growth'] //= divisor
             limits['write_bytes'] //= divisor
+        if case == 'linked':
+            limits['growth'] = reference['growth'] // 4
         if case == 'sparse_import':
             limits['read_bytes'] = (2 << 20) + 32 * candidate['source_data_bytes']
         if case == 'resource_fork':

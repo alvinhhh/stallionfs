@@ -1092,11 +1092,17 @@ ordinary format, append readback and generation. Parent IDs must precede the
 child and resolve to directories in the finished indexes. The namespace
 becomes staged only after all three streams close consistently. Failed input,
 capacity, cancellation or readback leaves the previous generation selected.
-Within that transaction the importer attaches each additional hardlink
-to the original inode and writes each attribute once per inode. It restores
-each affected parent's modification time after adding the last alias in
-that directory. Every tree requires the same commit barriers, two source
-comparisons, FULL verification, close and checked read-only reopen.
+An additional hardlink consumes one name and no inode. Once the external
+link check and depth accounting finish, the importer reuses each linked
+record's depth slot to chain names in sorted order. The file-data builder
+is free to build that inode's reverse index before emitting the inode row.
+The main name stream remains ordered across all parents. The loader checks
+the total number of extra names, strict ordering in both streams and every
+forward alias against its owner's reverse index before staging. This avoids
+a separate metadata rewrite per alias and preserves captured directory
+modification times. Each attribute is installed once per inode. Every tree
+requires the same commit barriers, two source comparisons, FULL verification,
+close and checked read-only reopen.
 
 During this fresh import only, an optional 128 KiB byte pool with 256
 slots remembers complete dense regular files delivered in one run (up

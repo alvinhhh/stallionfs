@@ -365,9 +365,15 @@ enum sfs_status sfs_image_verify(sfs_image *, const sfs_verify_budget *, sfs_res
 enum sfs_status sfs_image_begin(sfs_image *, sfs_result *);
 
 /* Private prepared-clone loader. Only a fresh, empty 0.6 transaction accepts
- * this stream. Each entry is a unique directory, file or symlink, ordered by
- * (parent inode, name bytes), with its parent already defined. The loader
- * assigns consecutive inodes starting at 2. Data arrives as increasing runs
+ * this stream. Entries are ordered by (parent inode, name bytes), with
+ * each parent already defined. The loader assigns consecutive inodes
+ * starting at 2. Count is the number of distinct inodes. An additional
+ * name supplies only parent, name, length and alias_of (an earlier inode).
+ * It consumes no inode. For an owner with extra_names, next_alias supplies
+ * those same keys in increasing order immediately after the owner's data,
+ * before finish. Each extra key must also occur once in the main stream.
+ * Entry receives the next unused inode, including for additional names.
+ * Data arrives as increasing runs
  * of mapped blocks, with a short block allowed only at EOF. Symlink data is a
  * single nonempty target without embedded NUL bytes. No callbacks may
  * reenter the handle. The caller owns all source cleanup, commit and FULL
@@ -383,6 +389,8 @@ typedef struct {
     size_t length;
     uint64_t size, blocks;
     sfs_metadata_initial metadata;
+    sfs_inode alias_of;
+    uint64_t extra_names;
 } sfs_load_entry;
 typedef struct {
     void *context;
@@ -390,6 +398,8 @@ typedef struct {
     int (*data)(void *, uint64_t *offset, uint8_t *bytes, size_t capacity, size_t *length);
     int (*finish)(void *);
     int (*cancelled)(void *);
+    uint64_t aliases;
+    int (*next_alias)(void *, sfs_inode *parent, uint8_t *name, size_t *length);
 } sfs_load_source;
 enum sfs_status sfs_image_load_sorted(sfs_image *, uint64_t count,
                                       const sfs_load_source *, sfs_result *);

@@ -21,7 +21,9 @@
  * tables resident while growing. Directory enumeration remains constant RAM. */
 typedef struct {
     struct stat captured;
-    uint64_t parent, depth, first, inode, attributes, attributes_end;
+    uint64_t parent;
+    union { uint64_t depth, next_alias; };
+    uint64_t first, inode, attributes, attributes_end;
     union {
         struct { uint64_t ranges, range_count; };
         struct { uint64_t child_start, child_count; };
@@ -620,14 +622,40 @@ static int listed_name(importer *c,directory_names *list,uint64_t at,raw_name pr
     return 0;
 }
 static int read_target(importer *,const record *,char [4097],size_t *);
+/* Link counts and the depth budget are final. Reuse the identity table
+ * and the now-unused depth field to thread aliases in namespace order.
+ * Distinct-file imports need no additional pass or scratch space. */
+static int chain_aliases(importer *c) {
+    for (uint64_t i=c->count;i;) {
+        record r;
+        c->current=--i;
+        if (poll(c) || get_record(c,i,&r)) return -1;
+        if (S_ISDIR(r.captured.st_mode) || r.captured.st_nlink==1) continue;
+        identity_slot *slot=identity_find(c,c->identities,c->identity_capacity,
+                                         (uint64_t)r.captured.st_dev,(uint64_t)r.captured.st_ino);
+        if (!slot) return -1;
+        if (!slot->state || slot->state<=i) return fail(c,"source-changed",ESTALE);
+        r.next_alias=slot->state;
+        slot->state=i;
+        if (put_record(c,i,&r)) return -1;
+    }
+    return 0;
+}
 static int inventory(importer *c) {
     record root={.parent=NONE,.first=0};
     if (fstat(c->root,&root.captured)) return fail(c,"io",errno);
     if (supported_stat(c,&root.captured) || put_record(c,0,&root)) return -1;
     c->count=1;
     if (identity_capture(c,0,&root)) return -1;
+    uint64_t next_inode=2;
     for (uint64_t i=0;i<c->count;i++) {
         c->current=i; record r; if (get_record(c,i,&r)) return -1;
+        if (r.first==i) r.inode=next_inode++;
+        else {
+            record owner;
+            if (r.first>=i || get_record(c,r.first,&owner)) return fail(c,"source-changed",ESTALE);
+            r.inode=owner.inode;
+        }
         int fd=open_record(c,i); if (fd<0) return -1;
         int failed=empty_acl(c,fd) || attributes(c,fd,&r,1,0);
         if (!failed && r.attributes!=r.attributes_end) c->has_attributes=1;
@@ -670,6 +698,8 @@ static int inventory(importer *c) {
     if (reconcile_links(c)) return -1;
     c->report->entries=c->count;
     c->unique=c->identity_used;
+    if (next_inode!=c->unique+2) return fail(c,"source-changed",ESTALE);
+    if (c->unique!=c->count && chain_aliases(c)) return -1;
     /* All link counts have been reconciled. Population, comparison and
      * verification use only the retained records from this point on. */
     free(c->identities); c->identities=NULL;
@@ -776,30 +806,45 @@ static sfs_metadata_initial initial(const record *r) {
         .access=timestamp(r->captured.st_atimespec),.modification=timestamp(r->captured.st_mtimespec)};
 }
 static int core(importer *c,enum sfs_status status) { return status==SFS_OK ? 0 : fail(c,status==SFS_INCOMPLETE ? "verification-incomplete" : status==SFS_LIMIT ? "capacity" : "core",0); }
-/* The first occurrence of each inode is ordered by (parent, name) even
- * after skipping aliases. Emit each inode once and use the recorded IDs
- * for additional names and xattrs after both indexes have been staged. */
+/* The main stream visits every name. A second cursor follows a single
+ * owner's aliases without opening their data or buffering a directory. */
 typedef struct {
     importer *c;
     record item;
     int fd;
-    uint64_t next, range_index;
+    uint64_t next, range_index, alias;
     range data;
 } ordered_input;
 static int load_cancelled(void *context) {
     ordered_input *input=context;
     return poll(input->c);
 }
+static int load_alias(void *context,sfs_inode *parent,uint8_t *name,size_t *length) {
+    ordered_input *input=context;
+    importer *c=input->c;
+    uint64_t i=input->alias,owner=c->current;
+    if (i<=owner || i>=c->count) return fail(c,"source-changed",ESTALE);
+    c->current=i;
+    record alias,directory;
+    if (get_record(c,i,&alias)) return -1;
+    if (alias.first!=owner || alias.inode!=input->item.inode || alias.parent>=i ||
+        alias.next_alias<=i || !alias.length || alias.length>SFS_NAME_MAX)
+        return fail(c,"source-changed",ESTALE);
+    if (get_record(c,alias.parent,&directory)) return -1;
+    *parent=directory.inode;
+    *length=alias.length;
+    memcpy(name,alias.name,*length);
+    input->alias=alias.next_alias;
+    c->current=owner;
+    return 0;
+}
 static int load_entry(void *context,sfs_inode id,sfs_load_entry *out) {
     ordered_input *input=context;
     importer *c=input->c; record *r=&input->item;
-    uint64_t i;
-    do {
-        c->current=i=input->next++;
-        if (poll(c) || get_record(c,i,r)) return -1;
-        if (r->first>i || (i && (r->parent>=i || !r->length || r->length>255)))
-            return fail(c,"source-changed",ESTALE);
-    } while (r->first!=i);
+    uint64_t i=c->current=input->next++;
+    if (poll(c) || get_record(c,i,r)) return -1;
+    if (r->first>i || (i && (r->parent>=i || !r->length || r->length>SFS_NAME_MAX)))
+        return fail(c,"source-changed",ESTALE);
     out->parent=i ? r->parent+2 : SFS_ROOT_INODE;
     if (i && c->unique!=c->count) {
         record parent;
@@ -808,12 +853,22 @@ static int load_entry(void *context,sfs_inode id,sfs_load_entry *out) {
     }
     input->fd=open_record(c,i);
     if (input->fd<0) return -1;
-    r->inode=id;
-    out->kind=S_ISDIR(r->captured.st_mode) ? SFS_DIRECTORY :
-              S_ISLNK(r->captured.st_mode) ? SFS_SYMLINK : SFS_FILE;
-    out->metadata=initial(r);
     out->length=i ? r->length : 4;
     memcpy(out->name,i ? r->name : "repo",out->length);
+    input->alias=NONE;
+    if (r->first!=i) {
+        if (r->inode<2 || r->inode>=id) return fail(c,"source-changed",ESTALE);
+        out->alias_of=r->inode;
+        return 0;
+    }
+    if (r->inode!=id) return fail(c,"source-changed",ESTALE);
+    out->kind=S_ISDIR(r->captured.st_mode) ? SFS_DIRECTORY :
+              S_ISLNK(r->captured.st_mode) ? SFS_SYMLINK : SFS_FILE;
+    if (out->kind!=SFS_DIRECTORY && r->captured.st_nlink>1) {
+        out->extra_names=r->captured.st_nlink-1;
+        input->alias=r->next_alias;
+    }
+    out->metadata=initial(r);
     input->range_index=0; input->data=(range){0};
     if (out->kind==SFS_DIRECTORY) return 0;
     out->size=(uint64_t)r->captured.st_size;
@@ -857,11 +912,12 @@ static int load_data(void *context,uint64_t *offset,uint8_t *bytes,size_t capaci
 }
 static int load_finish(void *context) {
     ordered_input *input=context; importer *c=input->c; record *r=&input->item;
-    if (S_ISREG(r->captured.st_mode) && (input->range_index!=r->range_count || input->data.start!=input->data.end))
+    if (input->alias!=NONE || (r->first==c->current && S_ISREG(r->captured.st_mode) &&
+        (input->range_index!=r->range_count || input->data.start!=input->data.end)))
         return fail(c,"source-changed",ESTALE);
     /* Nonempty attributes are read and compared while being installed. */
     int failed=(r->attributes==r->attributes_end && attributes(c,input->fd,r,0,0)) ||
-        check_fd(c,input->fd,r) || put_record(c,c->current,r);
+        check_fd(c,input->fd,r);
     if (close_fd(c,input->fd)) failed=1;
     input->fd=-1;
     if (!failed) c->current=NONE;
@@ -870,57 +926,25 @@ static int load_finish(void *context) {
 static int populate_ordered(importer *c) {
     ordered_input input={.c=c,.fd=-1};
     const sfs_load_source source={.context=&input,.entry=load_entry,.data=load_data,
-                                  .finish=load_finish,.cancelled=load_cancelled};
+                                  .finish=load_finish,.cancelled=load_cancelled,
+                                  .aliases=c->count-c->unique,.next_alias=load_alias};
     int failed=core(c,sfs_image_load_sorted(c->image,c->unique,&source,&c->report->original));
     if (close_fd(c,input.fd)) failed=1;
     return failed ? -1 : 0;
 }
-/* Linking changes only the parent's restorable modification time. Aliases
- * are contiguous by parent, so restore each affected directory once. */
-static int restore_parent(importer *c,uint64_t index,const record *parent) {
-    sfs_metadata_update update={.fields=SFS_META_MODIFICATION,
-        .modification=timestamp(parent->captured.st_mtimespec)};
-    uint64_t current=c->current;
-    c->current=index;
-    if (core(c,sfs_image_set_metadata(c->image,parent->inode,&update,&c->report->original))) return -1;
-    c->current=current;
-    return 0;
-}
 static int populate_extras(importer *c) {
-    if (!c->has_attributes && c->count==c->unique) return 0;
-    uint64_t previous=NONE;
-    record parent={0};
+    if (!c->has_attributes) return 0;
     for (uint64_t i=0;i<c->count;i++) {
         c->current=i;
         record r;
         if (poll(c) || get_record(c,i,&r)) return -1;
-        if (r.first==i && r.attributes==r.attributes_end) continue;
-        if (r.first!=i) {
-            if (r.first>=i || r.parent>=i || !r.length || r.length>255)
-                return fail(c,"source-changed",ESTALE);
-            if (previous!=r.parent) {
-                if (previous!=NONE && restore_parent(c,previous,&parent)) return -1;
-                if (get_record(c,r.parent,&parent)) return -1;
-                previous=r.parent;
-            }
-        }
+        if (r.first!=i || r.attributes==r.attributes_end) continue;
         int fd=open_record(c,i); if (fd<0) return -1;
-        int failed;
-        if (r.first==i) failed=attributes(c,fd,&r,0,1);
-        else {
-            record first;
-            failed=get_record(c,r.first,&first);
-            if (!failed) {
-                r.inode=first.inode;
-                failed=core(c,sfs_image_link(c->image,r.inode,parent.inode,r.name,r.length,&c->report->original)) ||
-                       put_record(c,i,&r);
-            }
-        }
-        if (!failed) failed=check_fd(c,fd,&r);
+        int failed=attributes(c,fd,&r,0,1) || check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
     }
-    return previous==NONE ? 0 : restore_parent(c,previous,&parent);
+    return 0;
 }
 static int populate(importer *c) {
     c->current=NONE;
