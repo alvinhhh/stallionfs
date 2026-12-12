@@ -65,8 +65,12 @@ signature, Gatekeeper status, and store existence are informational.
 
 ## Take a snapshot and roll back
 
-For a folder workspace, stop all writers (including editors and background
-processes) before using `--quiescent`. StallionFS cannot stop unrelated writers.
+### Folders and APFS disk images
+
+Stop all writers, including editors and background processes. For `snapshot`,
+`rollback` and `close`, the repository needs standalone Git storage and no
+active Git locks. Release all open files and directories on an APFS disk
+image so it can detach normally.
 
 ```sh
 sfs snapshot WORKSPACE_ID --name before-change --quiescent
@@ -75,31 +79,64 @@ sfs rollback WORKSPACE_ID SNAPSHOT_ID --quiescent
 sfs retained
 ```
 
-Use the ID from `sfs snapshots`, not the display name. A folder snapshot
-includes the repository and its local state, including untracked and ignored
-files. Rollback restores the selected snapshot without changing it and
-returns the recovery ID for the previous workspace contents, stored in
-`recovery/RECOVERY_ID` under the store. Keep separate backups of work you need.
+Use the ID in the first column of `sfs snapshots`. A folder snapshot includes
+untracked and ignored files. Folders require `--quiescent` for snapshot and
+rollback. The flag confirms that you stopped writers. It cannot stop them for
+you. [APFS disk images](usage.md#snapshots-and-rollback) can omit the flag for
+these two commands.
 
-[APFS disk images](usage.md#snapshots-and-rollback) must be able to detach
-normally; release all volume users first. See the separate instructions for
-[owned native workspaces](usage.md#owned-native-workspaces) and
-[externally registered native images](usage.md#closed-native-images).
-If a native operation fails, keep the reported IDs and diagnostics and check
-its outcome before retrying; a failure does not necessarily mean nothing changed.
+Rollback leaves the snapshot unchanged. The returned `recovery` ID locates
+the previous workspace contents in `recovery/RECOVERY_ID` under the store.
+Keep separate backups of work you need.
+
+### Native images
+
+Use the snapshot name as the rollback ID. Native snapshots and rollback
+recovery entries share a 32-entry catalog **inside the image**. Rollback
+needs one free entry and returns the recovery name.
+
+For an [owned native workspace](usage.md#owned-native-workspaces), flush and
+stop all writers and release open files and directories. While mounted, use
+`--quiescent` for both snapshot and rollback. Each command can briefly
+unmount the workspace and then remount it.
+
+- To save a snapshot, run `sfs snapshot WORKSPACE_ID --name before-change --quiescent`.
+- To return to that snapshot later, run `sfs rollback WORKSPACE_ID before-change --quiescent`.
+
+To list the catalog, first run `sfs unmount WORKSPACE_ID` if the workspace
+is mounted, then run `sfs snapshots WORKSPACE_ID`. Keep
+[externally registered images](usage.md#closed-native-images) closed for
+snapshot, listing and rollback.
+
+If a native operation fails, save its IDs and diagnostics and check the
+outcome before retrying. A snapshot or rollback can commit before a remount
+fails. For an owned native snapshot or rollback with `--quiescent`, use the
+reported operation ID in `sfs snapshots WORKSPACE_ID --operation OP`.
 
 ## Clean up workspaces
 
-For folder and APFS disk-image workspaces, stop their users and run
-`sfs remove WORKSPACE_ID` to move a workspace to trash. Use
-`sfs restore WORKSPACE_ID` to bring it back. Explicit removal of an owned
-native workspace also requires enrollment and seven days of confirmed
-inactivity. Restoring an owned native workspace leaves it unmounted.
-`sfs gc` previews eligible ordinary trash older than 24 hours by default;
-`sfs gc --yes` permanently deletes eligible entries.
+### Remove and restore
 
-Opt-in cleanup is off by default. Enroll a workspace and record closure only
-after all workspace users have stopped:
+Stop all users of the workspace. For folders and APFS disk images,
+`sfs remove WORKSPACE_ID` moves the workspace to ordinary trash.
+
+An owned native workspace must already be unmounted before removal. If it
+is mounted, run `sfs unmount WORKSPACE_ID` first. Removal also requires
+enrollment, [seven days of confirmed inactivity](#enable-cleanup) and a free
+retention slot. It moves the workspace to **protected trash**. External
+native registrations cannot be removed or retired this way.
+
+Use `sfs list trash` to find the workspace ID and `sfs restore WORKSPACE_ID`
+to bring it back. Restoring an owned native workspace leaves it unmounted.
+If restore reports that the workspace is active but trash protection could
+not be updated, resolve the storage error and reopen the workspace at the
+reported location.
+
+### Enable cleanup
+
+Cleanup is off by default. After all users have stopped, enroll the workspace
+and record closure. Enabling cleanup applies to all enrolled workspaces in
+the selected store.
 
 ```sh
 sfs enroll WORKSPACE_ID
@@ -109,20 +146,39 @@ sfs cleanup
 sfs cleanup --apply
 ```
 
-After seven days closed, an eligible workspace can be moved to **protected
-trash**, either by `cleanup --apply` or opportunistically after another
-managed command. `sfs cleanup` without flags previews retirement.
-`sfs cleanup --disable` stops future cleanup passes. Ordinary `sfs run`
-exit does not record closure; see [cooperative session retirement](usage.md#cooperative-session-retirement)
-for the folder-only opt-in alternative.
+After seven days closed, `sfs cleanup --apply` or a later managed command
+can move an eligible workspace to protected trash. Ordinary `sfs run` exit
+leaves the workspace open. Folders also support [cooperative session retirement](usage.md#cooperative-session-retirement).
+Use `sfs cleanup --disable` to stop future passes.
 
-Ordinary GC skips protected trash. Use `sfs restore WORKSPACE_ID` to recover
-it and `sfs retained` to inspect retained data. If restore reports that the
-workspace is active but trash protection could not be updated, resolve the
-storage error and reopen the workspace at the reported location.
+An enrolled, unmounted owned native workspace can retire even without
+`close`. The seven-day period starts when `sfs cleanup --apply` or an
+automatic pass first confirms it is idle. A changed image restarts the
+clock. Preview never starts it.
 
-`sfs purge trash WORKSPACE_ID`
-previews permanent removal of protected trash; add `--yes` only after
-reviewing it. Purging an owned native image deletes its internal snapshots
-and rollback recovery data too. Cleanup cannot retire externally registered
-native images.
+Folder and APFS disk-image snapshots, their rollback recovery entries and
+protected trash share 32 slots per store. Check `sfs retained` for current
+usage. A preview can list a workspace under `would_retire` even when all
+slots are full. Check `retired` and `skipped` after applying cleanup.
+The store keeps existing data when it runs out of slots.
+
+### Permanently delete data
+
+`sfs gc` previews ordinary trash at least 24 hours old by default.
+`sfs gc --yes` deletes eligible entries. GC always skips protected trash.
+
+**Explicit purge has no waiting period.** It can delete ordinary or protected
+trash immediately. Purging an owned native workspace also deletes every
+snapshot and recovery entry inside its image.
+
+Preview the individual item first. The snapshot and recovery commands below
+apply to entries stored separately from the workspace.
+
+```sh
+sfs purge trash WORKSPACE_ID
+sfs purge snapshots SNAPSHOT_ID
+sfs purge recovery RECOVERY_ID
+```
+
+Check the selected store and ID and back up anything you need. Add `--yes`
+only to the command for the item you intend to delete permanently.
