@@ -17,6 +17,9 @@ from image_failure_diagnostics import install, failure_scope, observe_detach, RE
 
 
 class DetachContinuationTests(unittest.TestCase):
+    detach_warning = (b"hdiutil: WARNING: 'hdiutil detach ...' is deprecated. "
+                      b"Please use 'diskutil eject ...' instead.")
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
@@ -138,6 +141,27 @@ class DetachContinuationTests(unittest.TestCase):
         self.assertEqual(self.reads, 9)
         self.assertEqual(self.image.read_bytes(), b'owned backing')
 
+    def test_warned_busy_detach_retries_after_rechecking_device_identity(self):
+        stderr = self.detach_warning + b'\n' + self.busy().stderr + b'\n'
+        self.results = [self.first, self.failure(stderr, 16), subprocess.CompletedProcess([], 0, b'', b'')]
+        self.sequence = [self.entry, self.entry, *[self.closed] * 4, None]
+        for replaced in (False, True):
+            with self.subTest(replaced=replaced):
+                self.reads = 0
+                self.runs.clear()
+                self.node_change = False
+                with patch.object(images.time, 'sleep') as sleep:
+                    sleep.side_effect = lambda _: setattr(self, 'node_change', replaced)
+                    if replaced:
+                        error = self.refused(commands=2)
+                        self.assertIn('identity changed', str(error.__cause__))
+                    else:
+                        images.detach(self.image, self.point)
+                        self.assertEqual(len(self.runs), 3)
+                        self.assertEqual(self.reads, 7)
+                        self.assertEqual(self.image.read_bytes(), b'owned backing')
+                sleep.assert_called_once_with(0.25)
+
     def test_diagnostic_attempt_bound_matches_busy_retries(self):
         import image_failure_diagnostics
         self.assertEqual(image_failure_diagnostics.EJECT_ATTEMPTS, 2 + len(images._BUSY_DETACH_DELAYS))
@@ -153,12 +177,23 @@ class DetachContinuationTests(unittest.TestCase):
         self.assertIn(f'after {attempts} ordinary detach attempts', ' '.join(error.__cause__.__notes__))
 
     def test_other_detach_failures_are_not_retried(self):
-        for result in (self.busy('disk9'), self.busy(status=1)):
+        warning = self.detach_warning
+        busy = self.busy().stderr
+        warned = warning + b'\n' + busy
+        unexpected = (warning, warning + b'\n' + self.busy('disk9').stderr,
+                      busy + b'\n' + warning, warning + b'\n' + warned,
+                      warned + b'\n' + busy, warned + b'\nPermission denied',
+                      b'Permission denied\n' + busy, warned + b'\n\n',
+                      warning.removesuffix(b'.') + b'\n' + busy)
+        for result in (self.busy('disk9'), self.busy(status=1), self.failure(warned, 1),
+                       *(self.failure(stderr, 16) for stderr in unexpected)):
             with self.subTest(stderr=result.stderr, status=result.returncode):
                 self.reads = 0; self.runs.clear()
                 self.results = [self.first, result]
                 with patch.object(images.time, 'sleep') as sleep:
-                    self.refused(commands=2)
+                    error = self.refused(commands=2)
+                self.assertEqual(error.__cause__.stderr, result.stderr)
+                self.assertEqual(self.reads, 4)
                 sleep.assert_not_called()
 
     def test_busy_continuation_changes_refuse_without_further_detach(self):

@@ -278,10 +278,13 @@ _BUSY_DETACH_DELAYS = (0.25, 0.5, 1, 2, 2, 2)
 
 
 def _busy_detach_failure(error, device):
-    return (isinstance(error, _CommandFailure) and error.returncode == 16 and
-            error.args_native == ('/usr/bin/hdiutil', 'detach', device) and
-            error.stderr.strip() ==
-            f'hdiutil: couldn\'t eject "{device.removeprefix("/dev/")}" - Resource busy'.encode())
+    if (not isinstance(error, _CommandFailure) or error.returncode != 16 or
+            error.args_native != ('/usr/bin/hdiutil', 'detach', device)):
+        return False
+    busy = f'hdiutil: couldn\'t eject "{device.removeprefix("/dev/")}" - Resource busy'.encode()
+    warning = (b"hdiutil: WARNING: 'hdiutil detach ...' is deprecated. "
+               b"Please use 'diskutil eject ...' instead.")
+    return error.stderr.strip() == busy or error.stderr.removesuffix(b'\n') == warning + b'\n' + busy
 
 
 def detach(image, mountpoint):
