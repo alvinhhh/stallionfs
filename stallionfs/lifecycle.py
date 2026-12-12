@@ -65,6 +65,41 @@ def _validate_rollback_record(record, workspace):
             raise core.StallionError('Uncertain rollback identities; retained without changes')
 
 
+def _prepare_rollback_journal(journal, published, slot, *, pre_exchange):
+    """Under the workspace and retention locks, account for the intent writer's links."""
+    prefix = f'.{journal.name}.'
+    staged = [p for p in journal.parent.iterdir() if p.name.startswith(prefix)]
+    uncertain = f'Uncertain rollback journal links at {journal}; retained without changes'
+
+    def writer_link(path):
+        if not core.re.fullmatch('[a-z0-9_]{8}', path.name[len(prefix):]):
+            return False
+        info = path.lstat()
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 2 and
+                os.path.samestat(published, info) and info.st_ctime_ns == published.st_ctime_ns)
+
+    if staged:
+        if (not pre_exchange or len(staged) != 1 or published.st_nlink != 2 or
+                not writer_link(staged[0])):
+            raise core.StallionError(uncertain)
+    elif published.st_nlink != 1:
+        # Current writers stage in this recovery slot. Leave that link with the payload.
+        if not pre_exchange or published.st_nlink != 2 or not any(
+                writer_link(p) for p in slot.iterdir() if p.name.startswith(prefix)):
+            raise core.StallionError(uncertain)
+
+    info = journal.lstat()
+    if (not stat.S_ISREG(info.st_mode) or not os.path.samestat(published, info) or
+            info.st_nlink != published.st_nlink or info.st_ctime_ns != published.st_ctime_ns):
+        raise core.StallionError(uncertain)
+    if staged:
+        staged[0].unlink()
+    if pre_exchange:
+        # A previous attempt may have unlinked the legacy name and then failed
+        # this fence. Keep the canonical intent until the absence is durable.
+        core.sync_directory(journal.parent)
+
+
 class Lifecycle:
     @contextlib.contextmanager
     def _lease(self, workspace):
@@ -359,7 +394,11 @@ class Lifecycle:
 
     def _reconcile(self, workspace, *, retention_locked=False):
         journal = self.root / 'journals' / f'{workspace}.json'
-        record = core.read_json(journal) if entry_exists(journal) else None
+        try:
+            published = journal.lstat()
+        except FileNotFoundError:
+            published = None
+        record = core.read_json(journal) if published is not None else None
         completed = {'format': 1, 'operation': 'rollback-finalized', 'workspace': workspace}
         registration = self.root / 'workspaces' / workspace / 'meta.json'
         protection = self.root / 'protected' / f'{workspace}.json'
@@ -391,6 +430,10 @@ class Lifecycle:
             raise core.StallionError('Native operation intent has no installed owned workspace')
         if entry_exists(registration) and core.read_json(registration).get('backend') == 'native-image':
             raise core.StallionError('Unexpected exchange journal for a native image registration; retained unchanged')
+        with self._retention_guard(retention_locked):
+            self._reconcile_rollback(workspace, journal, published, record, completed)
+
+    def _reconcile_rollback(self, workspace, journal, published, record, completed):
         _validate_rollback_record(record, workspace)
         path, meta = self.object('workspaces', workspace)
         self._restore_evidence(workspace, path, meta)
@@ -402,7 +445,14 @@ class Lifecycle:
         _validate_rollback_record(saved, workspace)
         current = self._payload(path, meta)
         recovery = self._payload(slot, record)
-        pair = [identity(current), identity(recovery)]
+        image = record['backend'] == 'image'
+        info = recovery.lstat()
+        expected_type = stat.S_ISREG if image else stat.S_ISDIR
+        if not expected_type(info.st_mode):
+            raise core.StallionError('Uncertain rollback payload type; retained without changes')
+        if image and (info.st_uid != os.getuid() or info.st_nlink != 1):
+            raise core.StallionError('Expected an owned recovery image without hard links')
+        pair = [identity(current), [info.st_dev, info.st_ino]]
         if pair == [record['old'], record['candidate']]:
             outcome = 'not-exchanged'
         elif pair == [record['candidate'], record['old']]:
@@ -412,12 +462,12 @@ class Lifecycle:
         finalized = {**record, 'outcome': outcome}
         if saved != record and saved != finalized:
             raise core.StallionError(f'Conflicting rollback evidence at {slot}; retained without changes')
-        image = record['backend'] == 'image'
+        _prepare_rollback_journal(journal, published, slot, pre_exchange=outcome == 'not-exchanged')
         if image and outcome == 'exchanged':
             core.sync_directory(current.parent)
             core.sync_directory(slot)
         replace_json(slot / 'meta.json', finalized)
-        self._open(workspace, path, meta, retention_locked=retention_locked)
+        self._open(workspace, path, meta, retention_locked=True)
         if image:
             # Keep the intent until both recovery and lifecycle records are durable.
             core.sync_directory(slot)
@@ -425,7 +475,7 @@ class Lifecycle:
             core.sync_directory(self._state(workspace).parent)
             # Keep the same name visible to purge and cleanup until the original
             # intent can no longer reappear. Only the inert completion may return.
-            self._finish_image_journal(journal, completed, retention_locked=retention_locked, slot=slot)
+            self._finish_image_journal(journal, completed, retention_locked=True, slot=slot)
         else:
             journal.unlink()
 

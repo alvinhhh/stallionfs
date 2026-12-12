@@ -70,6 +70,184 @@ class RollbackEvidenceTests(unittest.TestCase):
             payload = path / 'file' if record['backend'] == 'folder' else path
             self.assertEqual(payload.read_bytes(), content)
 
+    def test_legacy_rollback_link_is_fenced_before_releasing_intent(self):
+        for backend in ('folder', 'image'):
+            with self.subTest(backend=backend):
+                store, journal, retained, current, candidate, record = self.pending_exchange(backend, exchanged=False)
+                hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+                journal.rename(hidden)
+                os.link(hidden, journal, follow_symlinks=False)
+                self.assertEqual(hidden.lstat().st_nlink, 2)
+                workspace = record['workspace']
+                state = store._state(workspace)
+                evidence = {p: (p.read_bytes(), lifecycle.identity(p)) for p in (journal, retained, state)}
+                other = store.root / 'snapshots' / ('e' * 32)
+                other.mkdir(mode=0o700)
+                repo = other / 'repo'
+                repo.mkdir()
+                write_json(other / 'meta.json', {'workspace': 'f' * 32, 'id': other.name, 'backend': 'folder',
+                                                 'payload': lifecycle.identity(repo)})
+                sync = core.sync_directory
+
+                def fail_fence(directory):
+                    if directory == journal.parent:
+                        self.assertFalse(os.path.lexists(hidden))
+                        self.assertEqual(journal.lstat().st_nlink, 1)
+                        with self.assertRaises(BlockingIOError):
+                            with core.lock(store.root / 'locks' / 'retention', blocking=False):
+                                self.fail('Legacy journal unlink raced purge')
+                        raise OSError(errno.EIO, 'legacy journal sync failed')
+                    sync(directory)
+
+                with (patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')),
+                      patch.object(_scan, 'mounts', return_value=[])):
+                    with patch.object(core, 'sync_directory', side_effect=fail_fence):
+                        for _ in range(2):
+                            with self.assertRaisesRegex(OSError, 'legacy journal sync failed'):
+                                Store(store.root).enroll(workspace)
+                            self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in evidence}, evidence)
+                            with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                                Store(store.root).purge('snapshots', other.name, yes=True)
+                    if backend == 'image':
+                        os.link(journal, hidden)  # The undurable unlink may roll back.
+                    Store(store.root).enroll(workspace)
+                    self.assertEqual(list(journal.parent.iterdir()), [])
+                    self.assertEqual(read_json(retained), {**record, 'outcome': 'not-exchanged'})
+                    self.assertEqual(Store(store.root).purge('snapshots', other.name, yes=True),
+                                     {'deleted': str(other)})
+                    self.assertFalse(other.exists())
+                    for path, key, content in ((current, 'old', b'old workspace'),
+                                               (candidate, 'candidate', b'snapshot clone')):
+                        self.assertEqual(lifecycle.identity(path), record[key])
+                        self.assertEqual((path / 'file' if backend == 'folder' else path).read_bytes(), content)
+
+    def test_current_rollback_link_in_recovery_slot_is_preserved(self):
+        for backend in ('folder', 'image'):
+            with self.subTest(backend=backend):
+                store, journal, retained, current, candidate, record = self.pending_exchange(backend, exchanged=False)
+                hidden = retained.parent / f'.{journal.name}.a9_012bc'
+                os.link(journal, hidden)
+                original = lifecycle.identity(journal)
+                with patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')):
+                    Store(store.root).enroll(record['workspace'])
+                    finalized = retained.read_bytes(), lifecycle.identity(retained)
+                    with patch.object(core, 'sync_directory', wraps=core.sync_directory) as sync:
+                        Store(store.root).enroll(record['workspace'])
+                        sync.assert_not_called()
+                self.assertEqual((retained.read_bytes(), lifecycle.identity(retained)), finalized)
+                self.assertEqual(list(journal.parent.iterdir()), [])
+                self.assertEqual(lifecycle.identity(hidden), original)
+                self.assertEqual(read_json(hidden), record)
+                self.assertEqual(read_json(retained), {**record, 'outcome': 'not-exchanged'})
+                self.assertEqual([lifecycle.identity(current), lifecycle.identity(candidate)],
+                                 [record['old'], record['candidate']])
+
+    def test_legacy_rollback_link_requires_unambiguous_evidence(self):
+        for case in ('copy', 'symlink', 'canonical-symlink', 'third-link', 'foreign-link', 'second-attempt',
+                     'wrong-suffix', 'exchanged', 'slot-exchanged', 'linked-image',
+                     'changed-payload', 'conflicting-slot', 'orphan'):
+            with self.subTest(case=case):
+                store, journal, retained, current, candidate, record = self.pending_exchange(
+                    'image' if case == 'linked-image' else 'folder',
+                    exchanged=case in ('exchanged', 'slot-exchanged'))
+                hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+                if case == 'copy':
+                    hidden.write_bytes(journal.read_bytes())
+                elif case == 'symlink':
+                    hidden.symlink_to(journal)
+                elif case == 'canonical-symlink':
+                    journal.rename(hidden)
+                    journal.symlink_to(hidden)
+                elif case == 'foreign-link':
+                    os.link(journal, retained.parent / 'other')
+                elif case == 'slot-exchanged':
+                    os.link(journal, retained.parent / hidden.name)
+                else:
+                    os.link(journal, hidden)
+                    if case == 'third-link':
+                        os.link(hidden, retained.parent / 'third')
+                    elif case == 'linked-image':
+                        current.chmod(0o600)
+                        candidate.chmod(0o600)
+                        os.link(candidate, retained.parent / 'other-image')
+                    elif case == 'second-attempt':
+                        other = journal.with_name(f'.{journal.name}.new_try2')
+                        write_json(other, {**record, 'recovery': 'e' * 32, 'id': 'e' * 32})
+                    elif case == 'wrong-suffix':
+                        hidden.rename(hidden.with_suffix('.extra'))
+                    elif case == 'changed-payload':
+                        candidate.rename(retained.parent / 'original')
+                        candidate.mkdir()
+                    elif case == 'conflicting-slot':
+                        lifecycle.replace_json(retained, {**record, 'snapshot': 'e' * 32})
+                    elif case == 'orphan':
+                        journal.unlink()
+
+                def evidence():
+                    result = {}
+                    for p in (*journal.parent.iterdir(), *retained.parent.iterdir(), current):
+                        info = p.lstat()
+                        contents = None
+                        if p.is_symlink():
+                            contents = os.readlink(p)
+                        elif p.is_file():
+                            contents = p.read_bytes()
+                        result[p] = info.st_dev, info.st_ino, info.st_nlink, contents
+                    return result
+
+                before = evidence()
+                with patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')):
+                    if case == 'orphan':
+                        Store(store.root).enroll(record['workspace'])
+                    elif case in ('slot-exchanged', 'linked-image'):
+                        expected = 'journal links' if case == 'slot-exchanged' else 'recovery image without hard links'
+                        state = store._state(record['workspace'])
+                        original = state.read_bytes(), lifecycle.identity(state)
+                        with self.assertRaisesRegex(StallionError, expected):
+                            Store(store.root).enroll(record['workspace'])
+                        self.assertEqual((state.read_bytes(), lifecycle.identity(state)), original)
+                    else:
+                        with self.assertRaises(StallionError):
+                            Store(store.root).enroll(record['workspace'])
+                    self.assertEqual(evidence(), before)
+                    with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                        Store(store.root).purge('recovery', retained.parent.name, yes=True)
+                    self.assertEqual(evidence(), before)
+
+    def test_legacy_rollback_link_rechecks_published_identity(self):
+        store, journal, retained, _, _, record = self.pending_exchange('folder', exchanged=False)
+        hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+        os.link(journal, hidden)
+        replacement = store.root.parent / 'replacement'
+        replacement.write_bytes(journal.read_bytes())
+        expected = lifecycle.identity(replacement)
+        self.assertNotEqual(expected, lifecycle.identity(journal))
+
+        lstat = Path.lstat
+        observed = []
+
+        def swap_after_lookup(path):
+            info = lstat(path)
+            if path == hidden and not observed:
+                # The temporary name has already been sampled. Only a fresh
+                # check of the canonical name can see the replacement now.
+                observed.append(hidden)
+                replacement.replace(journal)
+                hidden.unlink()
+                os.link(journal, hidden)
+            elif path == journal and observed:
+                observed.append(journal)
+            return info
+
+        with patch.object(Path, 'lstat', swap_after_lookup):
+            with self.assertRaisesRegex(StallionError, 'Uncertain rollback journal links'):
+                Store(store.root).enroll(record['workspace'])
+        self.assertEqual(observed[:2], [hidden, journal])
+        self.assertEqual(lifecycle.identity(journal), expected)
+        self.assertEqual(lifecycle.identity(hidden), expected)
+        self.assertEqual(hidden.lstat().st_nlink, 2)
+        self.assertEqual(read_json(retained), record)
+
     def test_image_rollback_sync_failure_blocks_purge_across_restarts(self):
         from stallionfs import images
         store, journal, retained, current, old, record = self.pending_exchange('image')
@@ -760,7 +938,8 @@ with (patch.object(core.json, 'dump', interrupt_dump),
                                    for directory in (retained.parent, retained.parent.parent, state.parent)]
                     exchange_syncs = ([(directory, 'intent', True)
                                        for directory in (current.parent, candidate.parent)] if exchanged else [])
-                    self.assertEqual(events, exchange_syncs + final_syncs)
+                    intent_syncs = [] if exchanged else [(journal.parent, 'intent', True)]
+                    self.assertEqual(events, intent_syncs + exchange_syncs + final_syncs)
                     refuse = False
                     events.clear()
                     Store(store.root).enroll(workspace)
