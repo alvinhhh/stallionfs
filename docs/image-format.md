@@ -793,11 +793,14 @@ separately from the bytes. A matching write within the existing file size
 can leave the pending pages in place without copying them. Intersecting writes
 check the overlay first. Growth always checks the latest extent boundary.
 If the entire overwritten interval is already visible and
-byte-identical, its mapping stays in place. Only changed mappings need raw
-appends, readbacks and extent edits. Only their first and last block numbers
-widen the pending batch, even for partially matching requests. A write of
-zeros into a hole still creates
-allocated data. A write that extends a cell's visible interval also goes through
+byte-identical, its mapping stays in place. Only changed mappings need
+extent edits. Their first and last block numbers widen the pending batch,
+even for partially matching requests. A write of zeros into a hole still
+creates allocated data. Within one 0.6 write, successive changed cells with
+identical padded bytes can share one immutable RAW append and readback.
+The comparison includes the entire cell after merging partial writes.
+Each mapping retains its own visible length and counts toward allocated
+data. A later edit to one mapping leaves the others and snapshots intact. A write that extends a cell's visible interval also goes through
 the ordinary edit path. A nonempty, entirely matching write updates the inode's
 modification and change times on metadata formats without widening the pending
 extent span. It follows the same commit, abort and snapshot rules. An

@@ -937,6 +937,59 @@ static void check_dirty_span(void) {
     assert(sfs_image_close(h, &r) == SFS_OK);
 }
 
+/* Two groups repeat, including an allocated zero cell followed by a
+ * partial tail. A one-byte difference at the opposite end must survive. */
+static void check_repeated_writes(void) {
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_metadata_initial mode = {.mode=S_IFREG|0600, .uid=geteuid(), .gid=getegid()};
+    sfs_result r;
+    sfs_image *h = NULL;
+    sfs_inode id;
+    assert(sfs_image_create_metadata_version(directory, "repeated", UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_add_metadata(h, 1, "run", 3, SFS_FILE, &mode, &id, &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK);
+    unsigned char input[5*CELL+29] = {0}, actual[sizeof(input)];
+    memset(input, 0x3d, 4*CELL);
+    ++input[4*CELL-1];
+    uint64_t start = r.physical_end, end = start + 7*CELL;
+    sfs_image_diagnostic_capacity(h, end-CELL);
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_write(h, id, 0, input, sizeof(input), &r) == SFS_LIMIT);
+    assert(!r.transaction_active && r.physical_end == start && r.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
+    sfs_image_diagnostic_capacity(h, end);
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_write(h, id, 0, input, sizeof(input), &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK && r.physical_end == end);
+    sfs_image_diagnostic_capacity(h, 0);
+    sfs_view snap;
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_snapshot(h, "before", 6, &snap, &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK);
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_write(h, id, CELL+19, "X", 1, &r) == SFS_OK);
+    assert(sfs_image_write(h, id, 5*CELL+3, "Z", 1, &r) == SFS_OK);
+    assert(sfs_image_commit(h, &r) == SFS_OK);
+    assert(sfs_image_close(h, &r) == SFS_OK);
+    assert(sfs_image_open_readonly(directory, "repeated", &h, &r) == SFS_OK);
+    const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                      UINT64_MAX, UINT64_MAX, NULL, NULL};
+    assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    for (int current = 0; current <= 1; ++current) {
+        sfs_view view = current ? 0 : snap;
+        if (current) { input[CELL+19] = 'X'; input[5*CELL+3] = 'Z'; }
+        sfs_metadata_entry meta;
+        assert(sfs_image_stat_metadata(h, view, id, &meta, &r) == SFS_OK);
+        assert(meta.entry.size == sizeof(input) && meta.referenced_data_bytes == 6*CELL);
+        size_t got;
+        assert(sfs_image_read(h, view, id, 0, actual, sizeof(actual), &got, &r) == SFS_OK);
+        assert(got == sizeof(actual) && !memcmp(input, actual, got));
+    }
+    assert(sfs_image_close(h, &r) == SFS_OK);
+}
+
 int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
     check_identities();
@@ -949,6 +1002,7 @@ int main(int argc, char **argv) {
     check_sorted_links();
     check_fork();
     check_value_capacity();
+    check_repeated_writes();
     check_dirty_span();
     check_copies();
     check_stream_input();

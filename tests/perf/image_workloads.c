@@ -489,7 +489,9 @@ int main(int argc, char **argv) {
         free(db);
         return 0;
     }
-    int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");
+    int initialize = !strcmp(op, "initialize");
+    int exporting = initialize || !strcmp(op, "export");
+    int change = exporting || !strcmp(op, "resave") || !strcmp(op, "update");
     if (!strcmp(op, "seed")) {
         db = load(argv[4], &size);
         seed(argv[1], argv[3], db, size);
@@ -513,12 +515,12 @@ int main(int argc, char **argv) {
         CHECK(f && fread(first, 1, BLOCK, f) == BLOCK && fclose(f) == 0);
         memcpy(last + CHUNK - BLOCK, first, BLOCK);
     }
-    CHECK(fork_set || size % BLOCK == 0);
+    CHECK(fork_set || initialize || size % BLOCK == 0);
     OK(sfs_image_open(argv[1], "image", &image, &result));
     int tree = !strcmp(op, "tree"), browse = !strcmp(op, "browse");
     if (tree || browse) manifest(argv[3], 0);
     if (browse) prepare_listing(size);
-    const char *name = sparse ? "disk.sparse" : !strcmp(op, "export") ? "export.sqlite" : "workload.sqlite";
+    const char *name = sparse ? "disk.sparse" : exporting ? "export.sqlite" : "workload.sqlite";
     if (fork_set) name = "document";
     sfs_inode id = tree || browse ? 0 : lookup(1, name);
     if (fork_set) {
@@ -630,13 +632,26 @@ int main(int argc, char **argv) {
             }
         }
         compare(id, 0, db, size);
+        if (initialize) {
+            sfs_metadata_entry meta;
+            OK(sfs_image_stat_metadata(image, 0, id, &meta, &result));
+            CHECK(meta.referenced_data_bytes == ((size + BLOCK - 1) / BLOCK) * BLOCK);
+            const sfs_verify_budget budget = {UINT64_MAX, UINT64_MAX, UINT64_MAX, UINT64_MAX,
+                                              UINT64_MAX, UINT64_MAX, NULL, NULL};
+            uint64_t hole;
+            int found;
+            sfs_result binding = result;
+            OK(sfs_image_seek_region(image, 0, binding.generation, binding.root_digest, id, 0,
+                                      SFS_SEEK_HOLE, &budget, &hole, &found, &result));
+            CHECK(found && hole == size);
+        }
         if (change) {
             free(db);
             db = load(argv[4], &size);
             sfs_view snap;
             OK(sfs_image_snapshot_view(image, "original", 8, &snap, &result));
             compare(lookup(1, "workload.sqlite"), snap, db, size);
-            if (!strcmp(op, "export")) {
+            if (exporting) {
                 sfs_entry old;
                 sfs_metadata_entry meta;
                 OK(sfs_image_lookup(image, snap, 1, name, strlen(name), &old, &result));

@@ -2728,12 +2728,25 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     uint64_t next_high = overlay && h->batch->high > dirty_high ? h->batch->high : dirty_high;
     int rollover = h->batch && (!same || next_high - next_low >= 256);
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
+    /* Compact the private payload from left to right. A 0.6 write can
+     * share one immutable RAW reference across a run of equal cells.
+     * Compare the complete padded bytes. Each logical block keeps its
+     * own extent row, visibility and allocation charge. */
+    unsigned payload[17], raw_count = 0;
+    for (unsigned j = 0; j < changes; ++j) {
+        uint8_t *source = merge + changed[j] * CELL;
+        if (!raw_count || h->current.minor != 6 || memcmp(source, merge + (raw_count-1) * CELL, CELL)) {
+            if (raw_count != changed[j]) memcpy(merge + raw_count * CELL, source, CELL);
+            ++raw_count;
+        }
+        payload[j] = raw_count - 1;
+    }
     uint64_t publish = publication_cells(target, hi);
     if (rollover) {
         unsigned he; if (overlay) { e = tree_root(&ext); if (e) goto failed; he = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1; }
         else { e = index_height(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &he); if (e) goto failed; }
         if (he < MAX_HEIGHT) he++; uint64_t old; e = batch_cost(&r, &old); if (e) goto failed;
-        uint64_t required = old + changes + (uint64_t)changes * (3u * he + 3u) + publish;
+        uint64_t required = old + raw_count + (uint64_t)changes * (3u * he + 3u) + publish;
         if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
         transition_bound = (uint64_t)changes * (3u * he + 3u);
         if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
@@ -2750,24 +2763,30 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
     candidate = calloc(1, sizeof(*candidate)); if (!candidate) { e = SFS_NOMEM; goto failed; }
     uint64_t at; if (!aligned(h->eof, &at)) { e = SFS_LIMIT; goto failed; } reference refs[17];
+    for (unsigned i = 0; i < raw_count; ++i) {
+        refs[i] = (reference){ .type = RAW, .offset = at + i * CELL, .length = CELL };
+        hash_cell(merge + i * CELL, RAW, h->current.uuid, refs[i].digest, h->current.minor);
+    }
     for (unsigned j = 0; j < changes; ++j) {
         unsigned i = changed[j];
-        refs[i] = (reference){ .type = RAW, .offset = at + j * CELL, .length = CELL }; hash_cell(merge + i * CELL, RAW, h->current.uuid, refs[i].digest, h->current.minor);
-        uint8_t row[MAX_ROW] = {0}; put64(row, low + i); encode_ref(row + 8, &refs[i]); uint64_t visible = new_size - (low + i) * CELL; put16(row + 64, visible < CELL ? (unsigned)visible : CELL);
+        uint8_t row[MAX_ROW] = {0};
+        put64(row, low + i);
+        encode_ref(row + 8, &refs[payload[j]]);
+        uint64_t visible = new_size - (low + i) * CELL;
+        put16(row + 64, visible < CELL ? (unsigned)visible : CELL);
         e = tree_put(&ext, row); if (e) goto failed;
     }
     ext.eof = new_size;
     if (ext.root >= 0) { e = prune_clean(&ext, (unsigned)ext.root); if (e) goto failed; }
     if (transition_height && (page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1 != transition_height || pending_cells(&ext) > transition_bound)) { e = SFS_CORRUPT; goto failed; }
-    if (!reserve_cells(h, changes + pending_cells(&ext) + publish)) { e = SFS_LIMIT; goto failed; }
-    uint64_t remaining = changes; r.phase = SFS_PHASE_RECORDS;
-    for (unsigned j = 0; j < changes;) {
-        unsigned i = changed[j], run = 1;
-        while (run < RAW_RUN && j + run < changes && changed[j + run] == i + run) ++run;
+    if (!reserve_cells(h, raw_count + pending_cells(&ext) + publish)) { e = SFS_LIMIT; goto failed; }
+    uint64_t remaining = raw_count; r.phase = SFS_PHASE_RECORDS;
+    for (unsigned i = 0; i < raw_count;) {
+        unsigned run = raw_count - i < RAW_RUN ? raw_count - i : RAW_RUN;
         late = 1;
         e = append_run(h, RAW, merge + i * CELL, run, NULL, &remaining, refs + i);
         if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
-        j += run;
+        i += run;
     }
     if (metadata_capable(h->current.minor)) { n.attributes.extents = extent_count; n.attributes.modification = n.attributes.change = operation_time; }
     n.e.size = new_size; candidate->arena = a; candidate->extent = ext; candidate->extent.reader = NULL; candidate->inode = n; candidate->low = next_low; candidate->high = next_high; candidate->number = a->batch;

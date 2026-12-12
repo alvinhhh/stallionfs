@@ -18,10 +18,10 @@ HERE = Path(__file__).resolve().parent
 CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
-CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
+CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'initialize', 'resave', 'update', 'verify')
 IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_replace')
-MUTATIONS = frozenset(('export', 'resave', 'update', *FORK_CASES))
+MUTATIONS = frozenset(('export', 'initialize', 'resave', 'update', *FORK_CASES))
 
 
 def run(*args, cwd=None):
@@ -272,6 +272,8 @@ def work_bounds(case, reference, candidate, corpus):
         limits['reads'] = reference['reads'] // 4
     elif case == 'resave':
         limits.update(growth=8 * 4096, write_bytes=9 * 4096, reads=reference['reads'] // 4)
+    elif case == 'initialize':
+        limits.update(growth=reference['growth'] // 6, write_bytes=reference['write_bytes'] // 6)
     elif case == 'export':
         limits['writes'] = reference['writes'] // 4
     elif case == 'update':
@@ -343,7 +345,10 @@ def compare(reference, scratch, repeats, suite):
     if suite in ('all', 'attributes'):
         fork_seed.mkdir(mode=0o700)
         run(scratch / 'reference', fork_seed, 'seed-fork', tree, db, db)
+    output = {'update': revised}
     if suite in ('all', 'image'):
+        allocation_fixture(scratch, db)
+        output['initialize'] = scratch / 'reserved.dat'
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
         for role in roots:
@@ -388,7 +393,7 @@ def compare(reference, scratch, repeats, suite):
                         dest = Path(tmp) / 'image'
                         shutil.copyfile((fork_seed if case in FORK_CASES else seed) / 'image', dest)
                         dest.chmod(0o600)
-                        row = json.loads(run(scratch / role, tmp, case, tree, db, revised if case == 'update' else db))
+                        row = json.loads(run(scratch / role, tmp, case, tree, db, output.get(case, db)))
                     if row['wall_ns'] <= 0 or row['units'] <= 0 or row['peak_rss'] <= 0:
                         raise ValueError('invalid sample')
                     if case not in MUTATIONS and case not in IMPORT_CASES and any(row[k] for k in ('growth', 'writes', 'write_bytes')):
