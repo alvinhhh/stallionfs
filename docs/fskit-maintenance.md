@@ -172,7 +172,8 @@ generation must also match.
 
 Stream lengths do not authenticate log bytes. Retained receipts do not replace
 the fresh checks for live activity. If the stage is unrecognized, stop and
-preserve the stage, store and report for separate qualification.
+preserve the stage, store and report for separate qualification. For a declared
+forward upgrade, use the [completed-stage checks](#completed-native-creation-stages).
 
 New ordinary native helper `stdout` and `stderr` files are created with
 owner-only permissions. Preexisting helper logs with group or other read
@@ -708,13 +709,37 @@ baseline records every requested root's physical identity or admitted absent
 default. Duplicate aliases remain separate requested rows. Pending work,
 unknown activity, incomplete roots, unsafe paths or cleanup uncertainty stop.
 
-Repeat the command with the same transaction directory, explicit roots and an
-updated admitted session, selecting one phase:
+Run one controller at a time. Each phase takes an exclusive, nonblocking lock
+on the transaction directory while it checks and commits the next step. If
+another controller holds the lock, let it finish, then check the retained steps
+and any incomplete attempts before continuing. The lock covers this directory
+only. Keep the agreed downtime in effect between commands.
+
+Use the same transaction directory and explicit roots for every phase. Pin
+each updated session independently. For an uninterrupted upgrade keep the
+original `cooperation` object, including `confirmed_ns`, set
+`history.continuous_downtime` to `true` and collect fresh native activity
+evidence at every step.
+
+1. For `publish`, use the request and step digests from `prepare` as
+   `history.request_sha256` and `history.previous_step_sha256`. Keep
+   `runtime_artifact_id` and `history.last_installed` at the predecessor ID
+   and `history.candidate_access` at `none`.
+2. After a committed `publish`, complete the instructed Finder replacement
+   and independently admit the exact fixed-path candidate. For `verify`,
+   use the request and step digests returned by `publish`. Set both
+   `runtime_artifact_id` and `history.last_installed` to the candidate ID
+   and `history.candidate_access` to `possible`.
+
+If the history is uncertain or the window broke, preserve the evidence.
+Use `resume` with the actual history when the installed app can be admitted.
+A refused `verify` can leave an unclosed attempt that blocks the ordinary
+handoff.
 
 | Phase | Result |
 | --- | --- |
-| `publish` | Recheck both admitted artifacts, full original root coverage, continuous original cooperation and fresh native downtime. Durably record possible candidate exposure **before** returning the Finder instruction to preserve the predecessor and install the exact candidate. |
-| `verify` | Require the actual fixed-path candidate, its full inventory/signatures, declared pair and candidate runtime. Reobserve the original roots before the ordinary Settings/discovery/link verification handoff. This does not assert those manual steps succeeded. |
+| `publish` | Recheck both admitted artifacts, full original root coverage, continuous original cooperation and fresh native downtime while the exact predecessor is still installed. Durably record possible candidate exposure **before** returning the Finder instruction to preserve the predecessor and install the exact candidate. |
+| `verify` | Require the actual fixed-path candidate, its full inventory/signatures, declared pair and candidate runtime. Reobserve the original roots and apply any required [completed-stage checks](#completed-native-creation-stages) before the ordinary Settings/discovery/link verification handoff. Record those manual outcomes separately. |
 | `resume` | Inspect actual installed bytes and the bound journal/history. An intact predecessor after possible/unknown exposure yields exact-candidate repair. An intact candidate with unknown last-installed/access history or an unclosed attempt yields software-only verification, without the Settings/discovery handoff. Foreign or unresolved artifacts stop. |
 | `rollback` | Before any exposure handoff, require positive complete baseline/current root evidence and unchanged uninterrupted cooperation/history. Keep the intact exact predecessor. This bounded route does not restore an older app after publication. |
 
@@ -759,12 +784,58 @@ and this externally admitted controller. Foreign/uncertain installed contents
 need independently resolved history; do not overwrite them opportunistically.
 
 Release qualification must exercise the real predecessor-to-candidate path,
-normal unmount/remount, cross-version content and admitted metadata persistence,
-cancelled/partial publication, controller death and reboot recovery. Source
-tests exercise inert app/store bytes and retained transaction I/O with controlled
-signature/runtime/activity adapters; they do not qualify installed replacement,
-FSKit selection, or user-data persistence. No historical private metadata trial
-is converted into a compatibility waiver or a universal writer-proof requirement.
+including retained completed creation stages, normal unmount/remount,
+cross-version content and admitted metadata persistence, cancelled/partial
+publication, controller death and reboot recovery. Source tests exercise inert
+app/store bytes and retained transaction I/O with controlled
+signature/runtime/activity adapters. Signed installed replacement, FSKit
+selection and user-data persistence remain unqualified. The default package
+and observation report list no public upgrade support. To qualify a private
+pair, the signed candidate's schema-2 `public_upgrade_support` list must include
+the exact predecessor artifact ID and descriptor SHA-256 as one tuple. The
+authenticated candidate mapping must carry the same list. An empty candidate
+list causes `prepare` to refuse with `unsupported-predecessor`. Check the
+finished signed artifacts regardless of prior private metadata trials.
+
+### Completed native creation stages
+
+When a completed stage is present, `prepare` uses the external candidate
+observer with the authenticated installed predecessor validators. It retains the
+exact authenticated predecessor extension plist bytes as
+`predecessor-extension.plist` in the committed prepare attempt. Keep the
+original request and committed step SHA256 pins independently outside the
+transaction directory. Publish with the predecessor still at the fixed path and
+preserve the committed record of possible candidate exposure before switching
+the app.
+
+After the fixed-path switch, the installed candidate supplies the validator
+code. Verify the retained stages against the original predecessor runtime
+binding and authenticated plist from the prepare attempt. Both installed builds
+must be able to validate the predecessor's protocol-3 creation proof.
+Check the native-creation Git contract, the required predecessor validator API
+and the hashes of all four inventoried writer modules. Load validators only
+from the admitted fixed-path app. Never execute from a staged copy or Trash.
+
+Ordinary staged verification requires committed prepare and publish steps,
+affirmative uninterrupted cooperation, no orphan attempts,
+`candidate_access` set to `possible`, and `last_installed` set to the exact
+candidate artifact ID. If the journal records a return to the predecessor after
+observing the candidate, this transaction can no longer establish a continuous
+upgrade. Preserve the journal and follow the candidate-only repair procedure.
+Confirm the installed candidate's identity and signatures, recheck validator
+module selection and applicable downtime, and
+collect fresh native activity evidence. Require the full original stage set
+and matching stage, workspace and payload identities and control hashes.
+Recheck exact ownership, owner-only modes, idle lock identities and the
+use-lock lease generation. Require the workspace creation journal to remain
+absent. Stop on missing or changed evidence and preserve the receipts. Do not
+delete them, change their permissions or bypass a failed check.
+
+Candidate software repair remains software-only. Later `remove`, `reinstall`
+or `restore` with mixed history remains unqualified and cannot rewrite the
+retained transaction history. The staged checks grant neither store access nor
+maintenance clearance. Upgrades with no retained creation stages continue
+through the existing checks above.
 
 ## No-Python admission and decision commands
 
@@ -929,10 +1000,18 @@ Only after every applicable check passes may Finder copy the statically admitted
 interrupted same-artifact case or the admitted candidate-only upgrade repair
 above. Record cancellation/denial/space/copy failure as
 an interruption and reacquire before retry. An intact-wrong target with unknown
-or possibly newer history stops. Once installed bytes/static roles and ordinary
-Settings and discovery pass, quit the restored app normally and let its helpers
-exit. Then run the admitted observer over the original roots and complete the
-applicable [pre-use checks](#finite-removal-and-restoration-procedure).
+or possibly newer history stops. Recheck the installed bytes and static signing
+roles.
+
+- For candidate-only repair, record fixed-path admission and preserve the
+  original upgrade journal. Stop at software restoration. If follow-up is
+  needed, use `upgrade --phase resume` on the original transaction. Even a
+  software-only result requires the controller's root and stage checks.
+- For same-artifact restoration, complete the applicable Settings and
+  discovery checks. Quit the restored app normally and let its helpers exit.
+  Run the admitted observer over the original roots for the
+  [pre-use checks](#finite-removal-and-restoration-procedure).
+
 Keep exact dormant requests pending for separately qualified recovery.
 Reboot or resumed work at any point invalidates the snapshot and requires the
 whole fresh activity/boot/cooperation check again.

@@ -216,7 +216,7 @@ class Upgrade(unittest.TestCase):
             side_effect=lambda release: contextlib.nullcontext(None)))
 
     def release(self, app, source, observer, predecessors=None, *, git_input_inventory='1'*64,
-                extension_info=b'inert extension'):
+                extension_info=b'inert extension', git_executable=b'inert git'):
         app.mkdir(mode=0o755)
         def write(name, data, mode=0o644):
             path = app/name; path.parent.mkdir(parents=True, exist_ok=True)
@@ -230,7 +230,7 @@ class Upgrade(unittest.TestCase):
         write('Contents/Info.plist', plistlib.dumps(dict(CFBundleIdentifier=build['bundle_id'], CFBundleVersion=build['bundle_version'])))
         write('Contents/Extensions/StallionFS.appex/Contents/Info.plist', extension_info)
         write('Contents/Resources/Runtime/CPython/bin/python3.13', b'inert python', 0o755)
-        write('Contents/Resources/Runtime/Git/bin/git', b'inert git', 0o755)
+        write('Contents/Resources/Runtime/Git/bin/git', git_executable, 0o755)
         git = dict(o.GIT_CONTRACT, input_inventory_sha256=git_input_inventory, payload_entries=1, payload_sha256='2'*64)
         write(o.DESCRIPTOR, o.json_bytes(dict(schema=2, git=git, source_build_id=build['source_build_id'],
              package_version=build['package_version'], bundle_version=build['bundle_version'])))
@@ -250,7 +250,7 @@ class Upgrade(unittest.TestCase):
         return dict(schema=1, kind='final-maintenance-artifact-bindings', publisher=o.PUBLISHER_TEAM,
             artifact=artifact, inventory=rows, archive=dict(path=str(archive), sha256=sha(archive.read_bytes())),
             roles=dict(o.RESOURCE_ROLES), runtime=copy.deepcopy(o.RUNTIME_CONTRACT), build=build,
-            store_runtime=dict(git, descriptor_sha256=artifact['descriptor_sha256'], executable_sha256=sha(b'inert git'),
+            store_runtime=dict(git, descriptor_sha256=artifact['descriptor_sha256'], executable_sha256=sha(git_executable),
                                source_build_id=build['source_build_id'], publisher=o.PUBLISHER_TEAM),
             public_upgrade_support=json.loads(compatibility)['public_upgrade_support'],
             signing_roles=[dict(path=name, requirement='='+o.publisher_requirement(identity,o.PUBLISHER_TEAM))
@@ -296,24 +296,49 @@ class Upgrade(unittest.TestCase):
         self.last = result
         return result
 
+    def invoke_upgrade_cli(self, phase, session=None):
+        raw = o.json_bytes(self.authority_now() if session is None else session)
+        authorization = self.base/('cli-'+phase+'.json')
+        authorization.write_bytes(raw)
+        authorization.chmod(0o600)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            status = o.main(['upgrade', '--phase', phase, '--root', str(self.store),
+                             '--candidate-app', str(self.candidate_path), '--retain', str(self.controls),
+                             '--authorization', str(authorization),
+                             '--authorization-sha256', hashlib.sha256(raw).hexdigest(),
+                             '--publisher', o.PUBLISHER_TEAM])
+        result = json.loads(output.getvalue())
+        self.assertEqual(result['exit_code'], status)
+        if status == 0:
+            self.last = result
+        return result
+
     def install_candidate(self):
         shutil.rmtree(self.installed); shutil.copytree(self.candidate_path, self.installed)
 
+    def verification_session(self, **history):
+        candidate_id = self.session['candidate']['artifact']['id']
+        session = self.authority_now(last_installed=candidate_id, **history)
+        session['runtime_artifact_id'] = candidate_id
+        return session
+
+    def upgrade_roots(self):
+        return [dict(literal=str(self.home/'Library/Application Support/stallionfs'), reason='default'),
+                dict(literal=str(self.store), reason='explicit')]
+
     def test_prepare_publish_resume_verifies_actual_candidate_and_retains_scope(self):
-        result = self.invoke('prepare')
+        result = self.invoke_upgrade_cli('prepare')
         self.assertEqual(result['next_action'], 'prepared-request-publication')
         request = json.loads((self.controls/'request.json').read_bytes())
-        self.assertEqual(request['roots'], [dict(literal=str(self.home)+'/Library/Application Support/stallionfs',reason='default'),
-                                           dict(literal=str(self.store),reason='explicit')])
+        self.assertEqual(request['roots'], self.upgrade_roots())
         before = (self.controls/'request.json').read_bytes()
-        result = self.invoke('publish')
+        result = self.invoke_upgrade_cli('publish')
         self.assertEqual(result['candidate_access'], 'possible')
         step = json.loads((self.controls/'step-0001.json').read_bytes())
         self.assertEqual(o.retained_digest(step), result['step_sha256'])
         self.install_candidate()
-        session = self.authority_now(last_installed=self.session['candidate']['artifact']['id'])
-        session['runtime_artifact_id'] = self.session['candidate']['artifact']['id']
-        result = self.invoke('verify', session)
+        result = self.invoke_upgrade_cli('verify', self.verification_session())
         self.assertEqual(result['next_action'], 'verify-settings-discovery-and-command-link')
         self.assertFalse(result['store_access_eligible'])
         self.assertEqual((self.controls/'request.json').read_bytes(), before)
@@ -993,6 +1018,8 @@ class PopulatedUpgrade(Upgrade):
     """Real parser sources and controls; extension loading/hosting identity are inert doubles."""
     volume_uuid = '12345678-1234-1234-1234-123456789abc'
     native_workspace = '1'*32
+    extension_member = Path('Contents/Extensions/StallionFS.appex/Contents/Info.plist')
+    qualified_git_input = '9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700'
 
     def release(self, app, source, observer, predecessors=None, **fixture):
         import importlib.machinery
@@ -1074,7 +1101,7 @@ class PopulatedUpgrade(Upgrade):
         self.save(path/'meta.json',meta); self.lifecycle(path,path/('repo' if backend == 'folder' else 'workspace.sparseimage'))
         return path, seed
 
-    def native_object(self, seed, *, modern=True, stage=None, discovery_fault=None):
+    def native_object(self, seed, *, modern=True, stage=None, stage_authority=None, discovery_fault=None):
         path = self.store/'workspaces'/self.native_workspace; path.mkdir(mode=0o700)
         (path/'volume').mkdir(mode=0o700)
         image = path/'image.sfs'; image.write_bytes(b'opaque native contents\x00preserved'); image.chmod(0o600)
@@ -1100,7 +1127,7 @@ class PopulatedUpgrade(Upgrade):
             native_image=target,creation_proof='native-create.json')
         created = dict(operation='native-create',id=path.name,transaction=origin['transaction'],seed=seed,
                        native_image=target,import_contract='prepared-tree-v1',result=result)
-        release = self.session['old'] if stage is None else self.same_artifact_authority()
+        release = self.session['old'] if stage is None else stage_authority
         with self.loaded(release) as validators:
             from stallionfs import _native_create_recovery as recovery, _native, _native_interval as interval
             if stage is not None:
@@ -1164,14 +1191,15 @@ class PopulatedUpgrade(Upgrade):
                       store_history=dict(runtime=artifact, mutation='known-same-artifact'))
         return result
 
-    def existing_native_store(self, *, stage=None, discovery_fault=None):
+    def existing_native_store(self, *, stage=None, stage_authority=None, discovery_fault=None):
         folder, seed = self.ordinary('folder')
         names = ['seed-'+seed]
         for workspace in (folder.name, self.native_workspace):
             names.extend(('use-'+workspace, 'workspace-'+workspace))
         for name in names:
             (self.store/'locks'/name).touch(mode=0o600)
-        return folder, self.native_object(seed, stage=stage, discovery_fault=discovery_fault)
+        return folder, self.native_object(seed, stage=stage, stage_authority=stage_authority,
+                                          discovery_fault=discovery_fault)
 
     def completed_create_writer(self, origin, stage, runtime, *, discovery_fault=None):
         from runpy import run_path
@@ -1224,9 +1252,8 @@ class PopulatedUpgrade(Upgrade):
         discovery = stage/'discovery'
         discovery.mkdir(mode=0o700)
         profile = _native.PROFILES[spec['profile']]
-        extension = Path('Contents/Extensions/StallionFS.appex')
-        module_path = app/extension
-        info = plistlib.loads((self.installed/extension/'Contents/Info.plist').read_bytes())
+        module_path = app/self.extension_member.parents[1]
+        info = plistlib.loads((self.installed/self.extension_member).read_bytes())
         module = dict(bundle_id=profile['bundle'], signing_identifier=profile['bundle'], short_name=profile['type'],
                       url=str(module_path), enabled=True, signature_status=0, team_identifier=_bundle.PUBLISHER_TEAM,
                       access_policy='contextual-writes', version=info['CFBundleVersion'],
@@ -1270,19 +1297,24 @@ class PopulatedUpgrade(Upgrade):
         self.save(discovery/'record.json', record)
         return authority.packet(spec, dict(record, actors=packet['actors']))
 
-    def completed_create_store(self, *, discovery_fault=None):
-        extension = dict(CFBundleIdentifier='com.alvinhhh.stallionfs.module', CFBundleVersion='9',
-                         LSMinimumSystemVersion='27.1', EXAppExtensionAttributes=dict(FSShortName='stallionfs'),
-                         StallionFSAccessPolicy='contextual-writes')
-        self.candidate_path = self.base/'Create.app'
-        self.session['candidate'] = self.release(
-            self.candidate_path, 'c', self.controller.read_bytes(), extension_info=plistlib.dumps(extension),
-            git_input_inventory='9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700')
-        self.install_candidate()
+    def extension_info(self, version, minimum_os):
+        return plistlib.dumps(dict(CFBundleIdentifier='com.alvinhhh.stallionfs.module', CFBundleVersion=version,
+                                  LSMinimumSystemVersion=minimum_os, EXAppExtensionAttributes=dict(FSShortName='stallionfs'),
+                                  StallionFSAccessPolicy='contextual-writes'))
+
+    def completed_create_store(self, *, stage_authority=None, discovery_fault=None):
+        if stage_authority is None:
+            self.candidate_path = self.base/'Create.app'
+            self.session['candidate'] = self.release(
+                self.candidate_path, 'c', self.controller.read_bytes(), extension_info=self.extension_info('9', '27.1'),
+                git_input_inventory=self.qualified_git_input)
+            self.install_candidate()
+            stage_authority = self.same_artifact_authority()
         stage = self.store/'staging'/('native-create-'+'2'*32)
         stage.mkdir(mode=0o700)
-        _, native = self.existing_native_store(stage=stage, discovery_fault=discovery_fault)
-        return native, stage, self.same_artifact_authority()
+        _, native = self.existing_native_store(stage=stage, stage_authority=stage_authority,
+                                              discovery_fault=discovery_fault)
+        return native, stage, stage_authority
 
     def observe_same_artifact(self, operation, authorized, *, explicit=True, activity=None):
         controls = Path(tempfile.mkdtemp(prefix='same-artifact-', dir=self.base))
@@ -1437,8 +1469,9 @@ class PopulatedUpgrade(Upgrade):
         self.assertEqual(store['omitted'], [])
         entries = {row['path']: row for row in store['entries']}
         self.assertEqual(entries[str(native)]['status'], 'recognized-offline-native')
-        self.assertEqual(entries[str(stage)], dict(path=str(stage), status='recognized-completed-create',
-                                                  blocking=False, workspace=native.name, identity=self.ident(stage)))
+        expected_stage = dict(path=str(stage), status='recognized-completed-create',
+                              blocking=False, workspace=native.name, identity=self.ident(stage))
+        self.assertEqual(entries[str(stage)], expected_stage)
         for member in (native/'native-create.json', native/'native-mount.json'):
             self.assertEqual(entries[str(native)]['control_hashes'][str(member.relative_to(self.store))],
                              hashlib.sha256(member.read_bytes()).hexdigest())
@@ -1776,6 +1809,482 @@ class PopulatedUpgrade(Upgrade):
                 elif fault=='backing':(path/'image.sfs').unlink();(self.base/'saved-image').rename(path/'image.sfs')
                 else:self.volume_uuid=type(self).volume_uuid
                 self.controls=self.base/('controls-'+fault);self.controls.mkdir(mode=0o700)
+
+    def staged_upgrade(self, *, discovery_fault=None, missing_old_module=None):
+        self.old_path = self.base/'StagedOld.app'
+        self.candidate_path = self.base/'StagedCandidate.app'
+        controller = self.controller.read_bytes()
+        old = self.release(self.old_path, 'a', controller+b'\n# inert predecessor\n',
+                           extension_info=self.extension_info('1', '26.0'),
+                           git_input_inventory=self.qualified_git_input, git_executable=b'inert old git')
+        self.session['old'] = old
+        shutil.rmtree(self.installed)
+        shutil.copytree(self.old_path, self.installed)
+        native, stage, _ = self.completed_create_store(
+            stage_authority=o.upgrade_authority(self.session, 'old'), discovery_fault=discovery_fault)
+        if missing_old_module is not None:
+            member = (Path('Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs')
+                      / (missing_old_module+'.py'))
+            for app in (self.old_path, self.installed):
+                (app/member).unlink()
+            old['inventory'] = o.app_inventory(self.installed)
+            old['artifact']['id'] = o.digest(old['inventory'])
+        declaration = dict(predecessor_artifact_id=old['artifact']['id'],
+                           predecessor_descriptor_sha256=old['artifact']['descriptor_sha256'])
+        candidate = self.release(self.candidate_path, 'b', controller, [declaration],
+                                 extension_info=self.extension_info('2', '27.1'),
+                                 git_input_inventory=self.qualified_git_input, git_executable=b'inert candidate git')
+        self.session.update(candidate=candidate, runtime_artifact_id=old['artifact']['id'],
+                            controller=dict(artifact_id=candidate['artifact']['id'],
+                                            observer_sha256=candidate['artifact']['observer_sha256']))
+        self.session['history']['last_installed'] = old['artifact']['id']
+        return native, stage
+
+    def upgrade_step(self, index):
+        return json.loads((self.controls/f'step-{index:04d}.json').read_bytes())
+
+    def assert_staged_observation(self, report, request, native, stage):
+        self.assertEqual(report['declared_roots'], self.upgrade_roots())
+        self.assertEqual(report['root_contract'], request['root_contract'])
+        self.assertEqual(report['request_binding'], o.retained_digest(request))
+        self.assertEqual(report['runtime'], self.session['old']['store_runtime'])
+        self.assertEqual(report['blockers'], [])
+        self.assertIs(report['declaration_complete'], True)
+        self.assertIs(report['complete'], True)
+        self.assertIs(report['cleanup_complete'], True)
+        self.assertIs(report['maintenance_clearance'], False)
+        missing, store = report['roots']
+        self.assertEqual([missing['input'], store['input']], self.upgrade_roots())
+        self.assertEqual(missing['status'], 'absent-default')
+        for root in (missing, store):
+            self.assertIs(root['complete'], True)
+            self.assertEqual(root['blockers'], [])
+            self.assertEqual(root['omitted'], [])
+        self.assertEqual(store['physical_identity'], self.ident(self.store))
+        entries = {row['path']: row for row in store['entries']}
+        seed, = (self.store/'seeds').iterdir()
+        self.assertEqual(entries[str(seed)]['status'], 'recognized-offline-folder')
+        self.assertEqual(entries[str(seed)]['identity'], self.ident(seed))
+        self.assertEqual(entries[str(native)]['status'], 'recognized-offline-native')
+        self.assertEqual(entries[str(native)]['identity'], self.ident(native))
+        self.assertEqual(entries[str(native)]['payload_identity'], self.ident(native/'image.sfs'))
+        stage_rows = [row for row in store['entries'] if Path(row['path']).parent == stage.parent]
+        controls = (native/'meta.json', native/'native-create.json', native/'native-install.json',
+                    stage/'native-create', stage/'create-spec.json')
+        self.assertEqual(stage_rows, [dict(path=str(stage), status='recognized-completed-create',
+                                          blocking=False, workspace=native.name, identity=self.ident(stage),
+                                          owner_identity=self.ident(native),
+                                          payload_identity=self.ident(native/'image.sfs'),
+                                          control_hashes={
+                                              str(path.relative_to(self.store)): hashlib.sha256(path.read_bytes()).hexdigest()
+                                              for path in controls
+                                          })])
+
+    def assert_staged_refusal(self, phase, code, session=None):
+        before = self.snapshot_store()
+        root_stamp = o.stamp(self.store.stat())
+        steps = {path.name: path.read_bytes() for path in self.controls.glob('step-*.json')}
+        attempts = set(self.controls.glob('attempt-*'))
+        result = self.invoke_upgrade_cli(phase, session)
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), result)
+        self.assertEqual(result['error']['code'], code, result)
+        self.assertIs(result['cleanup_complete'], True)
+        self.assertIs(result['maintenance_clearance'], False)
+        self.assertIs(result.get('store_access_eligible', False), False)
+        self.assertNotIn('next_action', result)
+        self.assertEqual({path.name: path.read_bytes() for path in self.controls.glob('step-*.json')}, steps)
+        self.assertEqual(self.snapshot_store(), before)
+        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        return result, set(self.controls.glob('attempt-*')) - attempts
+
+    def assert_staged_observer_refusal(self, phase, code, path, session=None):
+        result, attempts = self.assert_staged_refusal(phase, 'upgrade-root-coverage', session)
+        attempt, = attempts
+        report = json.loads((attempt/'observation.json').read_bytes())
+        self.assertEqual(report['declared_roots'], self.upgrade_roots())
+        self.assertEqual(report['blockers'], [])
+        missing, store = report['roots']
+        self.assertEqual(missing['status'], 'absent-default')
+        self.assertEqual(store['physical_identity'], self.ident(self.store))
+        self.assertEqual(len(store['blockers']), 1, (result, store))
+        blocker, = store['blockers']
+        self.assertEqual(blocker['code'], code)
+        self.assertEqual(blocker['path'], str(path))
+        return store
+
+    def test_staged_native_upgrade_recognizes_old_create_across_application_switch(self):
+        native, stage = self.staged_upgrade()
+        old, candidate = self.session['old'], self.session['candidate']
+        old_runtime, candidate_runtime = old['store_runtime'], candidate['store_runtime']
+        self.assertEqual(old_runtime['input_inventory_sha256'], candidate_runtime['input_inventory_sha256'])
+        self.assertNotEqual(old_runtime['executable_sha256'], candidate_runtime['executable_sha256'])
+        self.assertNotEqual(old_runtime['descriptor_sha256'], candidate_runtime['descriptor_sha256'])
+        writer = json.loads((native/'native-create.json').read_bytes())['writer']
+        self.assertEqual(writer['spec']['runtime'], old_runtime)
+        extension = self.installed/self.extension_member
+        old_plist = extension.read_bytes()
+        old_info = plistlib.loads(old_plist)
+        module = writer['preflight']['discovery']['modules'][0]
+        self.assertEqual(module['url'], str(o.HOST.parents[2]/self.extension_member.parents[1]))
+        self.assertEqual(module['version'], old_info['CFBundleVersion'])
+        self.assertEqual(module['minimum_os'], old_info['LSMinimumSystemVersion'])
+        self.assertEqual(old_info['CFBundleVersion'], old['build']['bundle_version'])
+        before = self.snapshot_store()
+        root_stamp = o.stamp(self.store.stat())
+        phases = (('prepare', 'old', 'none', 'prepared-request-publication'),
+                  ('publish', 'old', 'possible', 'finder-preserve-predecessor-and-install-exact-candidate'),
+                  ('verify', 'candidate', 'possible', 'verify-settings-discovery-and-command-link'))
+        for index, (phase, role, exposure, action) in enumerate(phases):
+            session = None
+            if phase == 'verify':
+                self.install_candidate()
+                candidate_info = plistlib.loads(extension.read_bytes())
+                self.assertEqual(candidate_info['CFBundleVersion'], candidate['build']['bundle_version'])
+                self.assertNotEqual(candidate_info['CFBundleVersion'], module['version'])
+                self.assertNotEqual(candidate_info['LSMinimumSystemVersion'], module['minimum_os'])
+                session = self.verification_session(candidate_access='possible')
+            self.assertEqual(o.app_inventory(self.installed), self.session[role]['inventory'])
+            loads = self.validators.call_count
+            result = self.invoke_upgrade_cli(phase, session)
+            self.assertEqual((result['status'], result['exit_code']), ('manual-step-ready', 0), result)
+            self.assertEqual(self.validators.call_count, loads+1)
+            admitted, = self.validators.call_args.args
+            self.assertEqual(admitted['artifact']['id'], self.session[role]['artifact']['id'])
+            self.assertEqual(admitted['inventory'], self.session[role]['inventory'])
+            self.assertEqual(result['next_action'], action)
+            self.assertEqual(result['candidate_access'], exposure)
+            self.assertIs(result['store_access_eligible'], False)
+            self.assertIs(result['maintenance_clearance'], False)
+            self.assertIs(result['cleanup_complete'], True)
+            request_path = self.controls/'request.json'
+            if phase == 'prepare':
+                request_bytes = request_path.read_bytes()
+                request = json.loads(request_bytes)
+                previous = hashlib.sha256(request_bytes).hexdigest()
+                baseline_bytes = (self.controls/'baseline.json').read_bytes()
+                baseline_digest = hashlib.sha256(baseline_bytes).hexdigest()
+                self.assertEqual(request['roots'], self.upgrade_roots())
+                self.assertEqual(request['runtime'], old_runtime)
+            self.assertEqual(request_path.read_bytes(), request_bytes)
+            self.assertEqual((self.controls/'baseline.json').read_bytes(), baseline_bytes)
+            step = self.upgrade_step(index)
+            self.assertEqual(step, dict(schema=1, request_sha256=hashlib.sha256(request_bytes).hexdigest(),
+                                        previous_sha256=previous, phase=phase, candidate_access=exposure,
+                                        installed_state=role, attempt=step['attempt'], next_action=action,
+                                        baseline_sha256=baseline_digest))
+            self.assertEqual(result['request_sha256'], step['request_sha256'])
+            step_bytes = (self.controls/f'step-{index:04d}.json').read_bytes()
+            previous = hashlib.sha256(step_bytes).hexdigest()
+            self.assertEqual(result['step_sha256'], previous)
+            attempt = self.controls/step['attempt']
+            report = json.loads((attempt/'observation.json').read_bytes())
+            self.assert_staged_observation(report, request, native, stage)
+            if phase == 'prepare':
+                self.assertEqual(json.loads(baseline_bytes), report)
+                witness = attempt/'predecessor-extension.plist'
+            self.assertEqual(witness.read_bytes(), old_plist)
+            self.assertEqual(self.snapshot_store(), before)
+            self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+            self.assertEqual(o.app_inventory(self.old_path), old['inventory'])
+            self.assertEqual(o.app_inventory(self.candidate_path), candidate['inventory'])
+            self.assertEqual(o.app_inventory(self.installed), self.session[role]['inventory'])
+        self.assertEqual(sorted(path.name for path in self.controls.glob('step-*.json')),
+                         ['step-0000.json', 'step-0001.json', 'step-0002.json'])
+
+    def test_staged_native_upgrade_refuses_coherent_candidate_discovery_version_for_old(self):
+        native, stage = self.staged_upgrade(discovery_fault='mismatched-version')
+        preflight = json.loads((native/'native-create.json').read_bytes())['writer']['preflight']
+        discover = preflight['helpers'][1]
+        stdout = Path(discover['stdout']).read_bytes()
+        self.assertEqual(discover['output_bytes'], len(stdout)+Path(discover['stderr']).stat().st_size)
+        archive = json.loads((stage/'discovery/record.json').read_bytes())
+        self.assertEqual(json.loads(stdout), archive['discovery'])
+        self.assertEqual(archive['discovery'], preflight['discovery'])
+        module = preflight['discovery']['modules'][0]
+        old_info = plistlib.loads((self.installed/self.extension_member).read_bytes())
+        self.assertEqual(module['version'], self.session['candidate']['build']['bundle_version'])
+        self.assertNotEqual(module['version'], old_info['CFBundleVersion'])
+        self.assertEqual(module['minimum_os'], old_info['LSMinimumSystemVersion'])
+        store = self.assert_staged_observer_refusal('prepare', 'creation-stage-discovery', stage)
+        self.assertEqual(store['omitted'], [str(stage)])
+        entries = {row['path']: row['status'] for row in store['entries']}
+        self.assertNotIn(str(stage), entries)
+        self.assertEqual(entries[str(native)], 'recognized-offline-native')
+
+    def test_staged_native_upgrade_refuses_substituted_create_stage(self):
+        native, stage = self.staged_upgrade()
+        saved = self.base/'original-stage'
+        stage.rename(saved)
+        shutil.copytree(saved, stage)
+        self.assertNotEqual(self.ident(stage), self.ident(saved))
+        store = self.assert_staged_observer_refusal('prepare', 'creation-stage-identity', stage)
+        self.assertEqual(store['omitted'], [str(stage)])
+        entries = {row['path']: row['status'] for row in store['entries']}
+        self.assertNotIn(str(stage), entries)
+        self.assertEqual(entries[str(native)], 'recognized-offline-native')
+
+    def test_staged_native_upgrade_refuses_entire_stage_removed_after_prepare(self):
+        native, stage = self.staged_upgrade()
+        prepared = self.invoke_upgrade_cli('prepare')
+        self.assertEqual(prepared.get('next_action'), 'prepared-request-publication', prepared)
+        request = json.loads((self.controls/'request.json').read_bytes())
+        baseline = json.loads((self.controls/'baseline.json').read_bytes())
+        self.assert_staged_observation(baseline, request, native, stage)
+        stage.rename(self.base/'original-stage')
+        _, attempts = self.assert_staged_refusal('publish', 'upgrade-stage-set-changed')
+        attempt, = attempts
+        report = json.loads((attempt/'observation.json').read_bytes())
+        self.assertEqual(report['declared_roots'], self.upgrade_roots())
+        self.assertIs(report['complete'], True)
+        store = report['roots'][-1]
+        self.assertEqual(store['physical_identity'], baseline['roots'][-1]['physical_identity'])
+        self.assertEqual(store['blockers'], [])
+        self.assertEqual(store['omitted'], [])
+        entries = {row['path']: row['status'] for row in store['entries']}
+        self.assertNotIn(str(stage), entries)
+        self.assertEqual(entries[str(native)], 'recognized-offline-native')
+
+    def test_upgrade_root_coverage_requires_unchanged_completed_create_stages(self):
+        native, stage = self.staged_upgrade()
+        literal = str(self.store)
+        prepared = self.invoke('prepare', roots=[literal, literal])
+        self.assertEqual(prepared['next_action'], 'prepared-request-publication')
+        request = json.loads((self.controls/'request.json').read_bytes())
+        baseline = json.loads((self.controls/'baseline.json').read_bytes())
+        attempt = self.controls/self.upgrade_step(0)['attempt']
+        report = json.loads((attempt/'observation.json').read_bytes())
+        self.assertEqual(request['roots'][-2:], [self.upgrade_roots()[-1]] * 2)
+        self.assertEqual(report['roots'][-1]['duplicate_of'], literal)
+        o.upgrade_root_coverage(report, request, baseline)
+
+        empty_baseline = copy.deepcopy(baseline)
+        last = empty_baseline['roots'][-1]
+        last['entries'] = [row for row in last['entries'] if row['path'] != str(stage)]
+        entries = report['roots'][-1]['entries']
+        index, = (i for i, row in enumerate(entries) if row['path'] == str(stage))
+        alternate_owner, = (path for path in native.parent.iterdir() if path != native)
+        spec = stage/'create-spec.json'
+        hashes = dict(entries[index]['control_hashes'])
+        hashes[str(spec.relative_to(self.store))] = hashes[str((native/'meta.json').relative_to(self.store))]
+        for case, changes in (
+            ('addition', {}),
+            ('removal', None),
+            ('workspace', dict(workspace=alternate_owner.name)),
+            ('owner identity', dict(owner_identity=self.ident(alternate_owner))),
+            ('payload identity', dict(payload_identity=self.ident(spec))),
+            ('control hash', dict(control_hashes=hashes)),
+        ):
+            with self.subTest(case=case):
+                changed = copy.deepcopy(report)
+                last_entries = changed['roots'][-1]['entries']
+                if changes is None:
+                    del last_entries[index]
+                else:
+                    last_entries[index].update(changes)
+                original = empty_baseline if case == 'addition' else baseline
+                with self.assertRaises(o.Refusal) as caught:
+                    o.upgrade_root_coverage(changed, request, original)
+                self.assertEqual(caught.exception.code, 'upgrade-stage-set-changed')
+
+    def test_staged_native_upgrade_refuses_tampered_committed_predecessor_plist(self):
+        self.staged_upgrade()
+        prepared = self.invoke_upgrade_cli('prepare')
+        self.assertEqual(prepared.get('next_action'), 'prepared-request-publication', prepared)
+        published = self.invoke_upgrade_cli('publish')
+        self.assertEqual(published.get('candidate_access'), 'possible', published)
+        witness = self.controls/self.upgrade_step(0)['attempt']/'predecessor-extension.plist'
+        original = witness.read_bytes()
+        self.assertEqual(original, (self.installed/self.extension_member).read_bytes())
+        self.assertTrue(original.endswith(b'\n'))
+        witness.write_bytes(original[:-1]+b' ')
+        changed = witness.read_bytes()
+        self.assertEqual(len(changed), len(original))
+        self.assertNotEqual(changed, original)
+        self.assertEqual(plistlib.loads(changed), plistlib.loads(original))
+        self.install_candidate()
+        session = self.verification_session(candidate_access='possible')
+        result, attempts = self.assert_staged_refusal('verify', 'upgrade-root-coverage', session)
+        attempt, = attempts
+        report = json.loads((attempt/'observation.json').read_bytes())
+        self.assertEqual(report['declared_roots'], self.upgrade_roots())
+        self.assertEqual(report['blockers'], [])
+        blocker, = report['roots'][-1]['blockers']
+        self.assertEqual(blocker['code'], 'upgrade-extension-digest', result)
+        self.assertEqual(blocker['path'], str(witness))
+
+    def test_staged_native_upgrade_refuses_missing_required_old_validator_module(self):
+        module = '_native_create_authority'
+        self.staged_upgrade(missing_old_module=module)
+        self.assertEqual(o.app_inventory(self.installed), self.session['old']['inventory'])
+        self.assert_staged_observer_refusal('prepare', 'validator-module-missing-or-ambiguous', module)
+
+    def test_staged_native_upgrade_refuses_verify_without_committed_publish(self):
+        self.staged_upgrade()
+        prepared = self.invoke_upgrade_cli('prepare')
+        self.assertEqual(prepared.get('next_action'), 'prepared-request-publication', prepared)
+        self.assertFalse((self.controls/'step-0001.json').exists())
+        self.install_candidate()
+        session = self.verification_session(candidate_access='possible')
+        self.assert_staged_refusal('verify', 'upgrade-stage-history', session)
+
+    def test_staged_native_upgrade_refuses_verify_after_continuity_lost(self):
+        self.staged_upgrade()
+        prepared = self.invoke_upgrade_cli('prepare')
+        self.assertEqual(prepared.get('next_action'), 'prepared-request-publication', prepared)
+        published = self.invoke_upgrade_cli('publish')
+        self.assertEqual(published.get('next_action'),
+                         'finder-preserve-predecessor-and-install-exact-candidate', published)
+        step = self.upgrade_step(1)
+        self.assertEqual((step['phase'], step['installed_state'], step['candidate_access']),
+                         ('publish', 'old', 'possible'))
+        self.install_candidate()
+        session = self.verification_session(candidate_access='possible', continuous_downtime=False)
+        self.assert_staged_refusal('verify', 'upgrade-stage-history', session)
+
+    def assert_staged_return_after_predecessor_repair(self, phase):
+        native, stage = self.staged_upgrade()
+        before = self.snapshot_store()
+        root_stamp = o.stamp(self.store.stat())
+        old, candidate = self.session['old'], self.session['candidate']
+
+        prepared = self.invoke_upgrade_cli('prepare')
+        self.assertEqual(prepared.get('next_action'), 'prepared-request-publication', prepared)
+        request_path = self.controls/'request.json'
+        baseline_path = self.controls/'baseline.json'
+        request_bytes, baseline_bytes = request_path.read_bytes(), baseline_path.read_bytes()
+        request = json.loads(request_bytes)
+        self.assertEqual(request['roots'], self.upgrade_roots())
+        self.assert_staged_observation(json.loads(baseline_bytes), request, native, stage)
+
+        published = self.invoke_upgrade_cli('publish')
+        self.assertEqual(published.get('next_action'),
+                         'finder-preserve-predecessor-and-install-exact-candidate', published)
+        self.install_candidate()
+        candidate_session = self.verification_session(candidate_access='possible')
+        verified = self.invoke_upgrade_cli('verify', candidate_session)
+        self.assertEqual(verified.get('next_action'), 'verify-settings-discovery-and-command-link', verified)
+
+        shutil.rmtree(self.installed)
+        shutil.copytree(self.old_path, self.installed)
+        self.assertEqual(o.app_inventory(self.installed), old['inventory'])
+        old_session = self.authority_now(last_installed=old['artifact']['id'], candidate_access='possible')
+        repaired = self.invoke_upgrade_cli('resume', old_session)
+        self.assertEqual(repaired.get('next_action'), 'finder-repair-exact-candidate-at-fixed-path', repaired)
+        steps = [self.upgrade_step(index) for index in range(4)]
+        self.assertEqual([(step['phase'], step['installed_state'], step['candidate_access']) for step in steps],
+                         [('prepare', 'old', 'none'), ('publish', 'old', 'possible'),
+                          ('verify', 'candidate', 'possible'), ('resume', 'old', 'possible')])
+        repair = steps[-1]
+        self.assertEqual(repair['previous_sha256'], verified['step_sha256'])
+        self.assertEqual(o.app_inventory(self.installed), old['inventory'])
+        # Existing uncertainty or an orphaned attempt would mask the repair history.
+        self.assertEqual({path.name for path in self.controls.glob('attempt-*')},
+                         {step['attempt'] for step in steps})
+        self.assert_staged_observation(
+            json.loads((self.controls/repair['attempt']/'observation.json').read_bytes()),
+            request, native, stage)
+
+        self.install_candidate()
+        self.assertEqual(o.app_inventory(self.installed), candidate['inventory'])
+        session = self.verification_session(candidate_access='possible', continuous_downtime=True)
+        self.assertEqual(session['cooperation'], request['cooperation'])
+        if phase == 'verify':
+            self.assert_staged_refusal('verify', 'upgrade-stage-history', session)
+        else:
+            resumed = self.invoke_upgrade_cli('resume', session)
+            self.assertEqual((resumed['status'], resumed['exit_code']), ('manual-step-ready', 0), resumed)
+            self.assertEqual(resumed['next_action'], 'verify-exact-candidate-software-only')
+            self.assertEqual(resumed['candidate_access'], 'unknown')
+            self.assertIs(resumed['store_access_eligible'], False)
+            self.assertIs(resumed['maintenance_clearance'], False)
+            self.assertIs(resumed['cleanup_complete'], True)
+            step = self.upgrade_step(4)
+            self.assertEqual((step['phase'], step['installed_state'], step['candidate_access'], step['next_action']),
+                             ('resume', 'candidate', 'unknown', 'verify-exact-candidate-software-only'))
+            self.assertEqual(step['previous_sha256'], repaired['step_sha256'])
+            self.assert_staged_observation(
+                json.loads((self.controls/step['attempt']/'observation.json').read_bytes()),
+                request, native, stage)
+
+        self.assertEqual(request_path.read_bytes(), request_bytes)
+        self.assertEqual(baseline_path.read_bytes(), baseline_bytes)
+        self.assertEqual(self.snapshot_store(), before)
+        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        self.assertEqual(o.app_inventory(self.old_path), old['inventory'])
+        self.assertEqual(o.app_inventory(self.candidate_path), candidate['inventory'])
+        self.assertEqual(o.app_inventory(self.installed), candidate['inventory'])
+
+    def test_staged_native_upgrade_refuses_verify_after_predecessor_repair(self):
+        self.assert_staged_return_after_predecessor_repair('verify')
+
+    def test_staged_native_upgrade_resumes_software_only_after_predecessor_repair(self):
+        self.assert_staged_return_after_predecessor_repair('resume')
+
+    def test_upgrade_retention_contention_refuses_until_release_and_holds_through_commit(self):
+        import fcntl
+
+        self.staged_upgrade()
+        before = self.snapshot_store()
+        root_stamp = o.stamp(self.store.stat())
+        lock = fcntl.LOCK_EX | fcntl.LOCK_NB
+        flock = fcntl.flock
+        write = o.Retention.write
+        observe = o.observe
+        directory_identity = self.ident(self.controls)
+        contender = os.open(self.controls, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
+        try:
+            def nonblocking_flock(fd, operation):
+                # Fail before an accidental blocking acquisition can hang the fixture.
+                if o.fd_identity(fd) == directory_identity and operation != fcntl.LOCK_UN:
+                    self.assertEqual(operation, lock)
+                return flock(fd, operation)
+
+            def observe_while_locked(*args, **kwargs):
+                with self.assertRaises(BlockingIOError):
+                    flock(contender, lock)
+                return observe(*args, **kwargs)
+
+            def write_and_check_lock(retention, name, *args, **kwargs):
+                digest = write(retention, name, *args, **kwargs)
+                if retention.path == self.controls and name.startswith('step-'):
+                    # The independent descriptor still contends after durable write and readback.
+                    with self.assertRaises(BlockingIOError):
+                        flock(contender, lock)
+                return digest
+
+            for index, (phase, action) in enumerate((
+                ('prepare', 'prepared-request-publication'),
+                ('publish', 'finder-preserve-predecessor-and-install-exact-candidate'),
+            )):
+                with self.subTest(phase=phase):
+                    session = self.authority_now()
+                    names = set(self.controls.iterdir())
+                    flock(contender, lock)
+                    try:
+                        with patch.object(fcntl, 'flock', side_effect=nonblocking_flock), \
+                             patch.object(o, 'private_json', wraps=o.private_json) as read_control:
+                            _, attempts = self.assert_staged_refusal(phase, 'upgrade-transaction-busy', session)
+                        read_control.assert_not_called()
+                        self.assertEqual(attempts, set())
+                        self.assertFalse((self.controls/'failure.json').exists())
+                        self.assertEqual(set(self.controls.iterdir()), names)
+                    finally:
+                        flock(contender, fcntl.LOCK_UN)
+
+                    with patch.object(o.Retention, 'write', write_and_check_lock), \
+                         patch.object(o, 'observe', side_effect=observe_while_locked) as observed:
+                        result = self.invoke_upgrade_cli(phase, session)
+                    observed.assert_called_once()
+                    self.assertEqual((result['status'], result['exit_code']), ('manual-step-ready', 0), result)
+                    self.assertEqual(result['next_action'], action)
+                    step = self.upgrade_step(index)
+                    self.assertEqual(result['step_sha256'], o.retained_digest(step))
+                    flock(contender, lock)
+                    flock(contender, fcntl.LOCK_UN)
+                    self.assertEqual(self.snapshot_store(), before)
+                    self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        finally:
+            os.close(contender)
 
     def test_admitted_loader_rejects_changed_missing_ambient_and_outside_closure(self):
         import types
