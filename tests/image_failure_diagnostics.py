@@ -892,28 +892,66 @@ class Diagnostics:
         value = self._capture(['/usr/bin/hdiutil', 'info', '-plist'], deadline)
         if not self._complete(value):
             raise ValueError("attachment observation incomplete" + (": " + value["cleanup_error"] if value.get("cleanup_error") else ""))
-        records = plistlib.loads(value['stdout']).get('images', [])
+        from stallionfs.images import _disk_family, _disk_families
+
+        try:
+            inventory = plistlib.loads(value['stdout'])
+        except Exception:
+            # Parser errors can include values from unrelated attachments.
+            raise ValueError("invalid attachment inventory") from None
+        records = inventory.get('images') if isinstance(inventory, dict) else None
+        if not isinstance(records, list):
+            raise ValueError("invalid attachment inventory")
+        claims = []
         matches = []
         for record in records:
-            entities = record.get('system-entities', [])
-            if (((creating or selecting) and record.get('image-path') == str(image)) or
-                    (not creating and not selecting and any(e.get('dev-entry') == target for e in entities))):
-                matches.append(record)
+            if time.monotonic() >= deadline:
+                raise TimeoutError("attachment observation deadline")
+            path = record.get('image-path') if isinstance(record, dict) else None
+            if (not isinstance(path, str) or '\0' in path or
+                    not (Path(path).is_absolute() or re.fullmatch(r'ram://[0-9]+', path))):
+                raise ValueError("invalid attachment path")
+            entities = record.get('system-entities')
+            families = _disk_families(entities)
+            devices = [entry['dev-entry'] for entry in entities]
+            if len(set(devices)) != len(devices):
+                raise ValueError("duplicate attachment device")
+            # A peer may name the same backing through a symlink or a
+            # case-insensitive pathname even if its device graph is disjoint.
+            backing = backing_id = None
+            if Path(path).is_absolute():
+                try:
+                    backing = Path(path).resolve(strict=True)
+                    info = backing.stat()
+                except (OSError, RuntimeError):
+                    raise ValueError("unresolved attachment backing") from None
+                backing_id = info.st_dev, info.st_ino
+            claims.append((record, families, backing_id))
+            if creating or selecting:
+                matched = image is not None and backing == image
+            else:
+                matched = target in devices
+            if matched:
+                matches.append((record, devices, families, backing, backing_id))
         if len(matches) != 1:
             raise ValueError("missing or ambiguous attachment")
-        record = matches[0]
-        backing = Path(record['image-path'])
-        if (record.get('owner-uid') != os.getuid() or not backing.is_absolute() or
-                backing.resolve() != backing or not backing.is_relative_to(base) or
+        record, devices, families, backing, backing_id = matches[0]
+        if (type(record.get('owner-uid')) is not int or record['owner-uid'] != os.getuid() or
+                backing is None or not backing.is_relative_to(base) or
                 (image is not None and backing != image)):
             raise ValueError("attachment owner/path mismatch")
+        # A synthesized family may be represented only by a slice. Check every
+        # other claim in this same snapshot, without opening foreign backings.
+        if any(other is not record and (families & claimed or peer_id == backing_id)
+               for other, claimed, peer_id in claims):
+            raise ValueError("ambiguous attachment ownership")
+        if len(devices) > 32 or not any(device in families for device in devices):
+            raise ValueError("invalid attachment device mapping")
         backing_stat = _private(backing)
         identity = (backing_stat.st_dev, backing_stat.st_ino)
+        if identity != backing_id:
+            raise ValueError("attachment backing changed during observation")
         entities = record['system-entities']
-        devices = [e.get('dev-entry') for e in entities]
-        if (not 0 < len(devices) <= 32 or len(set(devices)) != len(devices) or
-                not all(isinstance(d, str) and _device.fullmatch(d) for d in devices)):
-            raise ValueError("invalid or duplicate device mapping")
         volumes = [e for e in entities if e.get('mount-point')]
         if len(volumes) > 1:
             raise ValueError("ambiguous mountpoint")
@@ -928,7 +966,12 @@ class Diagnostics:
         if not self._complete(value):
             raise ValueError("native mount observation incomplete" + (": " + value["cleanup_error"] if value.get("cleanup_error") else ""))
         native = json.loads(value['stdout'])
-        related = [r for r in native if r.get('device') in devices or (point and r.get('path') == str(point))]
+        if not isinstance(native, list) or any(
+                not isinstance(r, dict) or not isinstance(r.get('device'), str) or not r['device'] or
+                not isinstance(r.get('path'), str) or not r['path'].startswith('/') for r in native):
+            raise ValueError("invalid native mount inventory")
+        related = [r for r in native if _disk_family(r['device']) in families or
+                   (point and r['path'] == str(point))]
         if point is None:
             if related:
                 raise ValueError("unmapped native mount")
@@ -1162,14 +1205,15 @@ class Diagnostics:
                 self._emit(deadline, 'unavailable', reason='backing identity changed between operation observations')
             if point != expected_point:
                 self._emit(deadline, 'unavailable', reason='expected/observed mountpoint mismatch; filesystem lsof omitted')
-            # Exact backing/device queries remain useful when detached or remapped.
+            # Without -f, a mounted block device can select its entire filesystem.
             # Only the caller's expected, independently observed mount can scope +f.
             point = point if matches else None
             raw_devices = self._raw_devices(devices)
-            queries = [([], [image, *devices, *raw_devices])]
+            queries = [('-f', [image, *devices, *raw_devices])]
             if point is not None:
-                queries.append((['+f'], [point]))
-            for options, names in queries:
+                queries.append(('+f', [point]))
+            for file_mode, names in queries:
+                filesystem_query = file_mode == '+f'
                 try:
                     current = _private(Path(image))
                 except (OSError, ValueError):
@@ -1178,11 +1222,11 @@ class Diagnostics:
                 if (current.st_dev, current.st_ino) != identity:
                     self._emit(deadline, 'unavailable', reason='backing identity changed before holder observation')
                     break
-                if options and (not os.path.ismount(point) or not stat.S_ISBLK(os.stat(volume).st_mode) or
-                                os.stat(point).st_dev != os.stat(volume).st_rdev):
+                if filesystem_query and (not os.path.ismount(point) or not stat.S_ISBLK(os.stat(volume).st_mode) or
+                                         os.stat(point).st_dev != os.stat(volume).st_rdev):
                     self._emit(deadline, 'unavailable', reason='mount changed; filesystem lsof omitted')
                     break
-                value = self._capture(['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', *options, '--', *names], deadline)
+                value = self._capture(['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', file_mode, '--', *names], deadline)
                 raw_lines = value.pop('stdout').decode(errors='replace').splitlines()
                 lines = []
                 display_truncated = False
@@ -1204,7 +1248,7 @@ class Diagnostics:
                     after_identity = (after.st_dev, after.st_ino)
                 except (OSError, ValueError):
                     after_identity = (None, None)
-                identity_status = self._holder_identity(raw_lines, None if options else image, identity)
+                identity_status = self._holder_identity(raw_lines, None if filesystem_query else image, identity)
                 if after_identity == (None, None):
                     identity_status = 'unavailable'
                 elif after_identity != identity:

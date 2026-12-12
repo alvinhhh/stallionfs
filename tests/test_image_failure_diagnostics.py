@@ -1727,10 +1727,26 @@ class CleanupTests(unittest.TestCase):
         self.assertIsNone(diagnostics._scope.get())
 
     def test_expected_busy_does_not_skip_later_cleanup(self):
-        self.store.move.side_effect = OSError('intentional busy')
-        with lifecycle.image_fixture(self.store, self.base) as fixture:
-            with self.assertRaises(OSError):
-                fixture.call(self.store.move, self.ids[0], workspace=self.ids[0], expected='busy')
+        point = self.store.root / 'workspaces' / self.ids[0] / 'volume'
+        state = dict(device='/dev/disk999', mountpoint=str(point))
+        args = ('/usr/sbin/diskutil', 'eject', state['device'])
+        failure = lifecycle.images._CommandFailure(
+            args, subprocess.CompletedProcess(args, 1, b'', b'Volume failed to eject'))
+        def move(workspace):
+            self.assertEqual(workspace, self.ids[0])
+            self.assertTrue(diagnostics._scope.get()['expected'])
+            try:
+                lifecycle.images._command(*args)
+            except lifecycle.images._CommandFailure as error:
+                raise error from lifecycle.StallionError('Image attachment did not become the same unmounted graph')
+        self.store.move.side_effect = move
+        with patch.object(lifecycle.images, 'mounted', return_value=state), \
+                patch.object(lifecycle.images, '_backing_identity', return_value=(1, 2)), \
+                patch.object(lifecycle.images, '_device_identity', return_value=(3, 4)), \
+                patch.object(lifecycle.images, '_command', side_effect=failure) as eject, \
+                lifecycle.image_fixture(self.store, self.base) as fixture:
+            fixture.call(self.store.move, self.ids[0], workspace=self.ids[0], expected='busy')
+            eject.assert_called_once_with(*args)
             self.assertFalse(fixture.failed)
         self.assertEqual(self.store.unmount.call_args_list, [call(i) for i in self.ids])
         self.remove.assert_called_once_with(self.base)
@@ -1799,7 +1815,9 @@ class DiagnosticTests(unittest.TestCase):
         self.enterContext(patch.object(space.images, '_device_identity', return_value=(2, 100, 20, 0o60600)))
         # These legacy observers use projected mappings; full graph mount refusal
         # and native node identity are exercised by test_image_detach.
-        self.enterContext(patch.object(space.images, '_no_graph_mounts'))
+        self.graph_mounts_patch = patch.object(space.images, '_no_graph_mounts')
+        self.graph_mounts_patch.start()
+        self.addCleanup(self.graph_mounts_patch.stop)
         self.temporary = tempfile.TemporaryDirectory(prefix='image-diagnostic-mock-')
         self.addCleanup(self.temporary.cleanup)
         self.base = Path(self.temporary.name).resolve()
@@ -2638,6 +2656,7 @@ class DiagnosticTests(unittest.TestCase):
         self.assertEqual(json.loads(path.read_bytes()), legacy)
 
     def test_real_detach_observes_before_validation_and_refuses_changed_owned_backing(self):
+        self.graph_mounts_patch.stop()
         cases = ('stable', 'observer_error', 'observer_timeout', 'exhausted', 'missing',
                  'replaced', 'symlink', 'private', 'error_replaced', 'disappeared',
                  'reused', 'owner', 'mountpoint', 'between_device', 'between_backing')
@@ -2701,7 +2720,8 @@ class DiagnosticTests(unittest.TestCase):
                     raise primary
 
                 with patch.object(space.images, 'mounted', side_effect=mounted), \
-                        patch.object(space.images.os.path, 'ismount', return_value=True), \
+                        patch('stallionfs._scan.mounts', return_value=[]) as mounts, \
+                        patch.object(space.images.os.path, 'ismount', return_value=True) as ismount, \
                         patch.object(space.images, '_command', side_effect=command) as eject:
                     collector = diagnostics.install(space.images, base / 'diagnostics')
                     self.addCleanup(collector.close)
@@ -2721,6 +2741,11 @@ class DiagnosticTests(unittest.TestCase):
                     if refused:
                         self.assertIn('Owned backing identity changed', str(caught.exception))
                         self.assertEqual(validation_calls, [])
+                    elif change == 'disappeared':
+                        self.assertEqual(order, ['before', 'validation'])
+                        mounts.assert_called_once_with()
+                        ismount.assert_called_once_with(point)
+                        self.assertIn('expected mountpoint is still mounted', str(caught.exception))
                     else:
                         self.assertGreaterEqual(len(validation_calls), 1)
                     commanded = change in ('stable', 'observer_error', 'observer_timeout', 'exhausted')
@@ -2749,6 +2774,7 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertIsNone(diagnostics._detach_observation.get())
 
     def test_pre_mapping_selects_owned_image_and_changed_target_cannot_authorize_log(self):
+        (self.base / 'unrelated').touch(mode=0o600)
         unrelated = dict(self.record, **{'image-path': str(self.base / 'unrelated'),
                                         'system-entities': [{'dev-entry': '/dev/disk998'}]})
         with patch.object(self.reporter, '_capture', side_effect=self.mapping_capture([unrelated, self.record])):
@@ -3895,10 +3921,9 @@ class DiagnosticTests(unittest.TestCase):
         with patch.object(self.reporter, '_capture', side_effect=self.mapping_capture()) as capture:
             self.reporter.report(self.args, OSError('resource busy'), self.scope())
         self.assertEqual(capture.call_count, 3)
-        command = capture.call_args_list[-1].args[0]
-        self.assertEqual(command[-4:], ['--', str(self.image), '/dev/disk999', '/dev/rdisk999'])
-        self.assertNotIn('+f', command)
-        self.assertNotIn(str(self.point), command)
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), '/dev/disk999', '/dev/rdisk999'])
         event = self.events()[-1]
         self.assertEqual(event['returncode'], 1)
         self.assertIn('p10', event['stdout'])
@@ -3911,6 +3936,164 @@ class DiagnosticTests(unittest.TestCase):
         self.assertIn(f'i{info.st_ino}', event['stdout'])
         self.assertIsNone(self.events()[1]['mountpoint'])
         self.assertTrue(diagnostics.artifact_available(self.reporter.directory))
+
+    def test_installed_pre_eject_refuses_competing_attachment_before_holder_query(self):
+        self.record['system-entities'].append({'dev-entry': '/dev/disk8s1'})
+        peer = self.base / 'foreign.sparseimage'
+        peer.touch(mode=0o600)
+        for index, claim in enumerate(('/dev/disk8s1', '/dev/disk8', '/dev/disk8s2s1')):
+            with self.subTest(claim=claim), patch.object(space.images, '_command') as command:
+                foreign = {'image-path': 'ram://16384' if index == 1 else str(peer),
+                           'system-entities': [{'dev-entry': claim}]}
+                records = [foreign, self.record] if index % 2 else [self.record, foreign]
+                collector = diagnostics.install(space.images, self.base / f'conflict-{index}')
+                try:
+                    with patch.object(collector, '_capture', side_effect=self.mapping_capture(records)) as capture, \
+                            patch.object(space.images, '_plist', return_value={'images': records}), \
+                            diagnostics.failure_scope(self.base, self.image, mountpoint=self.point), \
+                            self.assertRaisesRegex(space.images.StallionError, 'Ambiguous image attachment'), \
+                            diagnostics.observe_detach():
+                        space.images.detach(self.image, self.point)
+                    command.assert_not_called()
+                    capture.assert_called_once()
+                    self.assertEqual(capture.call_args.args[0], ['/usr/bin/hdiutil', 'info', '-plist'])
+                    report = (collector.directory / diagnostics.REPORT).read_text()
+                    before = [e for e in map(json.loads, report.splitlines()) if e['phase'] == 'before']
+                    self.assertEqual([e['kind'] for e in before], ['observation', 'unavailable'])
+                    self.assertEqual(before[-1]['reason'], 'ambiguous attachment ownership')
+                    self.assertNotIn(foreign['image-path'], report)
+                finally:
+                    collector.close()
+
+    def test_later_report_rechecks_all_families_after_disjoint_pre_eject_snapshot(self):
+        devices = ['/dev/disk999', '/dev/disk8s1']
+        self.record['system-entities'].append({'dev-entry': devices[1]})
+        foreign = {'image-path': 'ram://16384', 'system-entities': [{'dev-entry': '/dev/disk80s2'}]}
+        native = [{'device': '/dev/disk80s2', 'path': '/Volumes/foreign', 'filesystem': 'apfs'}]
+        before = self.mapping_capture([foreign, self.record], native)
+        changed = dict(foreign, **{'system-entities': [{'dev-entry': '/dev/disk8s2'}]})
+        after = self.mapping_capture([self.record, changed])
+        with patch.object(self.reporter, '_capture', side_effect=before + after) as capture:
+            operation = self.reporter.before((*self.args[:2], None), self.scope())
+            self.reporter.report(self.args, OSError('busy'), self.scope(), operation)
+        self.assertEqual([c.args[0][0] for c in capture.call_args_list],
+                         ['/usr/bin/hdiutil', sys.executable, '/usr/sbin/lsof', '/usr/bin/hdiutil'])
+        self.assertEqual(capture.call_args_list[2].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), *devices, '/dev/rdisk999', '/dev/rdisk8s1'])
+        events = self.events()
+        self.assertEqual([e['phase'] for e in events if e['kind'] == 'lsof'], ['before'])
+        self.assertEqual((events[-1]['phase'], events[-1]['reason']), ('after', 'ambiguous attachment ownership'))
+        report = json.dumps(events)
+        for unrelated in ('ram://', '/dev/disk80', '/Volumes/foreign', '/dev/disk8s2'):
+            self.assertNotIn(unrelated, report)
+
+    def test_alias_of_same_backing_blocks_holder_queries_before_and_after_eject(self):
+        alias = self.base / 'peer-alias'
+        alias.symlink_to(self.image)
+        peer = dict(self.record, **{'image-path': str(alias),
+                                    'system-entities': [{'dev-entry': '/dev/disk777'}]})
+        inventory = self.mapping_capture([self.record, peer])[0]
+        with patch.object(self.reporter, '_capture', return_value=inventory) as capture:
+            operation = self.reporter.before((*self.args[:2], None), self.scope())
+            self.reporter.report(self.args, OSError('busy'), self.scope(), operation)
+        self.assertEqual([c.args[0] for c in capture.call_args_list],
+                         [['/usr/bin/hdiutil', 'info', '-plist']] * 2)
+        events = self.events()
+        self.assertEqual([(e['phase'], e['kind']) for e in events],
+                         [('before', 'observation'), ('before', 'unavailable'),
+                          ('after', 'failure'), ('after', 'unavailable')])
+        self.assertNotIn(str(alias), json.dumps(events))
+
+    def test_single_alias_queries_only_the_owned_backing_and_devices(self):
+        alias = self.base / 'owned-alias'
+        alias.symlink_to(self.image)
+        peer = self.base / 'other-image'
+        peer.touch(mode=0o600)
+        records = [dict(self.record, **{'image-path': str(alias)}),
+                   dict(self.record, **{'image-path': str(peer),
+                                        'system-entities': [{'dev-entry': '/dev/disk777'}]})]
+        with patch.object(self.reporter, '_capture', side_effect=self.mapping_capture(records)) as capture:
+            self.reporter.before((*self.args[:2], None), self.scope())
+        self.assertEqual([c.args[0][0] for c in capture.call_args_list],
+                         ['/usr/bin/hdiutil', sys.executable, '/usr/sbin/lsof'])
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                          str(self.image), '/dev/disk999', '/dev/rdisk999'])
+        self.assertEqual(self.events()[-1]['kind'], 'lsof')
+        for unrelated in (str(alias), str(peer), '/dev/disk777'):
+            self.assertNotIn(unrelated, json.dumps(self.events()))
+
+    def test_create_failure_rejects_competing_slice_before_holder_query(self):
+        foreign = {'image-path': 'ram://16384', 'system-entities': [{'dev-entry': '/dev/disk999s2'}]}
+        with patch.object(self.reporter, '_capture', side_effect=self.mapping_capture([foreign, self.record])) as capture:
+            self.reporter.report(('/usr/bin/hdiutil', 'create', self.image), OSError('failed'), self.scope())
+        capture.assert_called_once()
+        self.assertEqual(capture.call_args.args[0], ['/usr/bin/hdiutil', 'info', '-plist'])
+        self.assertEqual([e['kind'] for e in self.events()], ['failure', 'unavailable'])
+        self.assertEqual(self.events()[-1]['reason'], 'ambiguous attachment ownership')
+
+    def test_malformed_competing_records_never_reach_holder_queries(self):
+        peer = {'image-path': 'ram://16384', 'system-entities': [{'dev-entry': '/dev/disk80'}]}
+        for index, malformed in enumerate(({}, 'invalid', dict(peer, **{'image-path': 'relative'}),
+                                           dict(peer, **{'system-entities': []}),
+                                           dict(peer, **{'system-entities': [{'dev-entry': '/dev/rdisk8'}]}))):
+            with self.subTest(index=index):
+                collector = diagnostics.Diagnostics(self.base / f'malformed-{index}')
+                try:
+                    inventory = self.mapping_capture([self.record, malformed])[0]
+                    with patch.object(collector, '_capture', return_value=inventory) as capture:
+                        operation = collector.before((*self.args[:2], None), self.scope())
+                        collector.report(self.args, OSError('busy'), self.scope(), operation)
+                    self.assertEqual([c.args[0] for c in capture.call_args_list],
+                                     [['/usr/bin/hdiutil', 'info', '-plist']] * 2)
+                    report = (collector.directory / diagnostics.REPORT).read_text()
+                    events = [json.loads(line) for line in report.splitlines()]
+                    self.assertEqual([(e['phase'], e['kind']) for e in events],
+                                     [('before', 'observation'), ('before', 'unavailable'),
+                                      ('after', 'failure'), ('after', 'unavailable')])
+                finally:
+                    collector.close()
+
+    def test_invalid_attachment_plist_omits_parser_text_and_holder_queries(self):
+        payloads = (
+            b'<plist><dict><key>images</key><array/><key>owner-uid</key>'
+            b'<integer>ForeignVolumeLabel</integer></dict></plist>',
+            b'<plist><array><string>ForeignVolumeLabel</string></array></plist>',
+        )
+        for index, payload in enumerate(payloads):
+            with self.subTest(index=index):
+                collector = diagnostics.Diagnostics(self.base / f'invalid-plist-{index}')
+                self.addCleanup(collector.close)
+                with patch.object(collector, '_capture', return_value=captured(payload)) as capture:
+                    operation = collector.before((*self.args[:2], None), self.scope())
+                    collector.report(self.args, OSError('busy'), self.scope(), operation)
+                    collector.report(('/usr/bin/hdiutil', 'create', self.image), OSError('failed'), self.scope())
+                self.assertEqual([c.args[0] for c in capture.call_args_list],
+                                 [['/usr/bin/hdiutil', 'info', '-plist']] * 3)
+                report = (collector.directory / diagnostics.REPORT).read_text()
+                self.assertNotIn('ForeignVolumeLabel', report)
+                events = [json.loads(line) for line in report.splitlines()]
+                self.assertEqual([(e['phase'], e['kind']) for e in events],
+                                 [('before', 'observation'), ('before', 'unavailable'),
+                                  ('after', 'failure'), ('after', 'unavailable'),
+                                  ('after', 'failure'), ('after', 'unavailable')])
+                self.assertEqual([e['operation'] for e in events if 'operation' in e],
+                                 ['eject', 'eject', 'create'])
+                self.assertEqual([e['reason'] for e in events if e['kind'] == 'unavailable'],
+                                 ['invalid attachment inventory'] * 3)
+                self.assertTrue(diagnostics.artifact_available(collector.directory))
+
+    def test_unlisted_sibling_mount_or_malformed_mount_inventory_blocks_holder_query(self):
+        for native in ([{'device': '/dev/disk999s2', 'path': '/Volumes/foreign'}],
+                       [{'path': '/Volumes/foreign'}], {'unexpected': 'inventory'}):
+            with self.subTest(native=native), patch.object(
+                    self.reporter, '_capture', side_effect=self.mapping_capture(native=native)) as capture:
+                self.reporter.report(self.args, OSError('busy'), self.scope())
+                self.assertEqual([c.args[0][0] for c in capture.call_args_list],
+                                 ['/usr/bin/hdiutil', sys.executable])
+                self.assertEqual(self.events()[-1]['kind'], 'unavailable')
+                self.assertNotIn('/Volumes/foreign', json.dumps(self.events()))
 
     def test_raw_device_aliases_reject_unmapped_or_malformed_inputs(self):
         for devices in ([], ['/dev/rdisk999'], ['/dev/disk999', '/dev/disk999'],
@@ -3935,6 +4118,8 @@ class DiagnosticTests(unittest.TestCase):
 
     def test_physical_and_synthesized_apfs_devices_mounted_and_unmounted(self):
         devices = ['/dev/disk2', '/dev/disk2s1', '/dev/disk3', '/dev/disk3s1']
+        alias = self.base / 'mounted-alias'
+        alias.symlink_to(self.image)
         real_stat = os.stat
         def device_stat(path, *args, **kwargs):
             if kwargs.get('follow_symlinks') is not False:
@@ -3943,12 +4128,12 @@ class DiagnosticTests(unittest.TestCase):
                 if str(path) == str(self.point):
                     return SimpleNamespace(st_dev=42)
             return real_stat(path, *args, **kwargs)
-        for mounted in (True, False):
-            with self.subTest(mounted=mounted):
+        for mounted, backing in ((True, self.image), (False, self.image), (True, alias)):
+            with self.subTest(mounted=mounted, backing=backing.name):
                 entities = [{'dev-entry': d} for d in devices]
                 if mounted:
                     entities[-1]['mount-point'] = str(self.point)
-                record = dict(self.record, **{'system-entities': entities})
+                record = dict(self.record, **{'image-path': str(backing), 'system-entities': entities})
                 native = [{'device': devices[-1], 'path': str(self.point), 'filesystem': 'apfs'}] if mounted else []
                 values = self.mapping_capture([record], native) + ([captured(status=1)] if mounted else [])
                 with patch.object(self.reporter, '_capture', side_effect=values) as capture, \
@@ -3956,13 +4141,12 @@ class DiagnosticTests(unittest.TestCase):
                         patch.object(diagnostics.os, 'stat', side_effect=device_stat):
                     self.reporter.report(('/usr/sbin/diskutil', 'eject', devices[0]), OSError('busy'), self.scope())
                 self.assertEqual(capture.call_count, 4 if mounted else 3)
-                command = capture.call_args_list[2].args[0]
-                self.assertEqual(command[command.index('--'):], ['--', str(self.image), *devices,
-                    '/dev/rdisk2', '/dev/rdisk2s1', '/dev/rdisk3', '/dev/rdisk3s1'])
+                self.assertEqual(capture.call_args_list[2].args[0],
+                                 ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--', str(self.image),
+                                  *devices, '/dev/rdisk2', '/dev/rdisk2s1', '/dev/rdisk3', '/dev/rdisk3s1'])
                 if mounted:
-                    self.assertEqual(capture.call_args_list[3].args[0][-3:], ['+f', '--', str(self.point)])
-                else:
-                    self.assertNotIn('+f', capture.call_args_list[-1].args[0])
+                    self.assertEqual(capture.call_args_list[3].args[0],
+                                     ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '+f', '--', str(self.point)])
                 mapping = [e for e in self.events() if e['kind'] == 'mapping'][-1]
                 self.assertEqual(mapping['devices'], devices)
                 self.assertEqual(mapping['mountpoint_matches'], mounted)
@@ -3978,7 +4162,9 @@ class DiagnosticTests(unittest.TestCase):
             self.reporter.report(self.args, OSError('busy'), self.scope(stage='cleanup'))
         self.assertEqual(capture.call_count, 3)
         mounted.assert_not_called()
-        self.assertNotIn('+f', capture.call_args_list[-1].args[0])
+        self.assertEqual(capture.call_args_list[-1].args[0],
+                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--', str(self.image),
+                          '/dev/disk999', '/dev/disk999s1', '/dev/rdisk999', '/dev/rdisk999s1'])
         failure, mapping = self.events()[:2]
         self.assertEqual(failure['stage'], 'cleanup')
         self.assertEqual(failure['workspace'], 'a' * 32)
@@ -4047,7 +4233,10 @@ class DiagnosticTests(unittest.TestCase):
                 patch.object(diagnostics.os.path, 'ismount', return_value=True), patch.object(diagnostics.os, 'stat', side_effect=device_stat):
             self.reporter.report(self.args, OSError('busy'), self.scope())
         self.assertEqual(capture.call_count, 2)
-        self.assertEqual(capture.call_args_list[-1].args[0][-3:], ['+f', '--', str(self.point)])
+        self.assertEqual([c.args[0] for c in capture.call_args_list],
+                         [['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--',
+                           str(self.image), '/dev/disk999', '/dev/rdisk999'],
+                          ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '+f', '--', str(self.point)]])
 
     def test_interrupts_do_not_start_diagnostics(self):
         for error in (KeyboardInterrupt(), SystemExit(2)):
@@ -4354,7 +4543,9 @@ class DiagnosticTests(unittest.TestCase):
             other._emit(time.monotonic() + 10, 'unavailable', reason='zero write')
 
     def test_unrelated_inventory_and_lsof_paths_not_persisted(self):
-        unrelated = dict(self.record, **{'image-path': '/other-user/private', 'system-entities': [{'dev-entry': '/dev/disk111'}]})
+        foreign = Path(self.enterContext(tempfile.TemporaryDirectory(prefix='other-user-'))) / 'private'
+        foreign.touch(mode=0o600)
+        unrelated = dict(self.record, **{'image-path': str(foreign), 'system-entities': [{'dev-entry': '/dev/disk111'}]})
         values = self.mapping_capture([unrelated, self.record])
         values[-1] = captured(b'p1\nf3\nn/other-user/secret\nn' + str(self.image).encode() +
             b'\nn/dev/rdisk999\nn/dev/rdisk999s1\nn/dev/rdisk111\n',
