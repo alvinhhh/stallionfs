@@ -94,6 +94,46 @@ static int before_create(void *context) {
     (*calls)++;
     return 0;
 }
+static void check_deep_reopen(void) {
+    assert(!mkdir("deep", 0700));
+    int fd = open("deep", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+    int scratch = open("path.tmp", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    assert(fd >= 0 && scratch >= 0);
+    sfs_import_options opts = {0};
+    sfs_import_report report = {0};
+    importer c = {.options=&opts, .report=&report, .root=fd, .inventory=scratch, .count=136};
+    int cur = dup(fd);
+    assert(cur >= 0);
+    for (uint64_t i = 0; i < c.count; ++i) {
+        if (i + 1 < c.count) assert(!mkdirat(cur, "d", 0700));
+        record r = {.parent=i ? i-1 : NONE, .length=1, .name="d"};
+        assert(!fstat(cur, &r.captured) && !put_record(&c, i, &r));
+        if (i + 1 < c.count) {
+            int next = openat(cur, "d", O_DIRECTORY|O_RDONLY|O_CLOEXEC);
+            assert(next >= 0 && !close(cur));
+            cur = next;
+        }
+    }
+    struct stat last;
+    assert(!fstat(cur, &last) && !close(cur));
+    const unsigned depths[] = {0, 1, 63, 64, 65, 128, 135};
+    for (size_t j = 0; j < sizeof(depths)/sizeof(*depths); ++j) {
+        unsigned depth = depths[j];
+        inventory_reads = 0;
+        cur = open_record(&c, depth);
+        assert(cur >= 0 && inventory_reads <= 4 * depth + 1);
+        record r;
+        assert(!get_record(&c, depth, &r) && !check_fd(&c, cur, &r));
+        if (depth == 135) assert(stable_stat(&r.captured, &last));
+        assert(!close(cur));
+    }
+    record bad;
+    assert(!get_record(&c, 65, &bad));
+    bad.parent = 65;
+    assert(!put_record(&c, 65, &bad) && open_record(&c, 135) < 0);
+    assert(report.reason && !strcmp(report.reason, "source-changed"));
+    assert(!close(scratch) && !close(fd));
+}
 static void sparse_files(int fd) {
     int f = openat(fd, "islands", O_RDWR|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
     char zero[4096] = {0};
@@ -115,7 +155,14 @@ static void check_sparse(importer *c, const char *destination) {
     sfs_metadata_entry metadata;
     assert(sfs_image_stat_metadata(c->image, 0, file.inode, &metadata, &result) == SFS_OK);
     uint64_t referenced = metadata.referenced_data_bytes;
-    assert(referenced == 3 * CELL && !verify_file(c, fd, &file, referenced));
+    /* APFS can expose more than one mapped cell around a small write.
+     * Measure the complete host extents independently of the inventory. */
+    off_t first_end = lseek(fd, 0, SEEK_HOLE);
+    off_t zero_end = lseek(fd, 32 << 20, SEEK_HOLE);
+    assert(first_end >= (off_t)CELL && first_end < (16 << 20));
+    assert(zero_end >= (32 << 20) + (off_t)CELL && zero_end < (64 << 20));
+    assert(referenced == (uint64_t)first_end + (uint64_t)(zero_end - (32 << 20)) + CELL);
+    assert(!verify_file(c, fd, &file, referenced));
     for (map_fault = MAP_DROP; map_fault <= MAP_EXTRA; ++map_fault) {
         c->report->reason = NULL;
         assert(verify_file(c, fd, &file, referenced) < 0);
@@ -186,6 +233,7 @@ static void complete_import(void) {
 int main(int argc, char **argv) {
     assert(argc == 2 && !mkdir(argv[1], 0700) && !chdir(argv[1]));
     check_runs();
+    check_deep_reopen();
     complete_import();
     puts("PASS inventory");
     return 0;

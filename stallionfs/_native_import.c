@@ -185,25 +185,36 @@ static int open_record(importer *c, uint64_t target) {
     if (get_record(c,0,&r) || check_fd(c,fd,&r)) goto failed;
     uint64_t current=0;
     while (current != target) {
-        uint64_t child=target, steps=0;
-        for (;;) {
+        /* Keep the next segment of the path, even for arbitrarily deep
+         * inputs. Ascend once per segment instead of once per component. */
+        enum { SEGMENT = 64 };
+        uint64_t path[SEGMENT], child=target, steps=0;
+        do {
             if (get_record(c,child,&r)) goto failed;
-            if (r.parent == current) break;
-            if (r.parent >= child || ++steps > c->count) { fail(c,"source-changed",ESTALE); goto failed; }
+            if (r.parent>=child || r.parent<current) { fail(c,"source-changed",ESTALE); goto failed; }
+            path[steps++ % SEGMENT]=child;
             child=r.parent;
+        } while (child!=current);
+        unsigned count=steps>SEGMENT ? SEGMENT : (unsigned)steps;
+        for (unsigned j=0;j<count;++j) {
+            child=path[--steps % SEGMENT];
+            if (j && get_record(c,child,&r)) goto failed;
+            if (r.parent!=current || (child!=target && !S_ISDIR(r.captured.st_mode))) {
+                fail(c,"source-changed",ESTALE); goto failed;
+            }
+            struct stat named;
+            if (fstatat(fd,r.name,&named,AT_SYMLINK_NOFOLLOW)) { fail(c,"io",errno); goto failed; }
+            if (!stable_stat(&r.captured,&named)) { fail(c,"source-changed",ESTALE); goto failed; }
+            int flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK;
+            flags|=S_ISLNK(r.captured.st_mode) ? O_SYMLINK : O_NOFOLLOW;
+            if (S_ISDIR(r.captured.st_mode)) flags|=O_DIRECTORY;
+            int next=openat(fd,r.name,flags);
+            if (next < 0) { fail(c,"io",errno); goto failed; }
+            int failed=check_fd(c,next,&r);
+            if (close_fd(c,fd)) failed=1;
+            if (failed) { close_fd(c,next); return -1; }
+            fd=next; current=child;
         }
-        struct stat named;
-        if (fstatat(fd,r.name,&named,AT_SYMLINK_NOFOLLOW)) { fail(c,"io",errno); goto failed; }
-        if (!stable_stat(&r.captured,&named)) { fail(c,"source-changed",ESTALE); goto failed; }
-        int flags=O_RDONLY|O_CLOEXEC|O_NONBLOCK;
-        flags|=S_ISLNK(r.captured.st_mode) ? O_SYMLINK : O_NOFOLLOW;
-        if (S_ISDIR(r.captured.st_mode)) flags|=O_DIRECTORY;
-        int next=openat(fd,r.name,flags);
-        if (next < 0) { fail(c,"io",errno); goto failed; }
-        int failed=check_fd(c,next,&r);
-        if (close_fd(c,fd)) failed=1;
-        if (failed) { close_fd(c,next); return -1; }
-        fd=next; current=child;
     }
     return fd;
 failed:
@@ -244,7 +255,14 @@ static int names_digest(importer *c,const char *names,size_t length,unsigned cha
 static int attributes(importer *c,int fd,record *r,int capture,int importing) {
     ssize_t length=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
     if (length < 0) return fail(c,"io",errno);
-    size_t mapped=length ? (size_t)length : 1;
+    if (!length) {
+        if (capture) r->attributes=r->attributes_end=c->value_end;
+        else if (r->attributes!=r->attributes_end) return fail(c,"source-changed",ESTALE);
+        /* Repeat the list query even when there was no payload to copy. */
+        ssize_t again=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
+        return !again ? 0 : fail(c,"source-changed",again<0 ? errno : ESTALE);
+    }
+    size_t mapped=(size_t)length;
     if (ftruncate(c->names,(off_t)mapped)) return fail(c,"io",errno);
     char *names=mmap(NULL,mapped,PROT_READ|PROT_WRITE,MAP_SHARED,c->names,0);
     if (names==MAP_FAILED) return fail(c,"io",errno);
@@ -484,6 +502,10 @@ static int inventory(importer *c) {
         if (slot->count!=(uint64_t)r.captured.st_nlink) return fail(c,"external-hardlink",ENOTSUP);
     }
     c->report->entries=c->count;
+    /* All link counts have been reconciled. Population, comparison and
+     * verification use only the retained records from this point on. */
+    free(c->identities); c->identities=NULL;
+    c->identity_capacity=c->identity_used=0;
     uint64_t bytes;
     uint64_t names=c->report->xattr_names_scratch_high_water;
     if (c->directory_scratch>names) names=c->directory_scratch;
