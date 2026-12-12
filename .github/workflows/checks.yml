@@ -1275,3 +1275,48 @@ jobs:
           test "$status" -eq 1
           require_absent_store
           "$VIRTUAL_ENV/bin/python" -I -B "$scratch/source/tools/ci_source_install.py" "$scratch/source"
+          printf 'CANDIDATE_SOURCE=%s\n' "$scratch/source" >> "$GITHUB_ENV"
+      - name: Check out the public alpha.2 source
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        timeout-minutes: 4
+        with:
+          ref: 6606c6fd9fbd1eba7831a11244896a020e0696d4
+          path: alpha2-checkout
+          persist-credentials: false
+      - name: Restore a protected alpha.2 folder with the installed candidate
+        shell: bash
+        timeout-minutes: 40
+        run: |
+          set -eo pipefail
+          umask 077
+          alpha="$GITHUB_WORKSPACE/alpha2-checkout"
+          revision=6606c6fd9fbd1eba7831a11244896a020e0696d4
+          test "$(git -C "$alpha" rev-parse HEAD)" = "$revision"
+          root="$(mktemp -d "$RUNNER_TEMP/source-upgrade.XXXXXXXX")"
+          cd -P "$root"
+          root="$PWD"
+          mkdir source outside build-home home tmp
+          cd outside
+          # Build with ordinary wheel modes, as in the fresh candidate install.
+          umask 022
+          if ! git -C "$alpha" -c tar.umask=0022 archive "$revision" 2>"$root/archive.log" |
+              tar -xf - -C "$root/source" 2>"$root/extract.log"; then
+            echo 'Alpha.2 archive extraction failed'
+            exit 1
+          fi
+          if ! env -i HOME="$root/build-home" PATH="$PATH" python3 -I -m venv "$root/venv" >"$root/venv.log" 2>&1; then
+            echo 'Alpha.2 venv creation failed'
+            exit 1
+          fi
+          if ! env -i HOME="$root/build-home" TMPDIR="$root/tmp" PATH="$PATH" \
+              PIP_CONFIG_FILE=/dev/null PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1 \
+              "$root/venv/bin/pip" install "$root/source" >"$root/pip.log" 2>&1; then
+            python3 -I -B "$CANDIDATE_SOURCE/tools/ci_source_install.py" --pip-failure <"$root/pip.log"
+            exit 1
+          fi
+          umask 077
+          env -i HOME="$root/home" TMPDIR="$root/tmp" PATH=/usr/bin:/bin:/usr/sbin:/sbin \
+            PYTHONNOUSERSITE=1 PYTHONSAFEPATH=1 GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null \
+            STALLIONFS_HOME="$root/store" "$CANDIDATE_SOURCE/.venv/bin/python" -I -B \
+            "$CANDIDATE_SOURCE/tools/ci_source_upgrade.py" "$GITHUB_WORKSPACE" "$GITHUB_SHA" \
+            "$CANDIDATE_SOURCE" "$alpha" "$revision" "$root"

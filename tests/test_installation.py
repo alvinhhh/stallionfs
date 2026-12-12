@@ -9,8 +9,10 @@ import json
 import os
 from pathlib import Path
 import plistlib
+import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
@@ -526,12 +528,123 @@ class Installation(unittest.TestCase):
             probe.assert_not_called()
 
     @staticmethod
-    def source_install_tool():
-        tool = Path(__file__).resolve().parents[1] / 'tools/ci_source_install.py'
-        spec = importlib.util.spec_from_file_location('ci_source_install', tool)
+    def source_install_tool(name='ci_source_install'):
+        tool = Path(__file__).resolve().parents[1] / 'tools' / (name + '.py')
+        spec = importlib.util.spec_from_file_location(name, tool)
         source_install = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(source_install)
         return source_install
+
+    def test_source_upgrade_rejects_stale_protection_and_swapped_recovery(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        inventory = {'snapshots': ['s'], 'recovery': ['r'], 'protected': ['w.json']}
+        tool.verify_retained(inventory, 's', 'r', 'w', True)
+        with self.assertRaises(tool.CheckFailed):
+            tool.verify_retained(inventory, 's', 'r', 'w', False)
+        with self.assertRaises(tool.CheckFailed):
+            tool.verify_retained(inventory, 'r', 's', 'w', True)
+
+    def test_source_upgrade_checks_restored_payload_identity(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        active = self.root / 'workspace'
+        repo = active / 'repo'
+        repo.mkdir(parents=True)
+        (repo / 'tracked').write_bytes(b'restored')
+        closed = {'object': tool.identity(active), 'payload': tool.identity(repo)}
+        tool.verify_restored_identity(active, closed)
+        original = self.root / 'original'
+        repo.rename(original)
+        shutil.copytree(original, repo)
+        with self.assertRaisesRegex(tool.CheckFailed, 'restored directory identity'):
+            tool.verify_restored_identity(active, closed)
+
+    def test_source_upgrade_checks_each_retained_index_and_worktree(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        repos = [self.root / name for name in ('workspace', 'snapshot', 'recovery')]
+        contents = (b'restored', b'original', b'edited')
+        for repo, data in zip(repos, contents):
+            (repo / '.git').mkdir(parents=True)
+            (repo / 'tracked').write_bytes(data)
+        entry = b'100644 ' + b'a' * 40 + b' 0\ttracked\n'
+        indexes = dict.fromkeys(repos, entry)
+
+        def git(command, option, repo, *args):
+            self.assertEqual((command, option), ('git', '-C'))
+            return {('symbolic-ref', '--short', 'HEAD'): b'branch', ('rev-parse', 'HEAD'): b'commit',
+                    ('ls-files', '--stage', '--', 'tracked'): indexes[repo]}[args]
+
+        with patch.object(tool, 'run', side_effect=git):
+            tool.verify_repositories(repos, contents, 'branch', 'commit', entry)
+            with self.assertRaisesRegex(tool.CheckFailed, 'contents'):
+                tool.verify_repositories(repos, (contents[0], contents[2], contents[1]), 'branch', 'commit', entry)
+            for repo in repos:
+                for bad in (b'', entry * 2, entry.replace(b' 0\t', b' 2\t'), entry.replace(b'a' * 40, b'b' * 40)):
+                    indexes[repo] = bad
+                    with self.subTest(repo=repo.name, index=bad), self.assertRaises(tool.CheckFailed):
+                        tool.verify_repositories(repos, contents, 'branch', 'commit', entry)
+                indexes[repo] = entry
+
+    def test_source_upgrade_checks_the_pip_interpreter_in_both_launcher_forms(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        entry = b'from stallionfs.__main__ import main\n'
+        for directory in ('venv', 'long venv path'):
+            scripts = self.root / directory / 'bin'
+            scripts.mkdir(parents=True)
+            python = scripts / 'python3.12'
+            python.symlink_to(sys.executable)
+            (scripts / 'python').symlink_to(sys.executable)
+            sibling = self.root / (directory + '-sibling/bin/python3.12')
+            sibling.parent.mkdir(parents=True)
+            sibling.symlink_to(sys.executable)
+
+            def header(path, shell):
+                word = os.fsencode(path)
+                if not shell:
+                    return b'#!' + word + b'\n'
+                if b' ' in word:
+                    word = b'"' + word + b'"'
+                return b"#!/bin/sh\n'''exec' " + word + b" \"$0\" \"$@\"\n' '''\n"
+
+            for shell in ((True,) if ' ' in str(python) else (False, True)):
+                correct = header(python, shell)
+                (scripts / 'pip').write_bytes(correct)
+                tool.verify_helper(scripts, correct + entry)
+                for bad in (header(sibling, shell), header(scripts / 'python', shell),
+                            b'#!/bin/sh\nexit 1\n' + correct, correct.replace(b'\n', b' --extra\n', 1)):
+                    with self.subTest(directory=directory, shell=shell, header=bad), self.assertRaises(tool.CheckFailed):
+                        tool.verify_helper(scripts, bad + entry)
+
+    def test_source_upgrade_caps_stdout_before_exit_and_discards_stderr(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        argv = (sys.executable, '-I', '-B', '-c')
+        script = 'import sys; sys.stderr.write("private"); sys.stdout.buffer.write(b"x" * %d); sys.stdout.flush()'
+        self.assertEqual(tool.run(*argv, script % tool.OUTPUT_LIMIT), b'x' * tool.OUTPUT_LIMIT)
+        with self.assertRaisesRegex(tool.CheckFailed, '^Unexpected command output size$'):
+            tool.run(*argv, script % (tool.OUTPUT_LIMIT + 1) + '; import time; time.sleep(5)', timeout=3)
+        with self.assertRaisesRegex(tool.CheckFailed, '^Command failed$'):
+            tool.run(*argv, 'import sys; print("private"); sys.exit(1)')
+
+    def test_source_upgrade_reaps_stalled_commands_with_open_or_closed_stdout(self):
+        tool = self.source_install_tool('ci_source_upgrade')
+        argv = (sys.executable, '-I', '-B', '-c', 'import time; time.sleep(10)')
+        for closed in (False, True):
+            with self.subTest(closed=closed):
+                child = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                                         stdout=subprocess.DEVNULL if closed else subprocess.PIPE)
+                if closed:
+                    # Supply EOF before the deadline starts, regardless of child startup time.
+                    reader, writer = os.pipe()
+                    os.close(writer)
+                    child.stdout = os.fdopen(reader, 'rb')
+                with patch.object(tool.subprocess, 'Popen', return_value=child), \
+                        patch.object(child, 'wait', wraps=child.wait) as wait, \
+                        self.assertRaisesRegex(tool.CheckFailed, '^Command timed out$'):
+                    tool.run(*argv, timeout=0.5)
+                timed_waits = [call for call in wait.call_args_list if call.kwargs.get('timeout') is not None]
+                self.assertEqual(len(timed_waits), int(closed))
+                self.assertLess(child.returncode, 0)
+                with self.assertRaises(ChildProcessError):
+                    os.waitpid(child.pid, os.WNOHANG)
 
     def test_source_install_requires_the_complete_bundled_git_payload(self):
         from stallionfs import _git_runtime

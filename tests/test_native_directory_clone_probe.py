@@ -792,6 +792,15 @@ class DirectoryProbe(unittest.TestCase):
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.mode == 'source-install' "
                       "&& github.repository == 'alvinhhh/stallionfs' && toJSON(github.event.repository.private) == 'false'",
                       source_gate)
+        before_source, source_job = text.split('  hosted-source-install:\n')
+        upgrade = 'tools/ci_source_upgrade.py'
+        self.assertNotIn(upgrade, before_source)
+        self.assertEqual(source_job.count(upgrade), 1)
+        doctor, alpha = source_job.split('      - name: Check out the public alpha.2 source\n')
+        self.assertIn('tools/ci_source_install.py" "$scratch/source"', doctor)
+        self.assertIn('uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262', alpha)
+        self.assertIn('ref: 6606c6fd9fbd1eba7831a11244896a020e0696d4', alpha)
+        self.assertIn('persist-credentials: false', alpha)
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.mode == 'unsigned-app-artifact'", artifact_job)
         self.assertIn('tools/build_fskit_artifact.py', artifact_job)
         self.assertIn('unsigned-app-components/StallionFS-unsigned-arm64.tar.gz', artifact_job)
