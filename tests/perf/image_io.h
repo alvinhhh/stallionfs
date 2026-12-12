@@ -9,6 +9,10 @@ void *workload_malloc(size_t);
 void workload_free(void *);
 #define malloc workload_malloc
 #define free workload_free
+#else
+#include <time.h>
+int workload_clock_gettime(clockid_t, struct timespec *);
+#define clock_gettime workload_clock_gettime
 #endif
 
 ssize_t workload_pread(int, void *, size_t, off_t);

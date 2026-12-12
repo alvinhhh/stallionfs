@@ -49,7 +49,7 @@ promise, secure erasure, RSS reduction or OS cache eviction guarantee.
 | Name | 1–255 bytes |
 | Symlink target, formats 0.4/0.5/0.6 | 1–4096 non-NUL bytes; independent of the regular-file cap |
 | One write call | At most 65536 bytes; at most 17 affected raw cells |
-| One active write batch | One inode, inclusive touched-block span at most 256 |
+| One active write batch | One inode, inclusive changed-block span at most 256 |
 
 Integers are unsigned little-endian unless described as keys or signed times. Reserved
 bytes are zero, structures and pointers are never serialized, and hashing uses
@@ -469,8 +469,9 @@ unchanged at end. Failure preserves both outputs. No allocated list or new cooki
 exists. Every new commit invalidates prior generation binding; xattr-only changes
 also change the namespace digest used by ordinary directory cookies.
 
-Whole-value construction uses one zeroed raw cell and the existing heap extent
-prefix builder with 16 cell buffers. Page counts Pe(N) use safe quotient/remainder
+Whole-value construction stages up to eight raw cells at a time, zeros the
+last partial cell's suffix and uses the heap extent prefix builder with 16
+cell buffers. Page counts Pe(N) use safe quotient/remainder
 ceilings by 48 through one root, with the existing balanced occupancy. Every raw
 precedes its extent leaf, every child precedes its parent, and the completed value
 root precedes its attribute row. Producer counters and empty buffers are checked
@@ -497,8 +498,10 @@ value still rewrites the attribute path and updates the owner's change time.
 For K changed cells and checked extent height H, a replacement can copy only
 the affected paths when K is at most 8, K×H is at most 16 and K×(H+1) is
 less than N. In that case K×(H+1) replaces N+Pe(N) in the reservation.
-An unchanged value uses zero for this term. The comparison stops at the
-first excess change and falls back to the dense builder. Different lengths
+An unchanged value uses zero for this term. The comparison verifies the
+extent root's first and last keys and authenticates up to eight cells before
+examining each window for changes. An excess change switches to the dense
+builder without comparing the remaining windows. Different lengths
 and streaming inputs always use the dense builder. No attributes or old
 values are cached across operations.
 
@@ -807,9 +810,16 @@ Range reads seek the first applicable extent once and follow the checked
 cursor. Each gap up to the next mapping or requested end produces zero bytes.
 Within one checked leaf, up to eight logically and physically consecutive
 cells share one positional read into a 32 KiB buffer. The last cell must
-intersect the request. Every cell is reread, hashed and checked for hidden
-tail zeros before copying. A corrupt cell or short read followed by an error
-leaves only the already verified prefix in the caller's buffer.
+intersect the request. Identical physical references for adjacent mappings
+in that leaf can share a read and a hash. Each mapping still requires its
+own visibility and hidden-tail checks. A corrupt cell or short read followed
+by an error leaves only the already verified prefix in the caller's buffer.
+
+The writer can append a contiguous run of up to eight raw cells from
+a private buffer. It checks descriptor identity and EOF before each run,
+reads the entire run back, and verifies every cell's individual digest
+before accepting its references. A partial append can consume space in the
+uncommitted tail. It cannot publish any prefix of a failed write.
 
 Let E be actual EOF including tails, K the tentative batch's exact changed extent
 pages and Hi the checked inode height. A same-batch write of c changed cells reserves

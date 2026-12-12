@@ -864,6 +864,7 @@ static int load_finish(void *context) {
         check_fd(c,input->fd,r) || put_record(c,c->current,r);
     if (close_fd(c,input->fd)) failed=1;
     input->fd=-1;
+    if (!failed) c->current=NONE;
     return failed ? -1 : 0;
 }
 static int populate_ordered(importer *c) {
@@ -922,8 +923,10 @@ static int populate_extras(importer *c) {
     return previous==NONE ? 0 : restore_parent(c,previous,&parent);
 }
 static int populate(importer *c) {
+    c->current=NONE;
     if (core(c,sfs_image_begin(c->image,&c->report->original))) return -1;
     if (populate_ordered(c) || populate_extras(c)) return -1;
+    c->current=NONE;
     enum sfs_status status=sfs_image_commit(c->image,&c->report->commit);
     c->report->original=c->report->commit;
     if (core(c,status)) return -1;
@@ -1171,7 +1174,9 @@ void sfs_native_import(const sfs_import_options *options,sfs_import_report *repo
         !options->verification_budget->checks || !options->verification_budget->auxiliary_bytes ||
         !options->verification_budget->auxiliary_io_bytes)) { fail(&c,"verification-incomplete",EINVAL); goto done; }
     if (options->capacity<16384 || options->capacity%CELL || options->capacity>SFS_IMAGE_MAX || options->capacity>INT64_MAX) { fail(&c,"capacity",EINVAL); goto done; }
-    if (setup(&c) || inventory(&c) || validate_links(&c) || named_directories(&c) || poll(&c)) goto done;
+    if (setup(&c) || inventory(&c) || validate_links(&c)) goto done;
+    c.current=NONE;
+    if (named_directories(&c) || poll(&c)) goto done;
     if (!options->before_create || options->before_create(options->context)) { fail(&c,"publication-unknown",EIO); goto done; }
     if (named_directories(&c)) goto done;
     report->creation_attempted=1;

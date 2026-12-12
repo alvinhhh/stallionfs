@@ -315,6 +315,19 @@ def compare(reference, scratch, repeats, suite):
                     expected = f'{kind} read oracle mismatch\n'.encode()
                     if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
                         raise ValueError(f'{role} did not reject incorrect {kind} data')
+    for kind, original in (('resave', seed), ('fork_resave', fork_seed)):
+        if not original.is_dir():
+            continue
+        for role in roots:
+            with tempfile.TemporaryDirectory(dir=scratch) as tmp:
+                image = Path(tmp) / 'image'
+                shutil.copyfile(original / 'image', image)
+                image.chmod(0o600)
+                bad = subprocess.run([scratch / role, tmp, f'wrong-{kind}', tree, db, db],
+                                     capture_output=True, timeout=150)
+                expected = f'{kind} save oracle mismatch\n'.encode()
+                if (bad.returncode, bad.stdout, bad.stderr) != (2, b'', expected):
+                    raise ValueError(f'{role} did not reject a skipped {kind}')
     cases = {'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
              'storage': ('vendored', 'allocated'),
              'image': CASES, 'resource': ('resource_fork',), 'attributes': FORK_CASES,

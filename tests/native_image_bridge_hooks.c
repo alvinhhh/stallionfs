@@ -107,11 +107,13 @@ enum sfs_status sfs_bridge_test_import_load(sfs_image *h, uint64_t count, const 
     return status;
 }
 void *sfs_bridge_test_import_malloc(size_t size) {
-    /* Keep the five-byte xattr fault distinct from identity-table allocation. */
+    /* The importer starts with 16 two-word identities. The fixture has no
+     * other allocations of either table size. */
+    const size_t first_table = 16 * 2 * sizeof(uint64_t);
     if ((bridge_flags & 65536) && size==5) { bridge_flags &= ~65536; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 2097152) && size==512) { bridge_flags &= ~2097152; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 4194304) && size==1024) { bridge_flags &= ~4194304; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 8388608) && size==1024) { bridge_flags &= ~8388608; raise(SIGINT); }
+    if ((bridge_flags & 2097152) && size==first_table) { bridge_flags &= ~2097152; errno = ENOMEM; return NULL; }
+    if ((bridge_flags & 4194304) && size==2*first_table) { bridge_flags &= ~4194304; errno = ENOMEM; return NULL; }
+    if ((bridge_flags & 8388608) && size==2*first_table) { bridge_flags &= ~8388608; raise(SIGINT); }
     return malloc(size);
 }
 ssize_t sfs_bridge_test_import_pwrite(int fd, const void *bytes, size_t size, off_t offset) {

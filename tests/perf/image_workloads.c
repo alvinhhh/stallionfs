@@ -81,6 +81,33 @@ ssize_t workload_pwrite(int fd, const void *p, size_t n, off_t off) {
     return rc;
 }
 
+/* Only fixture construction uses the marker. Measured work samples the
+ * system clock. Record the exact value so a skipped save cannot pass merely
+ * by committing an empty transaction over identical bytes. */
+static int seeding;
+static sfs_timestamp last_sample;
+int workload_clock_gettime(clockid_t id, struct timespec *value) {
+    int status = clock_gettime(id, value);
+    if (!status && id == CLOCK_REALTIME) {
+        if (seeding) *value = (struct timespec){100, 1};
+        last_sample = (sfs_timestamp){.seconds=value->tv_sec, .nanoseconds=(uint32_t)value->tv_nsec};
+    }
+    return status;
+}
+static int same_timestamp(sfs_timestamp a, sfs_timestamp b) {
+    return a.seconds == b.seconds && a.nanoseconds == b.nanoseconds;
+}
+static int saved_metadata(sfs_inode id, int attribute) {
+    sfs_view snap;
+    sfs_metadata_entry current, old;
+    OK(sfs_image_snapshot_view(image, "original", 8, &snap, &result));
+    OK(sfs_image_stat_metadata(image, snap, id, &old, &result));
+    OK(sfs_image_stat_metadata(image, 0, id, &current, &result));
+    CHECK(old.change.seconds == 100 && old.change.nanoseconds == 1);
+    return !same_timestamp(current.change, old.change) && same_timestamp(current.change, last_sample)
+        && same_timestamp(current.modification, attribute ? old.modification : last_sample);
+}
+
 static uint64_t now(void) {
     struct timespec t;
     CHECK(clock_gettime(CLOCK_MONOTONIC, &t) == 0);
@@ -304,6 +331,7 @@ int main(int argc, char **argv) {
     size_t size;
     uint8_t *db = NULL;
     uint8_t trace[CC_SHA256_DIGEST_LENGTH];
+    seeding = !strcmp(op, "seed") || !strcmp(op, "seed-fork");
     int inject = !strncmp(op, "wrong-", 6);
     if (inject) op += 6;
     int random_reads = !strcmp(op, "random");
@@ -365,12 +393,12 @@ int main(int argc, char **argv) {
     uint64_t t = now();
     if (fork_set) {
         OK(sfs_image_begin(image, &result));
-        OK(sfs_image_pin_set_xattr(image, pin, fork_name, FORK_NAME_SIZE, db, size, &result));
+        if (!inject) OK(sfs_image_pin_set_xattr(image, pin, fork_name, FORK_NAME_SIZE, db, size, &result));
         OK(sfs_image_commit(image, &result));
         units = size;
     } else if (change) {
         OK(sfs_image_begin(image, &result));
-        put(id, db, size);
+        if (!inject) put(id, db, size);
         OK(sfs_image_commit(image, &result));
         units = size;
     } else if (tree) {
@@ -399,6 +427,10 @@ int main(int argc, char **argv) {
     uint64_t ns = now() - t;
     CHECK(getrusage(RUSAGE_SELF, &stop) == 0 && stat(path, &after) == 0);
     uint64_t rd = bytes_in, wr = bytes_out, nr = reads, nw = writes;
+    if (fork_set || change) {
+        CHECK(result.generation == 4 && !result.transaction_active && !result.poisoned);
+        CHECK(result.fence_attempted == 3 && result.fence_succeeded == 3);
+    }
     if (fork_set) OK(sfs_image_pin_release(image, pin, &result));
     OK(sfs_image_close(image, &result));
     if (mismatch) {
@@ -409,6 +441,15 @@ int main(int argc, char **argv) {
 
     /* Verify the persisted result in a fresh handle, outside the measured interval. */
     OK(sfs_image_open(argv[1], "image", &image, &result));
+    if (fork_set || change) {
+        CHECK(result.generation == 4 && lookup(1, name) == id);
+        if (!saved_metadata(id, fork_set)) {
+            fprintf(stderr, "%s save oracle mismatch\n", op);
+            free(db);
+            OK(sfs_image_close(image, &result));
+            return 2;
+        }
+    }
     if (tree) scan();
     else if (fork_set) {
         CHECK(lookup(1, name) == id && result.generation == 4);

@@ -83,7 +83,11 @@ jobs:
           clang -O2 -bundle -undefined dynamic_lookup -I"$include" stallionfs/{_scan,_tree,_walk}.c -o "$pkg/_scan.so"
           clang -O2 -bundle -undefined dynamic_lookup -I"$include" -Ifilesystem stallionfs/{_image,_native_import}.c filesystem/image.c -o "$pkg/_image.so"
           clang -O2 -DSTALLIONFS_VERSION="\"$version\"" stallionfs/{_main,_tree,_walk}.c -o "$RUNNER_TEMP/image-env/bin/sfs"
-          "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py -k test_phase_coverage_and_legacy_context_convergence -v
+          "$py" -I -B -m unittest discover -s tests -p test_image_failure_diagnostics.py \
+            -k test_phase_coverage_and_legacy_context_convergence -k test_sanitizer_process_requires -v
+          "$py" -I -B -m unittest discover -s tests -p test_ci_build.py \
+            -k WorkflowContractRegression -k test_workflow_fetch_budget_artifacts_and_sanitizer_coverage \
+            -k test_workflow_manual_modes_remain_disjoint -v
           "$py" -I -B -m unittest discover -s tests -p test_cli.py -k test_native_import -v
       - name: Check bulk imports and range reads with native sanitizers
         if: always() && !cancelled()
@@ -94,7 +98,7 @@ jobs:
           UBSAN_OPTIONS: halt_on_error=1:print_stacktrace=1
         run: |
           python -I -B -m unittest discover -s tests -p test_image.py -v \
-            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_xattr_exact_binary
+            -k test_inventory_sorted -k test_range_reads -k test_authenticated_rewrite -k test_xattr_exact_binary -k test_xattr_full_semantics
 
   test-execution:
     name: ${{ matrix.phase }} (${{ matrix.os }}, ${{ matrix.python }}, ${{ matrix.images }})
@@ -608,9 +612,9 @@ jobs:
                   print('Sanitizers:', sanitizers, flush=True)
                   os.environ['CFLAGS'] = f'-g -fno-omit-frame-pointer -fsanitize={sanitizers} -fno-sanitize-recover=all'
                   suite = unittest.defaultTestLoader.loadTestsFromNames(names)
-                  assert suite.countTestCases() == 52
+                  assert suite.countTestCases() == 55
                   result = unittest.TextTestRunner(verbosity=2).run(suite)
-                  if not result.wasSuccessful() or result.skipped or result.testsRun != 52:
+                  if not result.wasSuccessful() or result.skipped or result.testsRun != 55:
                       sys.exit(1)
           finally:
               admitted['check']()

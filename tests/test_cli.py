@@ -686,7 +686,9 @@ for line in sys.stdin:
             (source / 'file').write_bytes(b'imported bytes')
             (source / 'second').write_bytes(b'second file')
             if case in ('identity-resize', 'identity-resize-signal', 'identity-resize-success'):
-                for index in range(7):
+                # Root, two original files and nine new inodes exceed the
+                # initial table's ten occupied slots even without aliases.
+                for index in range(9):
                     (source / f'extra-{index}').write_bytes(b'extra')
                 if case == 'identity-resize-success':
                     os.link(source / 'file', source / 'a-link')
@@ -758,7 +760,7 @@ for line in sys.stdin:
                 elif case in ('identity-collision', 'identity-resize-success'):
                     self.assertTrue(result['candidate_complete'], observed)
                     self.assertTrue(result['verified'], result)
-                    self.assertEqual(result['resources']['entries'], 5 if case == 'identity-collision' else 12)
+                    self.assertEqual(result['resources']['entries'], 5 if case == 'identity-collision' else 14)
                 else:
                     self.assertFalse(result['candidate_complete'], observed)
                 if case in ('precreate-signal', 'source-allocation', 'scratch-full',

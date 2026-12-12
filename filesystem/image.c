@@ -980,24 +980,55 @@ static int reserve_cells(sfs_image *h, uint64_t cells) {
     }
     return 1;
 }
-static enum sfs_status append_prepared(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining, const reference *prepared) {
-    if (!*remaining || !reserve_cells(h, 1)) return SFS_LIMIT;
-    uint64_t at; if (!aligned(h->eof < DATA_START ? DATA_START : h->eof, &at)) return SFS_LIMIT;
+enum { RAW_RUN = 8 };
+/* One append followed by one mandatory descriptor readback. A run is a
+ * contiguous slice of private, already prepared bytes, never caller memory.
+ * Each cell keeps its own sealed reference. Publish none until all match. */
+static enum sfs_status append_run(sfs_image *h, unsigned type, const uint8_t *bytes, unsigned cells,
+                                  reference *out, uint64_t *remaining, const reference *prepared) {
+    if (!cells || cells > RAW_RUN || (cells > 1 && type != RAW)) return SFS_CORRUPT;
+    if (*remaining < cells || !reserve_cells(h, cells)) return SFS_LIMIT;
+    uint64_t start = h->eof < DATA_START ? DATA_START : h->eof, at;
+    if (!aligned(start, &at)) return SFS_LIMIT;
     if (stable(h)) return SFS_IO;
     const anchor domain = h->current;
-    reference ref = { .type = type, .offset = at, .length = CELL }; if (prepared) { if (prepared->type != type || prepared->offset != at || prepared->length != CELL) return SFS_CORRUPT; ref = *prepared; } else hash_cell(b, type, domain.uuid, ref.digest, domain.minor);
-    const reference expected = ref;
-    uint8_t padding[CELL] = {0}; uint64_t gap = h->eof < DATA_START ? DATA_START : h->eof;
-    while (gap < at) { size_t n = at - gap < CELL ? (size_t)(at - gap) : CELL; if (write_exact(h->fd, padding, n, gap)) goto failed; gap += n; }
-    if (write_exact(h->fd, b, CELL, at)) goto failed;
-    h->eof = at + CELL;
-    /* Accept the sealed reference only after descriptor bytes match it. */
-    uint8_t observed[CELL], digest[32];
-    if (read_exact(h->fd, observed, CELL, at)) goto failed;
-    hash_cell(observed, expected.type, domain.uuid, digest, domain.minor);
-    if (memcmp(digest, expected.digest, sizeof(digest))) return SFS_CORRUPT;
-    (*remaining)--; *out = expected; return SFS_OK;
-failed: { int error = errno; struct stat st; if (!fstat(h->fd, &st) && st.st_size >= 0) h->eof = (uint64_t)st.st_size; errno = error; return SFS_IO; }
+    reference expected[RAW_RUN];
+    for (unsigned i = 0; i < cells; ++i) {
+        uint64_t offset = at + i * CELL;
+        if (prepared) {
+            if (prepared[i].type != type || prepared[i].offset != offset || prepared[i].length != CELL)
+                return SFS_CORRUPT;
+            expected[i] = prepared[i];
+        } else {
+            expected[i] = (reference){ .type = type, .offset = offset, .length = CELL };
+            hash_cell(bytes + i * CELL, type, domain.uuid, expected[i].digest, domain.minor);
+        }
+    }
+    static const uint8_t padding[CELL];
+    size_t length = cells * CELL;
+    if (start < at && write_exact(h->fd, padding, (size_t)(at - start), start)) goto failed;
+    if (write_exact(h->fd, bytes, length, at)) goto failed;
+    h->eof = at + length;
+    uint8_t observed[RAW_RUN * CELL];
+    if (read_exact(h->fd, observed, length, at)) goto failed;
+    for (unsigned i = 0; i < cells; ++i) {
+        uint8_t digest[32];
+        hash_cell(observed + i * CELL, type, domain.uuid, digest, domain.minor);
+        if (memcmp(digest, expected[i].digest, sizeof(digest))) return SFS_CORRUPT;
+    }
+    *remaining -= cells;
+    if (out) memcpy(out, expected, cells * sizeof(*out));
+    return SFS_OK;
+failed: {
+        int error = errno;
+        struct stat st;
+        if (!fstat(h->fd, &st) && st.st_size >= 0) h->eof = (uint64_t)st.st_size;
+        errno = error;
+        return SFS_IO;
+    }
+}
+static enum sfs_status append_prepared(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining, const reference *prepared) {
+    return append_run(h, type, b, 1, out, remaining, prepared);
 }
 static enum sfs_status append_cell(sfs_image *h, unsigned type, const uint8_t b[CELL], reference *out, uint64_t *remaining) { return append_prepared(h, type, b, out, remaining, NULL); }
 static enum sfs_status seal_page(tree *t, unsigned id, reference *out, uint64_t *remaining) {
@@ -2647,10 +2678,13 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     if (transition_height && (page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1 != transition_height || pending_cells(&ext) > transition_bound)) { e = SFS_CORRUPT; goto failed; }
     if (!reserve_cells(h, changes + pending_cells(&ext) + hi + 2)) { e = SFS_LIMIT; goto failed; }
     uint64_t remaining = changes; r.phase = SFS_PHASE_RECORDS;
-    for (unsigned j = 0; j < changes; ++j) {
-        unsigned i = changed[j]; reference appended; late = 1;
-        e = append_prepared(h, RAW, merge + i * CELL, &appended, &remaining, &refs[i]);
+    for (unsigned j = 0; j < changes;) {
+        unsigned i = changed[j], run = 1;
+        while (run < RAW_RUN && j + run < changes && changed[j + run] == i + run) ++run;
+        late = 1;
+        e = append_run(h, RAW, merge + i * CELL, run, NULL, &remaining, refs + i);
         if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
+        j += run;
     }
     if (metadata_capable(h->current.minor)) { n.attributes.extents = extent_count; n.attributes.modification = n.attributes.change = operation_time; }
     n.e.size = new_size; candidate->arena = a; candidate->extent = ext; candidate->extent.reader = NULL; candidate->inode = n; candidate->low = next_low; candidate->high = next_high; candidate->number = a->batch;
@@ -2734,6 +2768,19 @@ static enum sfs_status load_shape(prefix_builder *p, sfs_image *h, unsigned map,
     }
     return SFS_OK;
 }
+static enum sfs_status emit_extent_rows(prefix_builder *p, uint64_t block, const reference *refs,
+                                        size_t length, uint64_t *remaining) {
+    for (size_t i = 0; i < length; i += CELL, ++block) {
+        uint8_t row[72] = {0};
+        put64(row, block);
+        encode_ref(row + 8, refs++);
+        put16(row + 64, length - i < CELL ? (unsigned)(length - i) : CELL);
+        key k = number_key(block);
+        enum sfs_status e = prefix_feed(p, 0, row, k, k, remaining);
+        if (e) return e;
+    }
+    return SFS_OK;
+}
 static int load_complete(const prefix_builder *p) {
     for (unsigned i = 0; i < p->levels; ++i)
         if (p->rows[i] || p->emitted[i] != p->pages[i]) return 0;
@@ -2798,22 +2845,23 @@ static enum sfs_status load_file(sfs_image *h, const sfs_load_source *source, pr
         if (blank_mask && !blank->type) add++;
         if (!add64(remaining, add, &remaining) || !add64(reserved, remaining, &required) ||
             !reserve_cells(h, required)) return SFS_LIMIT;
-        for (size_t i = 0; i < length; i += CELL) {
+        for (size_t i = 0; i < length;) {
+            unsigned run = 1;
+            reference refs[RAW_RUN];
             int empty = !!(blank_mask & (1u << (i / CELL)));
-            reference raw;
-            if (empty && blank->type) raw = *blank;
+            if (empty && blank->type) refs[0] = *blank;
             else {
-                e = append_cell(h, RAW, bytes+i, &raw, &remaining);
+                while (!empty && run < RAW_RUN && i + run * CELL < length &&
+                       !(blank_mask & (1u << (i / CELL + run)))) ++run;
+                e = append_run(h, RAW, bytes + i, run, refs, &remaining, NULL);
                 if (e) return e;
-                if (empty) *blank = raw;
+                if (empty) *blank = refs[0];
             }
-            uint64_t block = (at+i) / CELL;
-            uint8_t row[72] = {0}; put64(row, block); encode_ref(row+8, &raw);
-            put16(row+64, length-i < CELL ? (unsigned)(length-i) : CELL);
-            key k = number_key(block);
-            e = prefix_feed(extents, 0, row, k, k, &remaining);
+            size_t nbytes = length - i < run * CELL ? length - i : run * CELL;
+            e = emit_extent_rows(extents, (at+i) / CELL, refs, nbytes, &remaining);
             if (e) return e;
-            left--;
+            left -= run;
+            i += nbytes;
         }
     }
     if (remaining || !load_complete(extents)) return SFS_CORRUPT;
@@ -2939,9 +2987,15 @@ static enum sfs_status plan_xattr_delta(reader *r, const uint8_t *row, const uin
                                         size_t length, xattr_delta *delta) {
     reference source;
     if (!decode_ref(row+280, &source) || source.type != INDEX) return SFS_CORRUPT;
-    unsigned height;
-    enum sfs_status e = index_height(r, source, MAP_EXTENT, UINT64_MAX, length, &height);
+    /* The last requested byte can be in a nonfinal leaf. Verify the
+     * authenticated tree bounds before reusing even an unchanged root. */
+    const uint8_t *root;
+    enum sfs_status e = root_page(r, &source, MAP_EXTENT, UINT64_MAX, length, &root);
     if (e) return e;
+    key first = page_min(root), last = page_max(root);
+    key zero_key = number_key(0), end_key = number_key(dense_count(length)-1);
+    if (keycmp(&first, &zero_key) || keycmp(&last, &end_key)) return SFS_CORRUPT;
+    unsigned height = page_level(root) + 1;
     uint8_t bytes[8 * CELL];
     unsigned count = 0;
     for (size_t at = 0; at < length;) {
@@ -3063,16 +3117,27 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
         if (e) goto failed;
     } else if (count) {
         uint64_t remaining; if (!add64(count, page_total, &remaining)) { e = SFS_LIMIT; goto failed; }
-        size_t consumed = 0; uint64_t raw_count = 0; uint8_t bytes[CELL];
-        for (; raw_count < count; ++raw_count) {
-            size_t chunk = length - consumed < CELL ? length - consumed : CELL;
-            memset(bytes, 0, CELL);
+        size_t consumed = 0;
+        uint64_t raw_count = 0;
+        while (raw_count < count) {
+            reference refs[RAW_RUN];
+            uint8_t bytes[RAW_RUN * CELL];
+            size_t nbytes = length - consumed < sizeof(bytes) ? length - consumed : sizeof(bytes);
+            unsigned run = (unsigned)dense_count(nbytes);
+            if (nbytes % CELL) memset(bytes + nbytes, 0, CELL - nbytes % CELL);
             if (read_value) {
-                if (read_value(context, consumed, bytes, chunk)) { e = SFS_INCOMPLETE; late = 1; goto failed; }
-            } else memcpy(bytes, (const uint8_t *)value + consumed, chunk);
-            reference raw; late = 1; r.phase = SFS_PHASE_RECORDS; e = append_cell(h, RAW, bytes, &raw, &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
-            memset(row, 0, sizeof(row)); put64(row, raw_count); encode_ref(row + 8, &raw); put16(row + 64, (unsigned)chunk);
-            e = prefix_feed(builder, 0, row, number_key(raw_count), number_key(raw_count), &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; } consumed += chunk;
+                memset(bytes, 0, nbytes);
+                for (size_t i = 0; i < nbytes; i += CELL) {
+                    size_t chunk = nbytes-i < CELL ? nbytes-i : CELL;
+                    if (read_value(context, consumed+i, bytes+i, chunk)) { e = SFS_INCOMPLETE; late = 1; goto failed; }
+                }
+            } else memcpy(bytes, (const uint8_t *)value + consumed, nbytes);
+            late = 1; r.phase = SFS_PHASE_RECORDS;
+            e = append_run(h, RAW, bytes, run, refs, &remaining, NULL);
+            if (!e) e = emit_extent_rows(builder, raw_count, refs, nbytes, &remaining);
+            if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
+            consumed += nbytes;
+            raw_count += run;
         }
         if (consumed != length || raw_count != count || remaining || builder->root.type != INDEX) { e = SFS_CORRUPT; goto failed; }
         for (unsigned i = 0; i < levels; ++i) if (builder->rows[i] || builder->emitted[i] != pages[i]) { e = SFS_CORRUPT; goto failed; }

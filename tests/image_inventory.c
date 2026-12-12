@@ -353,6 +353,36 @@ static void check_restore_failure(void) {
         assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
     }
 }
+static void check_global_admission(void) {
+    assert(!mkdir("admission", 0700) && !chdir("admission"));
+    assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
+    file_at(AT_FDCWD, "input/repo/z");
+    char source[PATH_MAX], destination[PATH_MAX];
+    struct stat s, d;
+    assert(realpath("input/repo", source) && realpath("owned", destination));
+    assert(!stat(source, &s) && !stat(destination, &d));
+    int calls = 0;
+    sfs_import_options options = {
+        .source=source, .destination=destination, .capacity=5 * CELL,
+        .source_identity={(uint64_t)s.st_dev, (uint64_t)s.st_ino},
+        .destination_identity={(uint64_t)d.st_dev, (uint64_t)d.st_ino},
+        .before_create=before_create, .context=&calls
+    };
+    sfs_import_report report;
+    sfs_native_import(&options, &report);
+    assert(calls == 1 && report.entries == 2 && report.creation.status == SFS_OK);
+    assert(report.reason && !strcmp(report.reason, "capacity") && report.original.status == SFS_LIMIT);
+    assert(report.original.phase == SFS_PHASE_ADMISSION && report.original.physical_end == 4 * CELL);
+    assert(!report.original.transaction_active && !report.import_committed && !report.candidate_complete);
+    assert(report.failed_record == NONE && !report.failure_path && !report.failure_path_error);
+    assert(report.close_attempted && report.close.status == SFS_OK && !report.cleanup_error);
+    sfs_image *h = NULL;
+    sfs_result r;
+    assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == 1);
+    sfs_entry entry;
+    assert(sfs_image_lookup(h, 0, 1, "repo", 4, &entry, &r) == SFS_NOT_FOUND);
+    assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
+}
 static void complete_import(void) {
     assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
     int fd = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
@@ -811,6 +841,7 @@ int main(int argc, char **argv) {
     check_runs();
     check_deep_reopen();
     check_restore_failure();
+    check_global_admission();
     complete_import();
     check_sorted_stream();
     check_fork();

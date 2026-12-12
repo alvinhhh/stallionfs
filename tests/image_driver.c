@@ -289,6 +289,10 @@ ssize_t sfs_test_pread(int fd, void *p, size_t n, off_t at) {
         append_readback.complete = append_readback.consumed == CELL;
     }
     if (result > 0 && is("flip_read") && reads == target) { ((unsigned char *)p)[0] ^= 1; hit++; }
+    if (result == 8 * CELL && is("damage_append") && records && !hit) {
+        ((unsigned char *)p)[8 * CELL - 1] ^= 1;
+        hit++;
+    }
     if (result > 0 && is("flip_group") && reads == 1) {
         assert(result == 8 * CELL);
         ((unsigned char *)p)[2 * CELL + 19] ^= 1; hit++;
@@ -339,6 +343,10 @@ ssize_t sfs_test_pwrite(int fd, const void *p, size_t n, off_t at) {
         hit++; errno = is("enospc") ? ENOSPC : EIO; return is("write_zero") ? 0 : -1;
     }
     if (is("record_error") && !slot) { hit++; errno = EIO; return -1; }
+    if (is("short_append") && !slot) {
+        if (!hit && n == 8 * CELL) { hit++; n = 3 * CELL + 17; }
+        else if (hit) { hit++; errno = ENOSPC; return -1; }
+    }
     if (is("slot_error") && slot && slots == target) { hit++; errno = EIO; return -1; }
     if (is("slot_torn") && slot && slots == target) {
         size_t part = n < 73 ? n : 73; raw_write(fd, p, part, at); hit++; errno = ENOSPC; return -1;
@@ -3872,7 +3880,50 @@ static void xattr_sparse_save(fixture *f) {
     for (unsigned i = 0; i < 2; i++) { unsigned char *slot = f->p + i * CELL; mapped_ref(slot + 48, mapping, cells); put64(slot + 104, end); put64(slot + 144, UINT64_C(268435456)); slot_hash(slot); raw_write(fd, slot, CELL, i * CELL); }
     assert(!close(fd)); printf("{\"case\":\"xattr-sparse-target-memo\",\"stored_cell_bytes\":%llu,\"logical_end\":%llu,\"filesystem_allocation_claim\":false}\n", (unsigned long long)(cells * CELL), (unsigned long long)end); fflush(stdout); free(mapping); free(f->p); f->p = NULL;
 }
+/* A complete second leaf lies beyond the declared size. A comparison
+ * ending at the last byte of leaf one cannot establish tree coverage. */
+static void xattr_hidden_leaf(void) {
+    fixture f = fixture_start();
+    f.minor = 5;
+    put32(f.p + 12, 5);
+    unsigned char zero_cell[CELL] = {0}, extents[64 * 72] = {0}, attr[352];
+    fixture_node data = append_cell(&f, 6, zero_cell);
+    for (unsigned i = 0; i < 64; ++i) {
+        unsigned char *row = extents + i * 72;
+        put64(row, i);
+        memcpy(row + 8, data.ref, 56);
+        put16(row + 64, CELL);
+    }
+    fixture_node extent = tree(&f, 3, extents, 64);
+    xattr_row(attr, 1, "tag", 3, 32 * CELL, extent.ref, 32);
+    fixture_node attrs = tree(&f, 5, attr, 1), none = {0};
+    fixture_node ns = xattr_space(&f, none, none, attrs, 2, 0);
+    finish_fixture(&f, ns, none);
+    assert(xattr_guard(f.p, f.p, f.n));
+    size_t end = f.n;
+    fixture_save(&f);
+    unsigned char *value = calloc(32, CELL);
+    assert(value);
+    for (unsigned change = 0; change < 2; ++change) {
+        sfs_image *h;
+        sfs_result r;
+        reset("", 0);
+        open_image(&h);
+        OK(sfs_image_begin(h, &r));
+        value[0] = change;
+        reset("", 0);
+        assert(sfs_image_set_xattr(h, 1, "tag", 3, value, 32 * CELL, &r) == SFS_CORRUPT);
+        assert(r.poisoned && !r.transaction_active && r.generation == 1 && r.physical_end == end);
+        image_unwritten();
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        close_image(h);
+    }
+    free(value);
+    retain(2599);
+}
+
 static void xattr_verify(void) {
+    xattr_hidden_leaf();
     fixture f = xattr_fixture(3, 0, 2); size_t n = f.n; unsigned char *baseline = malloc(n); assert(baseline); memcpy(baseline, f.p, n); assert(xattr_guard(f.p, baseline, n)); fixture_save(&f);
     sfs_image *h; sfs_result r; sfs_recovery recovery; reset("", 0); open_image(&h); symlink_full(h); close_image(h); retain(2500);
     const char *cases[] = {"owner-zero", "owner-range", "owner-missing", "wrong-map", "name-nul", "row-padding", "length-count", "empty-extent", "nonempty-null", "hole", "extra", "short-visible", "raw-suffix", "raw-digest", "namespace-padding", "wrong-raw-domain"};
@@ -4830,7 +4881,9 @@ static void range_reads(void) {
     OK(sfs_image_begin(h, &r));
     OK(sfs_image_add_metadata(h, 1, "compact", 7, SFS_FILE, &mode, &id, &r));
     for (size_t i = 0; i < 16 * CELL; ++i) expected[i] = (unsigned char)(i / CELL + 1);
+    reset("", 0);
     OK(sfs_image_write(h, id, 0, expected, 16 * CELL, &r));
+    assert(records == 2 && image_append_bytes == 16 * CELL && raw_hashes == 32);
     OK(sfs_image_commit(h, &r));
     clock_calls = 0;
     for (unsigned pass = 0; pass < 2; ++pass) {
@@ -4851,6 +4904,25 @@ static void range_reads(void) {
         reset("", 0);
         close_image(h);
         open_image(&h);
+    }
+    /* No reference from a damaged group or partial physical append can be
+     * published. The second attempt starts after the first retained tail. */
+    for (unsigned short_write = 0; short_write < 2; ++short_write) {
+        OK(sfs_image_begin(h, &r));
+        uint64_t before = r.physical_end, generation = r.generation;
+        reset(short_write ? "short_append" : "damage_append", 0);
+        enum sfs_status status = sfs_image_write(h, id, 16 * CELL, expected, 16 * CELL, &r);
+        assert(status == (short_write ? SFS_IO : SFS_CORRUPT));
+        assert(hit == (short_write ? 2 : 1) && r.poisoned && !r.transaction_active);
+        assert(r.phase == SFS_PHASE_RECORDS && r.generation == generation);
+        assert(!slots && !fulls && r.physical_end == before + (short_write ? 3 * CELL + 17 : 8 * CELL));
+        if (short_write) assert(r.system_errno == ENOSPC);
+        assert(sfs_image_commit(h, &r) == SFS_POISONED);
+        reset("", 0);
+        close_image(h);
+        open_image(&h);
+        OK(sfs_image_read(h, 0, id, 0, got, 16 * CELL + 1, &count, &r));
+        assert(count == 16 * CELL && !memcmp(got, expected, count) && r.generation == generation);
     }
     close_image(h);
     free(expected); free(got);
