@@ -99,7 +99,8 @@ static void *xattr_allocation;
 static copyfile_callback_t xattr_callback;
 static const unsigned char xattr_pattern[] = {0x00, 0xff, 0x80, 0x41};
 enum fork_fault { FORK_EQUAL, FORK_CORRUPT, FORK_READ_ERROR, FORK_SHORT, FORK_ZERO,
-                  FORK_ALLOC_ERROR, FORK_QUERY_ERROR, FORK_GROW, FORK_SHRINK, FORK_CANCEL, FORK_OVERSIZE };
+                  FORK_ALLOC_ERROR, FORK_QUERY_ERROR, FORK_GROW, FORK_SHRINK, FORK_CANCEL, FORK_OVERSIZE,
+                  FORK_MODELED_EMPTY };
 static const struct fork_case {
     const char *name;
     size_t size;
@@ -110,6 +111,7 @@ static const struct fork_case {
 } fork_cases[] = {
     {"empty", 0, FORK_EQUAL, 0, 0, 0},
     {"one", 1, FORK_EQUAL, 0, 0, 0},
+    {"modeled-zero-length", 1, FORK_MODELED_EMPTY, 0, 0, 0},
     {"inline-boundary", 256, FORK_EQUAL, 0, 0, 0},
     {"heap-boundary", 257, FORK_EQUAL, 0, 0, 0},
     {"full-chunk", 65536, FORK_EQUAL, 0, 0, 0},
@@ -134,6 +136,7 @@ static const struct fork_case {
 static const struct fork_case *fork_case;
 static int fork_ready, fork_input, fork_output, fork_mutations;
 static unsigned fork_reads, fork_queries, fork_allocations, fork_frees, fork_allocation_errors;
+static unsigned fork_source_queries, fork_destination_queries, fork_buffer_attempts;
 static uint64_t fork_source_bytes, fork_destination_bytes;
 static void *fork_allocation;
 static unsigned char fork_byte(size_t offset) {
@@ -145,6 +148,13 @@ static ssize_t fork_read(int fd, void *value, size_t size, uint32_t position, in
     if (!value) {
         assert(size == 0 && position == 0);
         fork_queries++;
+        if (fork_case->action == FORK_MODELED_EMPTY) {
+            assert(fork_queries <= 4);
+            if (fd == fork_input) fork_source_queries++;
+            else fork_destination_queries++;
+            if (fork_queries == 2) assert(fork_source_queries == 1 && fork_destination_queries == 1);
+            return 0;
+        }
         if (fork_case->action == FORK_OVERSIZE) return (ssize_t)((uint64_t)UINT32_MAX + 2);
         if (fork_queries == fork_case->call) {
             if (fork_case->action == FORK_QUERY_ERROR) {
@@ -189,6 +199,9 @@ void *stallion_test_malloc(size_t size) {
     if (value_buffer && xattr_case->action == XATTR_ALLOC_ERROR) {
         xattr_allocation_errors++; errno = ENOMEM; return NULL;
     }
+    /* Count allocation attempts between the modeled queries independently of fixture size. */
+    if (fork_case && fork_ready && fork_case->action == FORK_MODELED_EMPTY &&
+        fork_queries > 0 && fork_queries < 4) fork_buffer_attempts++;
     size_t fork_capacity = fork_case && fork_case->size < 65536 ? fork_case->size : 65536;
     int fork_buffer = fork_case && fork_ready && fork_queries == 2 && fork_reads == 0 &&
         fork_case->size > 256 && size == fork_capacity * 2;
@@ -1292,6 +1305,8 @@ static void fork_value_cases(const char *base, int automatic) {
     unsigned completed_cases = 0, unavailable = 0;
     for (size_t index = 0; index < sizeof(fork_cases) / sizeof(*fork_cases); index++) {
         fork_case = &fork_cases[index];
+        int modeled = fork_case->action == FORK_MODELED_EMPTY;
+        if (modeled && !automatic) continue;
         char root[PATH_MAX], input[PATH_MAX], output[PATH_MAX], error_path[PATH_MAX];
         assert(snprintf(root, sizeof(root), "%s/resource-fork-%s%s", base, automatic ? "auto-" : "", fork_case->name) < (int)sizeof(root));
         assert(mkdir(root, 0700) == 0);
@@ -1332,6 +1347,7 @@ static void fork_value_cases(const char *base, int automatic) {
         atomic_store(&copy_calls, 0); atomic_store(&starts, 0); atomic_store(&cancelled, 0);
         fork_ready = fork_mutations = 0;
         fork_reads = fork_queries = fork_allocations = fork_frees = fork_allocation_errors = 0;
+        fork_source_queries = fork_destination_queries = fork_buffer_attempts = 0;
         fork_source_bytes = fork_destination_bytes = 0; fork_allocation = NULL;
         xattr_starts = xattr_finishes = 0;
         auto_testing = automatic; auto_source_identity = original; auto_acl_pending = 0; auto_source_acl = NULL;
@@ -1353,6 +1369,7 @@ static void fork_value_cases(const char *base, int automatic) {
         assert(fstat(input_fd, &after) == 0 && fstat(output_fd, &copied) == 0);
         fork_source_unchanged(&original, &after);
         assert(original.st_dev != copied.st_dev || original.st_ino != copied.st_ino);
+        if (modeled) assert(fork_listed(input_fd) && fork_listed(output_fd));
         assert(fgetxattr(input_fd, "com.apple.ResourceFork", NULL, 0, 0, 0) == (ssize_t)fork_case->size);
         assert(fgetxattr(output_fd, "com.apple.ResourceFork", NULL, 0, 0, 0) == (ssize_t)fork_case->size);
         assert(fgetxattr(input_fd, "com.apple.ResourceFork", source_value, fork_case->size, 0, 0) == (ssize_t)fork_case->size);
@@ -1382,6 +1399,14 @@ static void fork_value_cases(const char *base, int automatic) {
                     fork_case->name, auto_clones, auto_successes, auto_metadata, auto_data, auto_reopens,
                     auto_rf_starts, auto_rf_finishes, joined, created, auto_cancel_observed);
         assert(fork_mutations == (fork_case->action == FORK_CORRUPT));
+        if (modeled) {
+            assert(fork_queries == 4 && fork_source_queries == 2 && fork_destination_queries == 2);
+            assert(fork_reads == 0 && fork_source_bytes == 0 && fork_destination_bytes == 0);
+            assert(fork_buffer_attempts == 0);
+            printf("PASS ResourceFork auto modeled-zero-length: source_queries=%u destination_queries=%u reads=%u buffer_allocation_attempts=%u\n",
+                   fork_source_queries, fork_destination_queries, fork_reads, fork_buffer_attempts);
+            continue;
+        }
         unsigned chunks = (unsigned)((fork_case->size + 65535) / 65536);
         if (fork_case->action == FORK_OVERSIZE) {
             assert(fork_reads == 0 && fork_queries == 2 && fork_allocations == 0);
