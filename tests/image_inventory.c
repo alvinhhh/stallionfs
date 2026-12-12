@@ -77,9 +77,9 @@ static enum sfs_status fault_alias_load(sfs_image *h, uint64_t count, const sfs_
     wrapped.entry = fault_alias_entry;
     return sfs_image_load_sorted(h, count, &wrapped, out);
 }
-static int no_pool;
+static size_t pool_limit = SIZE_MAX;
 static void *inventory_malloc(size_t n) {
-    if (no_pool) { errno = ENOMEM; return NULL; }
+    if (n > pool_limit) { errno = ENOMEM; return NULL; }
     return malloc(n);
 }
 #define malloc inventory_malloc
@@ -170,10 +170,16 @@ static void check_runs(void) {
         }
         if (n <= POOL_NAMES) assert(!c.directory_scratch);
         else assert(c.directory_scratch == 2 * n * sizeof(raw_name));
-        if (n == NAME_PAGE + 1) {
-            assert(list.packed);
-            free(c.pool); c.pool = NULL; no_pool = 1;
+        if (n <= NAME_PAGE) assert(!c.pool_bytes);
+        if (n == NAME_PAGE + 1 || n == 4*NAME_PAGE + 5) {
+            assert(list.packed && c.pool_bytes == (n == NAME_PAGE + 1 ? 4096 : 8192));
+            /* Fail the initial allocation, then a later growth with hundreds
+             * of names already packed. Both must spill without a second scan. */
+            free(c.pool); c.pool = NULL; c.pool_bytes = 0;
+            pool_limit = n == NAME_PAGE + 1 ? 0 : 4096;
+            visits = 0;
             assert(!list_directory(&c, fd, &list) && list.count == n && !list.packed);
+            assert(c.pool_bytes == pool_limit && visits == n);
             memset(name, 0, sizeof(name));
             for (unsigned j = 0; j < n; ++j) {
                 char expected[16];
@@ -181,7 +187,7 @@ static void check_runs(void) {
                 assert(!listed_name(&c, &list, j, name) && !strcmp(name, expected));
             }
             assert(c.directory_scratch == 2 * n * sizeof(raw_name));
-            c.directory_scratch = 0; no_pool = 0;
+            c.directory_scratch = 0; pool_limit = SIZE_MAX;
         }
     }
     visits = 0; fault_at = NAME_PAGE + 7;
@@ -200,14 +206,14 @@ static void check_runs(void) {
     opts.cancelled = NULL;
     report = (sfs_import_report){0};
     c.directory_scratch = 0;
-    unsigned limit = sizeof(c.pool->text) / sizeof(raw_name);
+    unsigned limit = POOL_BYTES / sizeof(raw_name);
     for (unsigned j = 0; j <= limit; ++j) {
         raw_name name;
         assert(snprintf(name, sizeof(name), "%0255u", j) == 255);
         file_at(fd, name);
         if (j + 1 < limit) continue;
         assert(!list_directory(&c, fd, &list) && list.count == j+1);
-        assert((list.packed != NULL) == (j+1 == limit));
+        assert(list.packed == (j+1 == limit) && c.pool_bytes == POOL_BYTES);
         memset(name, 0, sizeof(name));
         for (unsigned k = 0; k <= j; ++k) {
             raw_name expected;

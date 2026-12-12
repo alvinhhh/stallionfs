@@ -21,13 +21,13 @@ CANDIDATE = HERE.parents[1]
 BASE = 'a708e110d6163b12bc7786b3af5092a1b71c91bb'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'browse', 'random', 'sequential', 'sparse', 'export', 'initialize', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'mixed', 'wide', 'linked', 'sparse_import', 'resource_fork', 'tags', 'vendored', 'allocated')
+IMPORT_CASES = ('checkout', 'mixed', 'wide', 'boundary', 'linked', 'sparse_import', 'resource_fork', 'tags', 'vendored', 'allocated')
 FORK_CASES = ('fork_resave', 'fork_edit', 'fork_tail', 'fork_replace')
 MUTATIONS = frozenset(('export', 'initialize', 'resave', 'update', *FORK_CASES))
 
 
 SUITES = {
-    'workspace': ('checkout', 'mixed', 'linked', 'wide'), 'sparse': ('sparse_import',),
+    'workspace': ('checkout', 'mixed', 'linked', 'wide', 'boundary'), 'sparse': ('sparse_import',),
     'storage': ('vendored', 'allocated'), 'image': CASES, 'resource': ('resource_fork', 'tags'),
     'attributes': FORK_CASES, 'all': (*CASES, *FORK_CASES, *IMPORT_CASES),
 }
@@ -341,6 +341,11 @@ def workspace(executable, directory, case, reference, database):
     elif case == 'sparse_import':
         expected = 3
         geometry = sparse_fixture(source, database)
+    elif case == 'boundary':
+        # Just beyond the first page. Isolate indexing from payload costs.
+        expected = 258
+        for i in range(257):
+            (source / f'x-{i:04d}').touch()
     else:
         # A flat cache of small, independently named objects in insertion order.
         expected = 2049
@@ -390,7 +395,7 @@ def work_bounds(case, reference, candidate, corpus):
             limits.update(growth=8 * 4096, write_bytes=9 * 4096)
     elif case in IMPORT_CASES:
         # Each source pass enumerates each name and both dot entries per directory.
-        directories = {'wide': 1, 'resource_fork': 1, 'tags': 1, 'sparse_import': 1, 'allocated': 1,
+        directories = {'wide': 1, 'boundary': 1, 'resource_fork': 1, 'tags': 1, 'sparse_import': 1, 'allocated': 1,
                        'vendored': 65, 'linked': 65}.get(case, corpus['entries'] - corpus['files'] + 1)
         count = candidate['units'] - 1 + 2 * directories
         if (candidate['inventory_dirents'], candidate['directory_entries']) != (count, 3 * count):
@@ -398,7 +403,10 @@ def work_bounds(case, reference, candidate, corpus):
         limits['scratch_bytes'] = reference['scratch_bytes']
         limits['import_heap_peak'] = reference['import_heap_peak']
         if case == 'wide':
-            limits['import_heap_peak'] = min(limits['import_heap_peak'], 288 * 1024)
+            limits['import_heap_peak'] = min(limits['import_heap_peak'], 256 * 1024)
+        elif case == 'boundary':
+            # A 4 KiB name pool overlaps 256 + 512 identity slots of 16 bytes.
+            limits['import_heap_peak'] = min(limits['import_heap_peak'], 16 * 1024)
         divisor = {'checkout': 2, 'mixed': 2, 'wide': 6, 'vendored': 10, 'allocated': 12}.get(case)
         if divisor:
             limits['growth'] //= divisor
@@ -450,7 +458,7 @@ def check_row(name, row, corpus):
     units = {
         'tree': 20 * entries, 'browse': 20 * (entries + 3), 'random': 8192 * 4096,
         'sequential': 8 * db, 'sparse': 4 * (64 << 20), 'initialize': (32 << 20) + 29,
-        'checkout': entries + 1, 'mixed': entries + 4, 'wide': 2049, 'linked': 385,
+        'checkout': entries + 1, 'mixed': entries + 4, 'wide': 2049, 'boundary': 258, 'linked': 385,
         'vendored': 385, 'allocated': 2, 'resource_fork': 2, 'tags': 9, 'sparse_import': 3,
         **dict.fromkeys(FORK_CASES, (1 << 20) - 23),
     }.get(name, db)
@@ -491,7 +499,7 @@ def check_series(name, samples, summary):
         return
     floor = 10 if name == 'sparse_import' else 1.5 if name in (
         'tree', 'browse', 'random', 'sequential', 'sparse', 'resave', 'update', 'verify',
-        'checkout', 'mixed', 'wide', 'linked', 'allocated', 'vendored') else 0.67
+        'checkout', 'mixed', 'wide', 'boundary', 'linked', 'allocated', 'vendored') else 0.67
     for metric in ('wall_ns', 'cpu_us'):
         misses = sum(p['reference'][metric] < floor * p['candidate'][metric] for p in samples)
         if 10 * misses >= 9 * len(samples) and summary[metric]['median_ratio'] < floor:

@@ -48,7 +48,8 @@ typedef struct {
     uint64_t unique;
     int has_attributes;
     record source_root;
-    struct name_pool *pool;
+    char *pool;
+    size_t pool_bytes;
     sfs_image *image;
 } importer;
 
@@ -550,16 +551,14 @@ static int capture_ranges(importer *c,int fd,record *r) {
 /* Use one 64 KiB page for small directories. A bounded, optional pool
  * packs common wider directories by actual name length. If either bound
  * is reached, continue the same scan using sorted runs on scratch disk. */
-enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4, POOL_NAMES = 4096 };
-struct name_pool {
-    char *items[POOL_NAMES];
-    char text[160 * 1024];
-};
+enum { NAME_PAGE = 256, INPUT_RUN = NAME_PAGE / 4, POOL_NAMES = 4096, POOL_BYTES = 160 * 1024 };
 typedef char raw_name[256];
 typedef struct {
-    raw_name names[NAME_PAGE];
+    /* Build the pointer index only after the directory fits in the pool.
+     * Until then the page is available for an allocation-free spill. */
+    union { raw_name names[NAME_PAGE]; char *items[POOL_NAMES]; };
     uint64_t count, source;
-    struct name_pool *packed;
+    int packed;
     size_t used;
 } directory_names;
 typedef struct { uint64_t at, end; unsigned next, used; raw_name *buffer; } name_run;
@@ -618,28 +617,47 @@ static int push_name(importer *c,directory_names *list,uint64_t index,const char
     memcpy(list->names[slot],name,strlen(name));
     return 0;
 }
-static void pack_name(directory_names *list,unsigned slot,const char *name,size_t bytes) {
-    char *dest=list->packed->text+list->used;
-    memcpy(dest,name,bytes);
-    list->packed->items[slot]=dest;
-    list->used+=bytes;
+/* The text is contiguous and remains in enumeration order until sorting.
+ * Keep the old allocation intact if growth fails so every name can spill.
+ * Above 64 KiB grow directly to the bound, limiting overlap to 224 KiB. */
+static int name_space(importer *c,size_t keep,size_t need) {
+    if (need<=c->pool_bytes) return 1;
+    size_t capacity=4096;
+    while (capacity<need && capacity<65536) capacity*=2;
+    if (capacity<need) capacity=POOL_BYTES;
+    char *pool=malloc(capacity);
+    if (!pool) return 0;
+    if (keep) memcpy(pool,c->pool,keep);
+    free(c->pool);
+    c->pool=pool;
+    c->pool_bytes=capacity;
+    return 1;
 }
 static int remember_name(importer *c,directory_names *list,const char *name,size_t bytes) {
-    if (list->count==NAME_PAGE) {
-        if (!c->pool) c->pool=malloc(sizeof(*c->pool));
-        list->packed=c->pool;
-        /* Even 256 maximum-length names fit inside the text pool. */
-        if (list->packed) for (unsigned i=0;i<NAME_PAGE;++i)
-            pack_name(list,i,list->names[i],strlen(list->names[i])+1);
+    if (list->count<NAME_PAGE) {
+        list->used+=bytes;
+    } else if (list->count==NAME_PAGE && name_space(c,0,list->used+bytes)) {
+        char *p=c->pool;
+        for (unsigned i=0;i<NAME_PAGE;++i) {
+            size_t n=strlen(list->names[i])+1;
+            memcpy(p,list->names[i],n);
+            p+=n;
+        }
+        list->packed=1;
     }
     if (list->packed) {
-        if (list->count<POOL_NAMES && bytes<=sizeof(list->packed->text)-list->used) {
-            pack_name(list,(unsigned)list->count,name,bytes);
+        if (list->count<POOL_NAMES && bytes<=POOL_BYTES-list->used &&
+            name_space(c,list->used,list->used+bytes)) {
+            memcpy(c->pool+list->used,name,bytes);
+            list->used+=bytes;
             return 0;
         }
-        for (unsigned i=0;i<list->count;++i)
-            if (push_name(c,list,i,list->packed->items[i])) return -1;
-        list->packed=NULL;
+        const char *p=c->pool;
+        for (unsigned i=0;i<list->count;++i) {
+            if (push_name(c,list,i,p)) return -1;
+            p+=strlen(p)+1;
+        }
+        list->packed=0;
     }
     return push_name(c,list,list->count,name);
 }
@@ -649,7 +667,7 @@ static int list_directory(importer *c,int fd,directory_names *list) {
     DIR *dir=fdopendir(duplicate);
     if (!dir) { int error=errno; close_fd(c,duplicate); return fail(c,"io",error); }
     list->count=list->source=list->used=0;
-    list->packed=NULL;
+    list->packed=0;
     for (;;) {
         if (poll(c)) break;
         errno=0;
@@ -669,7 +687,12 @@ static int list_directory(importer *c,int fd,directory_names *list) {
     }
     if (c->report->reason) return -1;
     if (list->packed) {
-        qsort(list->packed->items,(size_t)list->count,sizeof(char *),packed_order);
+        char *p=c->pool;
+        for (size_t i=0;i<list->count;++i) {
+            list->items[i]=p;
+            p+=strlen(p)+1;
+        }
+        qsort(list->items,(size_t)list->count,sizeof(char *),packed_order);
         return 0;
     }
     unsigned used=list->count ? (unsigned)((list->count-1)%NAME_PAGE)+1 : 0;
@@ -685,7 +708,7 @@ static int listed_name(importer *c,directory_names *list,uint64_t at,raw_name pr
         uint64_t left=list->count-at;
         if (name_io(c,list->names,left<NAME_PAGE ? (unsigned)left : NAME_PAGE,list->source+at,0)) return -1;
     }
-    const char *name=list->packed ? list->packed->items[at] : list->names[at%NAME_PAGE];
+    const char *name=list->packed ? list->items[at] : list->names[at%NAME_PAGE];
     size_t length=strnlen(name,sizeof(raw_name));
     if (!length || length==sizeof(raw_name) || strchr(name,'/') ||
         !strcmp(name,".") || !strcmp(name,"..") || strcmp(name,previous)<=0)

@@ -788,8 +788,9 @@ create fresh tokens. Appended cells, even uncommitted ones, are never modified.
 One file-write batch retains its inode row and extent overlay across caller
 chunks while its edited numeric block span remains at most 256. Changing inode,
 exceeding that span, another mutating operation, or commit seals the batch.
-Sealing writes only reachable changed extent pages in child-before-parent order,
-the one existing inode path, and one namespace. It does not publish a slot.
+Sealing writes reachable changed extent pages in child-before-parent order.
+A linked file also needs its inode path and a namespace. A detached pin
+keeps the updated descriptor in memory. Sealing does not publish a slot.
 
 Each existing cell covered by a write is read and authenticated, including a
 full-cell overwrite. Outside the pending batch's edited span, a multi-cell
@@ -861,15 +862,29 @@ reads the entire run back, and verifies every cell's individual digest
 before accepting its references. A partial append can consume space in the
 uncommitted tail. It cannot publish any prefix of a failed write.
 
-Let E be actual EOF including tails, K the tentative batch's exact changed extent
-pages and Hi the checked inode height. A same-batch write of c changed cells reserves
-`c + K + Hi + 1 namespace + 1 final root` cells beyond aligned E. Existing pending
-liability is replaced, not added twice. On a batch transition, add the old batch's
-exact seal cost and reserve the new call using `c*(3Hplus+3)` extent pages, where
-`Hplus=min(16,max(1,checked extent height+1))`. The actual new shape/count must fit
-that allowance. Metadata edits use their checked heights and known key edits;
-input and height checks occur before a required old-batch seal. Publication space
-is reserved once and cannot be consumed by earlier appends.
+Admission counts cells beyond the aligned physical EOF, including any
+uncommitted tail. The following terms distinguish mappings from storage.
+
+* C counts changed logical cells. D counts the new RAW cells required
+  after grouping equal payloads and reusing a verified preceding cell.
+  Sixteen identical changed blocks in one 0.6 call can have C = 16 and
+  D = 1, or D = 0 when continuing a matching run.
+* K is the exact number of dirty extent pages in the tentative batch.
+* P is the publication cost. A linked file requires `Hi + 2` cells for its
+  checked inode path, namespace and final commit root. A detached pin
+  requires only the final root, so P = 1.
+* L is the exact cost to seal an older batch, excluding the final root.
+  It includes dirty extent pages and, for a linked file, its inode path
+  and namespace. L = 0 when no older batch is pending.
+
+A new or continuing batch reserves `D + K + P`. This replaces the previous
+reservation for the same batch. On a transition, reserve
+`L + D + C × (3 × Hplus + 3) + P` before sealing the older batch, where
+`Hplus = min(16, max(1, checked extent height + 1))`. The actual new extent
+shape must fit this bound. The final check uses the exact page count.
+Metadata edits use checked heights and known key edits. Input and height
+checks precede any required old-batch seal. Earlier appends cannot use the
+space reserved for publication.
 
 For single edits, admission/cap `SFS_LIMIT` returns admission phase with errno
 0, discards the whole staged transaction, and appends nothing for the rejected
@@ -901,10 +916,11 @@ that prefix in a second pass, without retaining a row list. An existing partial
 boundary gets a newly verified raw copy with a zero tail. For R retained rows,
 page counts are `n0=ceil(R/48)`, then `ni=ceil(n(i-1)/48)` through 1. Each level's
 known input is divided into nearly equal groups, first remainder groups larger.
-One page buffer per level streams finalized child references upward. Reservation
-is exactly the sum of those pages, Hi, namespace, final root and the optional
-boundary raw cell, plus an old batch's seal liability. Zero truncate and growth
-need only Hi, namespace and final root, plus that old liability. No shrink returns
+One page buffer per level streams finalized child references upward.
+Shrink reserves `L + P` plus the sum of those pages and one RAW cell if
+the partial boundary is mapped. A truncate to zero or growth needs only
+`L + P`. A request for the current size seals any pending batch and
+reserves `L + 1`. P retains the detached-pin rule above. No shrink returns
 physical capacity. A tiny shrink of a large file still scans and copies its
 retained metadata; this is an explicit cost of the bounded rebuild algorithm.
 
@@ -1094,13 +1110,17 @@ and fresh timestamps. Source-root attributes belong to `/repo`.
 The importer uses descriptor-relative nofollow traversal and retained sequential
 scratch inventory. Each directory's children occupy one sorted interval in that
 inventory. Capture and both comparisons each enumerate the host directory once.
-The importer sorts up to 256 names in a 64 KiB page. A shared, optional
-192 KiB pool can hold up to 4,096 names and 160 KiB of actual name bytes
-including terminators. If either bound is exceeded or the allocation fails,
-the same enumeration continues with external merges in the private name
-scratch file, with two 256-byte slots per name at peak. The two comparisons
-match each ordered name, identity and image inode, including aliases. A link
-component is looked up within its recorded parent's interval.
+The importer sorts up to 256 names in a 64 KiB page. Wider directories
+share a reusable text buffer sized by actual name bytes including terminators.
+It starts at 4 KiB, doubles up to 64 KiB and then grows to 160 KiB.
+Growth keeps the previous allocation until the copy succeeds, so up to
+224 KiB of name text can be allocated temporarily. When all names fit,
+the page becomes a sorting index for up to 4,096 names. If either bound is
+exceeded or an allocation fails, the same enumeration continues with
+external merges in the private name scratch file, with two 256-byte slots
+per name at peak. Both comparisons match each ordered name, identity and
+image inode, including aliases. A link component is looked up within its
+recorded parent's interval.
 
 The source is confined to one device. The importer checks that device on
 every identity lookup and stores the complete inode number in a 16-byte
