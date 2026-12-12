@@ -2723,11 +2723,14 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     uint64_t next_high = overlay && h->batch->high > dirty_high ? h->batch->high : dirty_high;
     int rollover = h->batch && (!same || next_high - next_low >= 256);
     unsigned hi = 0; if (!target.detached) e = index_height(&r, h->staged.ns.inodes, MAP_INODE, h->staged.ns.next_inode, h->staged.ns.name_count, &hi); if (e) goto failed;
+    /* A detached pin lives in memory. It needs the commit root but
+     * neither a namespace cell nor an inode path at batch close. */
+    uint64_t publish = target.detached ? 1 : hi + 2;
     if (rollover) {
         unsigned he; if (overlay) { e = tree_root(&ext); if (e) goto failed; he = page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1; }
         else { e = index_height(&r, n.extent, MAP_EXTENT, UINT64_MAX, n.e.size, &he); if (e) goto failed; }
         if (he < MAX_HEIGHT) he++; uint64_t old; e = batch_cost(&r, &old); if (e) goto failed;
-        uint64_t required = old + changes + (uint64_t)changes * (3u * he + 3u) + hi + 2;
+        uint64_t required = old + changes + (uint64_t)changes * (3u * he + 3u) + publish;
         if (!reserve_cells(h, required)) { e = SFS_LIMIT; goto failed; }
         transition_bound = (uint64_t)changes * (3u * he + 3u);
         if (!a) { a = arena_new(h, h->token + 1); if (!a) { e = SFS_NOMEM; goto failed; } ext = make_tree(a, &r, n.extent, MAP_EXTENT, id, UINT64_MAX, n.e.size); }
@@ -2753,7 +2756,7 @@ static enum sfs_status write_target(sfs_image *h, mutation_target target, uint64
     ext.eof = new_size;
     if (ext.root >= 0) { e = prune_clean(&ext, (unsigned)ext.root); if (e) goto failed; }
     if (transition_height && (page_level(owned_page(&ext, (unsigned)ext.root)->bytes) + 1 != transition_height || pending_cells(&ext) > transition_bound)) { e = SFS_CORRUPT; goto failed; }
-    if (!reserve_cells(h, changes + pending_cells(&ext) + hi + 2)) { e = SFS_LIMIT; goto failed; }
+    if (!reserve_cells(h, changes + pending_cells(&ext) + publish)) { e = SFS_LIMIT; goto failed; }
     uint64_t remaining = changes; r.phase = SFS_PHASE_RECORDS;
     for (unsigned j = 0; j < changes;) {
         unsigned i = changed[j], run = 1;

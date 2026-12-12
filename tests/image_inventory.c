@@ -644,7 +644,14 @@ static void check_sorted_links(void) {
             assert(sfs_image_commit(h, &r) == SFS_OK);
             assert(sfs_image_stat_metadata(h, 0, 2, &m, &r) == SFS_OK && m.link_count == ALIAS_COUNT);
             assert(m.entry.parent == 3 && m.entry.name_length == 4 && !memcmp(m.entry.name, "k000", 4));
-            assert(sfs_image_verify(h, &budget, &r) == SFS_OK && r.coverage == SFS_COVERAGE_FULL_REACHABLE);
+            /* Removing the first name appends new paths. The auxiliary
+             * table must cover the larger physical file, including its tail. */
+            uint64_t end = r.physical_end;
+            assert(sfs_image_verify(h, &budget, &r) == SFS_INCOMPLETE);
+            assert(r.incomplete_reason == SFS_INCOMPLETE_AUX_LENGTH && !r.poisoned);
+            budget = sfs_import_default_budget(end, ALIAS_COUNT+1, ALIAS_COUNT, &saturated);
+            assert(!saturated && sfs_image_verify(h, &budget, &r) == SFS_OK);
+            assert(r.coverage == SFS_COVERAGE_FULL_REACHABLE);
         }
         assert(sfs_image_close(h, &r) == SFS_OK);
     }

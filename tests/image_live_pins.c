@@ -270,7 +270,34 @@ static void abort_capacity_and_faults(void) {
     bytes(h, pin, "old", 3); OK(sfs_image_abort(h, &receipt)); bytes(h, pin, "old", 3);
     uint64_t physical = h->eof; OK(sfs_image_begin(h, &receipt)); sfs_image_diagnostic_capacity(h, physical + CELL);
     assert(sfs_image_pin_write(h, pin, 0, "new", 3, &receipt) == SFS_LIMIT && receipt.limit_reason == SFS_LIMIT_APPEND_CAPACITY);
-    assert(!receipt.transaction_active && h->eof == physical); sfs_image_diagnostic_capacity(h, 0); bytes(h, pin, "old", 3);
+    assert(!receipt.transaction_active && h->eof == physical);
+    bytes(h, pin, "old", 3);
+    uint64_t generation = h->current.generation;
+    OK(sfs_image_begin(h, &receipt));
+    OK(sfs_image_pin_write(h, pin, 0, "old", 3, &receipt));
+    assert(h->eof == physical);
+    commit(h);
+    assert(receipt.generation == generation + 1 && receipt.physical_end == physical + CELL);
+    sfs_image_diagnostic_capacity(h, 0);
+    bytes(h, pin, "old", 3);
+    verify(h);
+    OK(sfs_image_close(h, &receipt));
+    /* Switching between two timestamp-only detached batches has the same
+     * single-cell liability, including the prior batch's flush. */
+    h = fresh(6, name, 4);
+    pin = detached(h, "first", &id);
+    sfs_pin second = detached(h, "second", &id);
+    physical = h->eof;
+    sfs_image_diagnostic_capacity(h, physical + CELL);
+    OK(sfs_image_begin(h, &receipt));
+    OK(sfs_image_pin_write(h, pin, 0, "old", 3, &receipt));
+    OK(sfs_image_pin_write(h, second, 0, "old", 3, &receipt));
+    assert(h->eof == physical);
+    commit(h);
+    assert(receipt.physical_end == physical + CELL);
+    sfs_image_diagnostic_capacity(h, 0);
+    bytes(h, pin, "old", 3);
+    bytes(h, second, "old", 3);
     OK(sfs_image_close(h, &receipt));
     h = fresh(6, name, 4); pin = detached(h, "large", &id); uint64_t charged = h->pins->bytes;
     OK(sfs_image_begin(h, &receipt)); OK(sfs_image_pin_resize(h, pin, SFS_FILE_MAX, &receipt)); commit(h);

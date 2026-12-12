@@ -798,7 +798,10 @@ zeros into a hole still creates
 allocated data. A write that extends a cell's visible interval also goes through
 the ordinary edit path. A nonempty, entirely matching write updates the inode's
 modification and change times on metadata formats without widening the pending
-extent span. It follows the same commit, abort and snapshot rules.
+extent span. It follows the same commit, abort and snapshot rules. An
+unlinked file held by a live pin has no namespace or inode path to publish.
+With no other pending writes, a timestamp-only update to that file requires
+just one append cell for the commit root.
 
 Two arenas are allocated lazily, each bounded by 5 MiB including at most 1024
 page bodies and bounded merge/path bookkeeping. A same-batch call clones only
