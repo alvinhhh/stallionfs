@@ -1207,9 +1207,28 @@ class PopulatedUpgrade(Upgrade):
                 hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() else None)
                 for path in (root, *root.rglob('*'))}
 
-    def snapshot_store(self):
-        return {str(p.relative_to(self.store)):(p.stat().st_mode,p.stat().st_ino,p.stat().st_mtime_ns,
-            hashlib.sha256(p.read_bytes()).hexdigest() if p.is_file() else None) for p in self.store.rglob('*')}
+    def test_store_snapshot_detects_descendant_ctime_change(self):
+        from types import SimpleNamespace
+
+        payload = self.store/'workspaces'/'payload.txt'
+        payload.write_bytes(b'inert descendant')
+        before = self.snapshot(self.store)
+
+        class CtimeChangedPath(type(self.store)):
+            def stat(self, *, follow_symlinks=True):
+                info = super().stat(follow_symlinks=follow_symlinks)
+                if self != payload:
+                    return info
+                fields = {name: getattr(info, name) for name in dir(info) if name.startswith('st_')}
+                fields['st_ctime_ns'] += 1
+                return SimpleNamespace(**fields)
+
+        after = self.snapshot(CtimeChangedPath(self.store))
+
+        self.assertEqual(after.keys(), before.keys())
+        name = str(payload.relative_to(self.store))
+        self.assertEqual([key for key in after if after[key] != before[key]], [name])
+        self.assertEqual(after[name][1], before[name][1])
 
     def same_artifact_authority(self):
         release = self.session['candidate']
@@ -1413,14 +1432,12 @@ class PopulatedUpgrade(Upgrade):
         if explicit:
             for root in [str(self.store)] if roots is None else roots:
                 args += ['--root', root]
-        before = self.snapshot_store()
-        root_stamp = o.stamp(self.store.stat())
+        before = self.snapshot(self.store)
         output = io.StringIO()
         with patch.object(o, 'acquire_native', ACQUIRE_NATIVE), patch('subprocess.Popen', side_effect=launch), \
                 redirect_stdout(output):
             exit_code = o.main(args)
-        self.assertEqual(self.snapshot_store(), before)
-        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        self.assertEqual(self.snapshot(self.store), before)
         result = json.loads(output.getvalue())
         self.assertEqual(result['exit_code'], exit_code)
         if retain_result and exit_code == 0:
@@ -1830,13 +1847,13 @@ class PopulatedUpgrade(Upgrade):
 
     def test_populated_folder_image_and_native_history_upgrade_preserves_data(self):
         _,seed=self.ordinary('folder');self.ordinary('image');self.native_object(seed)
-        before=self.snapshot_store()
+        before=self.snapshot(self.store)
         self.invoke('prepare');self.invoke('publish');self.install_candidate()
         session=self.authority_now(last_installed=self.session['candidate']['artifact']['id'])
         session['runtime_artifact_id']=session['candidate']['artifact']['id']
         result=self.invoke('verify',session)
         self.assertEqual(result['next_action'],'verify-settings-discovery-and-command-link')
-        self.assertEqual(before,self.snapshot_store());self.assertGreaterEqual(len(self.hosting_calls),18)
+        self.assertEqual(before,self.snapshot(self.store));self.assertGreaterEqual(len(self.hosting_calls),18)
 
     def test_populated_unknown_lineage_activity_and_substitution_refuse(self):
         _,seed=self.ordinary('folder');path=self.native_object(seed)
@@ -1856,9 +1873,9 @@ class PopulatedUpgrade(Upgrade):
                 elif fault=='backing':
                     (path/'image.sfs').rename(self.base/'saved-image');(path/'image.sfs').write_bytes(b'foreign');(path/'image.sfs').chmod(0o600)
                 else:self.volume_uuid='98765432-1234-1234-1234-123456789abc'
-                before=self.snapshot_store()
+                before=self.snapshot(self.store)
                 with self.assertRaisesRegex(o.Refusal,'root-coverage'):self.invoke('prepare')
-                self.assertEqual(before,self.snapshot_store());self.assertFalse((self.controls/'step-0000.json').exists())
+                self.assertEqual(before,self.snapshot(self.store));self.assertFalse((self.controls/'step-0000.json').exists())
                 if target:target.write_bytes(saved)
                 elif fault=='backing':(path/'image.sfs').unlink();(self.base/'saved-image').rename(path/'image.sfs')
                 else:self.volume_uuid=type(self).volume_uuid
@@ -1935,8 +1952,7 @@ class PopulatedUpgrade(Upgrade):
                                           })])
 
     def assert_staged_refusal(self, phase, code, session=None):
-        before = self.snapshot_store()
-        root_stamp = o.stamp(self.store.stat())
+        before = self.snapshot(self.store)
         steps = {path.name: path.read_bytes() for path in self.controls.glob('step-*.json')}
         attempts = set(self.controls.glob('attempt-*'))
         result = self.invoke_upgrade_cli(phase, session)
@@ -1947,8 +1963,7 @@ class PopulatedUpgrade(Upgrade):
         self.assertIs(result.get('store_access_eligible', False), False)
         self.assertNotIn('next_action', result)
         self.assertEqual({path.name: path.read_bytes() for path in self.controls.glob('step-*.json')}, steps)
-        self.assertEqual(self.snapshot_store(), before)
-        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        self.assertEqual(self.snapshot(self.store), before)
         return result, set(self.controls.glob('attempt-*')) - attempts
 
     def assert_staged_observer_refusal(self, phase, code, path, session=None):
@@ -1983,8 +1998,7 @@ class PopulatedUpgrade(Upgrade):
         self.assertEqual(module['version'], old_info['CFBundleVersion'])
         self.assertEqual(module['minimum_os'], old_info['LSMinimumSystemVersion'])
         self.assertEqual(old_info['CFBundleVersion'], old['build']['bundle_version'])
-        before = self.snapshot_store()
-        root_stamp = o.stamp(self.store.stat())
+        before = self.snapshot(self.store)
         phases = (('prepare', 'old', 'none', 'prepared-request-publication'),
                   ('publish', 'old', 'possible', 'finder-preserve-predecessor-and-install-exact-candidate'),
                   ('verify', 'candidate', 'possible', 'verify-settings-discovery-and-command-link'))
@@ -2037,8 +2051,7 @@ class PopulatedUpgrade(Upgrade):
                 self.assertEqual(json.loads(baseline_bytes), report)
                 witness = attempt/'predecessor-extension.plist'
             self.assertEqual(witness.read_bytes(), old_plist)
-            self.assertEqual(self.snapshot_store(), before)
-            self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+            self.assertEqual(self.snapshot(self.store), before)
             self.assertEqual(o.app_inventory(self.old_path), old['inventory'])
             self.assertEqual(o.app_inventory(self.candidate_path), candidate['inventory'])
             self.assertEqual(o.app_inventory(self.installed), self.session[role]['inventory'])
@@ -2690,8 +2703,7 @@ class PopulatedUpgrade(Upgrade):
 
     def assert_staged_return_after_predecessor_repair(self, phase):
         native, stage = self.staged_upgrade()
-        before = self.snapshot_store()
-        root_stamp = o.stamp(self.store.stat())
+        before = self.snapshot(self.store)
         old, candidate = self.session['old'], self.session['candidate']
 
         prepared = self.invoke_upgrade_cli('prepare')
@@ -2755,8 +2767,7 @@ class PopulatedUpgrade(Upgrade):
 
         self.assertEqual(request_path.read_bytes(), request_bytes)
         self.assertEqual(baseline_path.read_bytes(), baseline_bytes)
-        self.assertEqual(self.snapshot_store(), before)
-        self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+        self.assertEqual(self.snapshot(self.store), before)
         self.assertEqual(o.app_inventory(self.old_path), old['inventory'])
         self.assertEqual(o.app_inventory(self.candidate_path), candidate['inventory'])
         self.assertEqual(o.app_inventory(self.installed), candidate['inventory'])
@@ -2771,8 +2782,7 @@ class PopulatedUpgrade(Upgrade):
         import fcntl
 
         self.staged_upgrade()
-        before = self.snapshot_store()
-        root_stamp = o.stamp(self.store.stat())
+        before = self.snapshot(self.store)
         lock = fcntl.LOCK_EX | fcntl.LOCK_NB
         flock = fcntl.flock
         write = o.Retention.write
@@ -2828,8 +2838,7 @@ class PopulatedUpgrade(Upgrade):
                     self.assertEqual(result['step_sha256'], o.retained_digest(step))
                     flock(contender, lock)
                     flock(contender, fcntl.LOCK_UN)
-                    self.assertEqual(self.snapshot_store(), before)
-                    self.assertEqual(o.stamp(self.store.stat()), root_stamp)
+                    self.assertEqual(self.snapshot(self.store), before)
         finally:
             os.close(contender)
 
@@ -2971,7 +2980,7 @@ class PopulatedUpgrade(Upgrade):
         binding.update(schema=2,authority='legacy-offline-reconciliation',basis=dict(version=1,reconciliation=receipt['id'],
             sha256=hashlib.sha256(location.read_bytes()).hexdigest(),scope_digest=receipt['scope_digest']))
         self.save(path/'native-binding.json',binding)
-        before=self.snapshot_store();self.invoke('prepare');self.assertEqual(before,self.snapshot_store())
+        before=self.snapshot(self.store);self.invoke('prepare');self.assertEqual(before,self.snapshot(self.store))
         changed=copy.deepcopy(receipt);changed['scope']['endpoints']=[];self.save(location,changed)
         with self.assertRaisesRegex(o.Refusal,'root-coverage'):self.invoke('publish')
         self.assertFalse((self.controls/'step-0001.json').exists())
@@ -2990,9 +2999,9 @@ class PopulatedUpgrade(Upgrade):
                 else:
                     held=os.open(activation/'lease',os.O_RDONLY);fcntl.flock(held,fcntl.LOCK_EX|fcntl.LOCK_NB)
                 try:
-                    before=self.snapshot_store()
+                    before=self.snapshot(self.store)
                     with self.assertRaisesRegex(o.Refusal,'root-coverage'):self.invoke('prepare')
-                    self.assertEqual(before,self.snapshot_store())
+                    self.assertEqual(before,self.snapshot(self.store))
                     self.assertFalse((self.controls/'step-0000.json').exists())
                 finally:
                     if held is not None:os.close(held)
@@ -3027,9 +3036,9 @@ class PopulatedUpgrade(Upgrade):
         for status in ('open','closed'):
             with self.subTest(status=status):
                 self.save(self.store/'lifecycle'/(path.name+'.json'),self.idle_state(path,status))
-                before=self.snapshot_store()
+                before=self.snapshot(self.store)
                 self.invoke('prepare');self.invoke('publish')
-                self.assertEqual(before,self.snapshot_store())
+                self.assertEqual(before,self.snapshot(self.store))
                 self.controls=self.base/('idle-'+status);self.controls.mkdir(mode=0o700);self.last=None
 
     def test_native_idle_malformed_or_nonnative_never_grants_offline_admission(self):
@@ -3052,11 +3061,11 @@ class PopulatedUpgrade(Upgrade):
                 else:
                     other=path/'native-mount.json';saved=other.read_bytes()
                     row=json.loads(saved);row.pop('format');row['state']='mounted';self.save(other,row)
-                self.save(location,value);before=self.snapshot_store()
+                self.save(location,value);before=self.snapshot(self.store)
                 with self.assertRaisesRegex(o.Refusal,'root-coverage') as caught:self.invoke('prepare')
                 codes=[row['code'] for root in caught.exception.observations['roots'] for row in root.get('blockers',[])]
                 self.assertIn('binding-resolution-marker' if fault=='active' else 'native-idle-schema',codes)
-                self.assertEqual(before,self.snapshot_store());self.assertFalse((self.controls/'step-0000.json').exists())
+                self.assertEqual(before,self.snapshot(self.store));self.assertFalse((self.controls/'step-0000.json').exists())
                 if other is not None:other.write_bytes(saved)
                 self.controls=self.base/('idle-fault-'+fault);self.controls.mkdir(mode=0o700)
 
