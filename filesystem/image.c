@@ -2856,10 +2856,11 @@ static void encode_xattr(uint8_t row[MAX_ROW], sfs_inode owner, const void *name
     memset(row, 0, MAX_ROW); put64(row, owner); put32(row + 8, (uint32_t)name_length); memcpy(row + 12, name, name_length);
     put64(row + 272, size); encode_ref(row + 280, &extent); put64(row + 336, dense_count(size));
 }
-static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, const void *name, size_t name_length, const void *value, size_t length, int remove, sfs_result *result_out) {
+static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, const void *name, size_t name_length, const void *value, size_t length,
+                                      int remove, sfs_xattr_read_fn read_value, void *context, sfs_result *result_out) {
     sfs_inode id = target.id;
     enum sfs_status e = ready(h, 1, 1, result_out); if (e) return e;
-    if (!valid_xattr_name(name, name_length) || (!remove && length && !value)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
+    if (!valid_xattr_name(name, name_length) || (!remove && length && !value && !read_value)) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, result_out);
     if (!xattr_capable(h->current.minor)) return result(h, SFS_UNSUPPORTED, SFS_PHASE_NONE, 0, result_out);
     e = mutation_start(h, result_out); if (e) return e;
     reader r = current_reader(h, 1); namespace ns = h->staged.ns; node before, owner;
@@ -2907,7 +2908,11 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
         uint64_t remaining; if (!add64(count, page_total, &remaining)) { e = SFS_LIMIT; goto failed; }
         size_t consumed = 0; uint64_t raw_count = 0; uint8_t bytes[CELL];
         for (; raw_count < count; ++raw_count) {
-            size_t chunk = length - consumed < CELL ? length - consumed : CELL; memset(bytes, 0, CELL); memcpy(bytes, (const uint8_t *)value + consumed, chunk);
+            size_t chunk = length - consumed < CELL ? length - consumed : CELL;
+            memset(bytes, 0, CELL);
+            if (read_value) {
+                if (read_value(context, consumed, bytes, chunk)) { e = SFS_INCOMPLETE; late = 1; goto failed; }
+            } else memcpy(bytes, (const uint8_t *)value + consumed, chunk);
             reference raw; late = 1; r.phase = SFS_PHASE_RECORDS; e = append_cell(h, RAW, bytes, &raw, &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; }
             memset(row, 0, sizeof(row)); put64(row, raw_count); encode_ref(row + 8, &raw); put16(row + 64, (unsigned)chunk);
             e = prefix_feed(builder, 0, row, number_key(raw_count), number_key(raw_count), &remaining); if (e) { if (e == SFS_IO) r.error = errno; goto failed; } consumed += chunk;
@@ -2947,13 +2952,18 @@ static enum sfs_status xattr_mutation(sfs_image *h, mutation_target target, cons
 failed:
     free(builder); arena_free(a); return mutation_failure(h, e, r.phase, r.error, late, result_out);
 }
-enum sfs_status sfs_image_set_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, const void *value, size_t length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, value, length, 0, result_out); }
-enum sfs_status sfs_image_remove_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, 0, 1, result_out); }
+enum sfs_status sfs_image_load_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length,
+                                      size_t length, sfs_xattr_read_fn read_value, void *context, sfs_result *out) {
+    if (!read_value) return result(h, SFS_INVALID, SFS_PHASE_NONE, 0, out);
+    return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, length, 0, read_value, context, out);
+}
+enum sfs_status sfs_image_set_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, const void *value, size_t length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, value, length, 0, NULL, NULL, result_out); }
+enum sfs_status sfs_image_remove_xattr(sfs_image *h, sfs_inode id, const void *name, size_t name_length, sfs_result *result_out) { return xattr_mutation(h, (mutation_target){id, NULL}, name, name_length, NULL, 0, 1, NULL, NULL, result_out); }
 enum sfs_status sfs_image_pin_set_xattr(sfs_image *h, sfs_pin pin, const void *name, size_t length, const void *value, size_t size, sfs_result *r) {
-    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, value, size, 0, r);
+    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, value, size, 0, NULL, NULL, r);
 }
 enum sfs_status sfs_image_pin_remove_xattr(sfs_image *h, sfs_pin pin, const void *name, size_t length, sfs_result *r) {
-    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, NULL, 0, 1, r);
+    mutation_target target; enum sfs_status e = pin_mutation_target(h, pin, &target, r); return e ? e : xattr_mutation(h, target, name, length, NULL, 0, 1, NULL, NULL, r);
 }
 
 static enum sfs_status replace_inode(reader *r, mutation_target target, node *n, int *late) {

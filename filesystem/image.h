@@ -281,6 +281,12 @@ enum sfs_status sfs_image_pin_seek_region(sfs_image *, sfs_pin,
  * NULL after_name with zero length starts; otherwise seek strictly after it. */
 enum sfs_status sfs_image_set_xattr(sfs_image *, sfs_inode,
     const void *name, size_t name_length, const void *value, size_t length, sfs_result *);
+/* Private synchronous importer. Supply exactly the requested slice, in
+ * ascending order, without reentering the image. A nonzero callback result
+ * stops the mutation and discards the staging transaction. */
+typedef int (*sfs_xattr_read_fn)(void *, size_t offset, uint8_t *data, size_t length);
+enum sfs_status sfs_image_load_xattr(sfs_image *, sfs_inode, const void *name,
+    size_t name_length, size_t length, sfs_xattr_read_fn, void *context, sfs_result *);
 enum sfs_status sfs_image_remove_xattr(sfs_image *, sfs_inode,
     const void *name, size_t name_length, sfs_result *);
 enum sfs_status sfs_image_xattr_size(sfs_image *, sfs_view, sfs_inode,

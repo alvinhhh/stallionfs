@@ -253,6 +253,91 @@ static int names_digest(importer *c,const char *names,size_t length,unsigned cha
     while (length) { if (poll(c)) return -1; CC_LONG n=length>65536 ? 65536 : (CC_LONG)length; CC_SHA256_Update(&hash,names,n); names+=n; length-=n; }
     CC_SHA256_Final(out,&hash); return 0;
 }
+/* Only the Darwin resource fork admits positioned xattr reads. Keep one
+ * window for the current source bytes. During comparison the scratch read
+ * is bounded by the same window and every byte must agree before use. */
+enum { FORK_WINDOW = 32768 };
+typedef struct {
+    importer *c;
+    int fd;
+    const char *name;
+    size_t length, start, available;
+    uint64_t saved;
+    unsigned char *bytes;
+} fork_reader;
+static int fork_read(fork_reader *f,size_t pos,int capture) {
+    importer *c=f->c;
+    unsigned char previous[FORK_WINDOW];
+    if (poll(c)) return -1;
+    size_t count=f->length-pos;
+    if (count>FORK_WINDOW) count=FORK_WINDOW;
+    ssize_t n=fgetxattr(f->fd,f->name,f->bytes,count,(uint32_t)pos,XATTR_SHOWCOMPRESSION);
+    if (n!=(ssize_t)count) return fail(c,"source-changed",n<0 ? errno : ESTALE);
+    if (capture) {
+        if (transfer(c,c->values,f->bytes,count,f->saved+pos,1)) return -1;
+    } else {
+        if (transfer(c,c->values,previous,count,f->saved+pos,0)) return -1;
+        if (memcmp(f->bytes,previous,count)) return fail(c,"source-changed",ESTALE);
+    }
+    f->start=pos; f->available=count;
+    return 0;
+}
+static int fork_cell(void *context,size_t pos,uint8_t *data,size_t length) {
+    fork_reader *f=context;
+    if (pos==f->start+f->available && fork_read(f,pos,0)) return -1;
+    if (pos<f->start || pos>f->start+f->available || length>f->start+f->available-pos)
+        return fail(f->c,"verification-mismatch",EIO);
+    memcpy(data,f->bytes+(pos-f->start),length);
+    return 0;
+}
+static int attribute_value(importer *c,int fd,const record *r,const char *name,size_t n,
+                           uint64_t offset,size_t size,int capture,int importing) {
+    int positioned=0;
+    if (size>FORK_WINDOW && size-1<=UINT32_MAX && !strcmp(name,"com.apple.ResourceFork")) {
+        unsigned char tail;
+        ssize_t probe=fgetxattr(fd,name,&tail,1,(uint32_t)(size-1),XATTR_SHOWCOMPRESSION);
+        if (probe==1) positioned=1;
+        else if (probe>=0 || (errno!=ERANGE && errno!=EINVAL && errno!=ENOTSUP))
+            return fail(c,"source-changed",probe<0 ? errno : ESTALE);
+    }
+    size_t capacity=positioned ? FORK_WINDOW : size;
+    unsigned char *value=malloc(capacity ? capacity : 1);
+    if (!value) return fail(c,"io",ENOMEM);
+    if (capacity>c->report->xattr_memory_high_water) c->report->xattr_memory_high_water=capacity;
+    int failed=0;
+    if (positioned) {
+        fork_reader f={.c=c,.fd=fd,.name=name,.length=size,.saved=offset,.bytes=value};
+        if (importing) {
+            if (sfs_image_load_xattr(c->image,r->inode,name,n,size,fork_cell,&f,&c->report->original)!=SFS_OK)
+                failed=fail(c,"core",0);
+        } else {
+            for (size_t pos=0;pos<size;pos+=f.available)
+                if (fork_read(&f,pos,capture)) { failed=1; break; }
+        }
+        if (!failed) {
+            ssize_t current=fgetxattr(fd,name,NULL,0,0,XATTR_SHOWCOMPRESSION);
+            if (current!=(ssize_t)size) failed=fail(c,"source-changed",current<0 ? errno : ESTALE);
+        }
+    } else {
+        ssize_t got=fgetxattr(fd,name,value,size,0,XATTR_SHOWCOMPRESSION);
+        if (got!=(ssize_t)size) failed=fail(c,"source-changed",got<0 ? errno : ESTALE);
+        else if (capture) failed=transfer(c,c->values,value,size,offset,1);
+        else {
+            unsigned char block[65536];
+            for (size_t pos=0;pos<size;) {
+                size_t take=size-pos>sizeof(block) ? sizeof(block) : size-pos;
+                if (transfer(c,c->values,block,take,offset+pos,0) || memcmp(block,value+pos,take)) {
+                    failed=fail(c,"source-changed",ESTALE); break;
+                }
+                pos+=take;
+            }
+        }
+        if (!failed && importing && sfs_image_set_xattr(c->image,r->inode,name,n,value,size,&c->report->original)!=SFS_OK)
+            failed=fail(c,"core",0);
+    }
+    free(value);
+    return failed ? -1 : 0;
+}
 static int attributes(importer *c,int fd,record *r,int capture,int importing) {
     ssize_t length=flistxattr(fd,NULL,0,XATTR_SHOWCOMPRESSION);
     if (length < 0) return fail(c,"io",errno);
@@ -281,30 +366,20 @@ static int attributes(importer *c,int fd,record *r,int capture,int importing) {
         ssize_t size=fgetxattr(fd,name,NULL,0,0,XATTR_SHOWCOMPRESSION);
         if (size<0) { fail(c,"io",errno); failed=1; break; }
         if ((uint64_t)size>SFS_FILE_MAX || (uint64_t)size>SIZE_MAX || (uint64_t)size>SSIZE_MAX) { fail(c,"representation-limit",EOVERFLOW); failed=1; break; }
-        void *value=malloc(size ? (size_t)size : 1);
-        if (!value) { fail(c,"io",ENOMEM); failed=1; break; }
-        if ((uint64_t)size>c->report->xattr_memory_high_water) c->report->xattr_memory_high_water=(uint64_t)size;
-        if (fgetxattr(fd,name,value,(size_t)size,0,XATTR_SHOWCOMPRESSION)!=size) { fail(c,"source-changed",errno ? errno : ESTALE); failed=1; }
         attribute a={.length=(uint64_t)size,.name_length=(uint32_t)n};
-        if (!failed && capture) {
+        if (capture) {
             if (transfer(c,c->values,&a,sizeof(a),offset,1) || add_size(c,offset,sizeof(a),&offset) ||
-                transfer(c,c->values,name,n,offset,1) || add_size(c,offset,n,&offset) ||
-                transfer(c,c->values,value,(size_t)size,offset,1) || add_size(c,offset,(uint64_t)size,&offset)) failed=1;
-        } else if (!failed) {
+                transfer(c,c->values,name,n,offset,1) || add_size(c,offset,n,&offset)) { failed=1; break; }
+        } else {
             attribute saved; char saved_name[256];
             if (transfer(c,c->values,&saved,sizeof(saved),offset,0) || add_size(c,offset,sizeof(saved),&offset) ||
                 saved.name_length!=n || saved.length!=(uint64_t)size || transfer(c,c->values,saved_name,n,offset,0) ||
                 memcmp(name,saved_name,n) || add_size(c,offset,n,&offset)) { fail(c,"source-changed",ESTALE); failed=1; }
-            unsigned char block[65536]; uint64_t pos=0;
-            while (!failed && pos<(uint64_t)size) {
-                size_t take=(uint64_t)size-pos>sizeof(block) ? sizeof(block) : (size_t)((uint64_t)size-pos);
-                if (transfer(c,c->values,block,take,offset+pos,0) || memcmp(block,(char *)value+pos,take)) { fail(c,"source-changed",ESTALE); failed=1; }
-                pos+=take;
-            }
-            if (!failed && add_size(c,offset,(uint64_t)size,&offset)) failed=1;
         }
-        if (!failed && importing && sfs_image_set_xattr(c->image,r->inode,name,n,value,(size_t)size,&c->report->original)!=SFS_OK) { fail(c,"core",0); failed=1; }
-        free(value); if (failed) break; at+=n+1;
+        uint64_t end;
+        if (failed || add_size(c,offset,(uint64_t)size,&end) ||
+            attribute_value(c,fd,r,name,n,offset,(size_t)size,capture,importing)) { failed=1; break; }
+        offset=end; at+=n+1;
     }
     if (!failed && capture) { c->value_end=offset; r->attributes_end=offset; }
     if (!failed && !capture && offset!=r->attributes_end) { fail(c,"source-changed",ESTALE); failed=1; }

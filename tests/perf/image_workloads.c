@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -22,6 +23,7 @@
 static sfs_result result;
 static sfs_image *image;
 static uint64_t reads, writes, bytes_in, bytes_out, directory_entries;
+static uint64_t attribute_bytes, attribute_reads;
 static uint8_t buffer[CHUNK];
 static const sfs_metadata_initial dir_mode = {.mode = 0040755}, file_mode = {.mode = 0100644};
 
@@ -29,6 +31,14 @@ struct dirent *workload_readdir(DIR *directory) {
     struct dirent *entry = readdir(directory);
     if (entry) ++directory_entries;
     return entry;
+}
+ssize_t workload_fgetxattr(int fd, const char *name, void *p, size_t size, uint32_t pos, int options) {
+    ssize_t rc = fgetxattr(fd, name, p, size, pos, options);
+    if (size) {
+        ++attribute_reads;
+        if (rc > 0) attribute_bytes += (uint64_t)rc;
+    }
+    return rc;
 }
 ssize_t workload_pread(int fd, void *p, size_t n, off_t off) {
     ssize_t rc = pread(fd, p, n, off);
@@ -192,10 +202,12 @@ static void import_tree(const char *source, const char *destination, const char 
            "\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"reads\":%" PRIu64 ",\"writes\":%" PRIu64
            ",\"growth\":%lld,\"allocated_delta\":%lld,\"units\":%" PRIu64 ",\"directory_entries\":%" PRIu64
            ",\"inventory_ns\":%" PRIu64 ",\"inventory_cpu_us\":%" PRIu64 ",\"inventory_read_bytes\":%" PRIu64
-           ",\"inventory_dirents\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64 "}\n",
+           ",\"inventory_dirents\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64
+           ",\"xattr_value_peak\":%" PRIu64 ",\"xattr_bytes\":%" PRIu64 ",\"xattr_reads\":%" PRIu64 "}\n",
            ns, cpu(&stop) - cpu(&start), stop.ru_maxrss, bytes_in, bytes_out, reads, writes,
            (long long)st.st_size, (long long)st.st_blocks * 512, report.entries, directory_entries,
-           captured - t, cpu(&capture_usage) - cpu(&start), capture_reads, capture_dirents, report.scratch_bytes);
+           captured - t, cpu(&capture_usage) - cpu(&start), capture_reads, capture_dirents, report.scratch_bytes,
+           report.xattr_memory_high_water, attribute_bytes, attribute_reads);
 }
 
 /* Directory, workload, tree manifest, original SQLite file, desired SQLite file. */

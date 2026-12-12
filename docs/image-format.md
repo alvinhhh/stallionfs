@@ -1069,9 +1069,16 @@ file as data gets a full byte comparison. Missing, additional or displaced
 mappings, invalid boundaries and changes to either data or range membership
 block publication.
 
-Xattr values use their actual reported/core/platform lengths and one complete
-value allocation at a time. Darwin's complete xattr-name list uses a retained
-scratch mapping. There is no fixed tree-entry or xattr-value refusal threshold.
+The native importer reads large `com.apple.ResourceFork` values in 32 KiB
+windows when the last byte is addressable and the host supports Darwin's
+[positioned xattr reads](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getxattr.2).
+It compares each window with the retained bytes before staging its image cells
+and checks the length again after each pass. A short read or changed byte
+stops the import. Other attributes and hosts without positioned reads use
+one complete value allocation at a time. `xattr_memory_high_water` counts
+the largest allocation for a source value. It excludes comparison buffers,
+the image cache and the scratch mapping for Darwin's complete xattr-name
+list. There is no fixed tree-entry or xattr-value refusal threshold.
 Allocation, address-space, disk-capacity and core transaction failures retain
 staging. FULL verification budgets are positive finite allowances based on physical
 image cells, captured entries, measured parent-chain steps and the core

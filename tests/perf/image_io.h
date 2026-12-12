@@ -1,10 +1,13 @@
 /* Apply after Darwin declares the original symbols, including inode aliases. */
 #include <dirent.h>
 #include <unistd.h>
+#include <sys/xattr.h>
 
 ssize_t workload_pread(int, void *, size_t, off_t);
 ssize_t workload_pwrite(int, const void *, size_t, off_t);
 struct dirent *workload_readdir(DIR *);
+ssize_t workload_fgetxattr(int, const char *, void *, size_t, uint32_t, int);
+#define fgetxattr workload_fgetxattr
 #define pread workload_pread
 #define pwrite workload_pwrite
 #define readdir workload_readdir

@@ -1,5 +1,6 @@
 """Reproducible offline macOS image comparison. No mounts or external datasets."""
 import argparse
+import ctypes
 import errno
 import hashlib
 import json
@@ -18,7 +19,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
-IMPORT_CASES = ('checkout', 'wide', 'sparse_import')
+IMPORT_CASES = ('checkout', 'wide', 'sparse_import', 'resource_fork')
 MUTATIONS = frozenset(('export', 'resave', 'update'))
 
 
@@ -133,6 +134,21 @@ def sparse_fixture(source, database):
     return {'logical_bytes': logical, 'source_data_bytes': data}
 
 
+def resource_fixture(source, database):
+    """A large resource fork with a non-aligned tail and distinct window contents."""
+    document = source / 'document'
+    document.write_bytes(b'document')
+    contents = database.read_bytes()
+    size = (64 << 20) + 23
+    value = (contents * (size // len(contents) + 1))[:size]
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t,
+                              ctypes.c_uint32, ctypes.c_int]
+    if libc.setxattr(os.fsencode(document), b'com.apple.ResourceFork', value, size, 0, 1):
+        raise OSError(ctypes.get_errno(), 'setxattr')
+    return {'fork_bytes': size}
+
+
 def workspace(executable, directory, case, reference, database):
     source = directory / 'input' / 'repo'
     dest = directory / 'owned'
@@ -145,6 +161,9 @@ def workspace(executable, directory, case, reference, database):
             (source / path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
             (source / path).write_bytes((reference / path).read_bytes())
         expected = len(files) + len({parent for path in files for parent in path.parents})
+    elif case == 'resource_fork':
+        expected = 2
+        geometry = resource_fixture(source, database)
     elif case == 'sparse_import':
         expected = 3
         geometry = sparse_fixture(source, database)
@@ -182,7 +201,7 @@ def compare(reference, scratch, repeats, suite):
         seed.mkdir(mode=0o700)
         run(scratch / 'reference', seed, 'seed', tree, db, db)
     cases = {'workspace': ('checkout', 'wide'), 'sparse': ('sparse_import',),
-             'image': CASES, 'all': (*CASES, *IMPORT_CASES)}
+             'image': CASES, 'resource': ('resource_fork',), 'all': (*CASES, *IMPORT_CASES)}
     for case in cases[suite]:
         pairs = []
         print('Measuring', case, flush=True)
@@ -203,7 +222,7 @@ def compare(reference, scratch, repeats, suite):
                     if case not in MUTATIONS and case not in IMPORT_CASES and any(row[k] for k in ('growth', 'writes', 'write_bytes')):
                         raise ValueError('read-only case wrote image bytes')
                     pair[role] = row
-            for metric in ('units', 'logical_bytes', 'source_data_bytes'):
+            for metric in ('units', 'logical_bytes', 'source_data_bytes', 'fork_bytes'):
                 if pair['reference'].get(metric) != pair['candidate'].get(metric):
                     raise ValueError(f'work mismatch for {metric}')
             if rep:
@@ -219,7 +238,7 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
-    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image'), default='all')
+    parser.add_argument('--suite', choices=('all', 'workspace', 'sparse', 'image', 'resource'), default='all')
     args = parser.parse_args()
     if sys.platform != 'darwin' or os.geteuid() == 0:
         parser.error('run as an ordinary macOS user')

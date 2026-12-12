@@ -267,6 +267,53 @@ static int stream_data(void *context, uint64_t *at, uint8_t *bytes, size_t capac
 }
 static int stream_finish(void *context) { return ((stream_input *)context)->fault == STOP_FINISH; }
 static int stream_cancelled(void *context) { return ((stream_input *)context)->fault == STOP_CHECK; }
+static int fail_second_cell(void *context, size_t pos, uint8_t *data, size_t length) {
+    size_t *calls = context;
+    assert(pos == *calls * CELL && length == CELL);
+    memset(data, 0x16, length);
+    return ++*calls > 1;
+}
+
+static void check_fork(void) {
+    const char *name = "com.apple.ResourceFork";
+    const size_t length = 2 * FORK_WINDOW + 37;
+    unsigned char *bytes = malloc(length);
+    assert(bytes);
+    for (size_t i = 0; i < length; ++i) bytes[i] = (unsigned char)(i % 251);
+    int fd = open("document", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    int saved = open("fork.tmp", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+    assert(fd >= 0 && saved >= 0 && !fsetxattr(fd, name, bytes, length, 0, 0));
+    sfs_import_options opts = {0};
+    sfs_import_report report = {0};
+    importer c = {.options=&opts, .report=&report, .values=saved};
+    record file = {.inode=1};
+    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, 1, 0));
+    assert(report.xattr_memory_high_water == FORK_WINDOW);
+    assert(!attribute_value(&c, fd, &file, name, strlen(name), 9, length, 0, 0));
+    bytes[length - 1] ^= 1;
+    assert(!fsetxattr(fd, name, bytes, length, 0, 0));
+    assert(attribute_value(&c, fd, &file, name, strlen(name), 9, length, 0, 0));
+    assert(report.reason && !strcmp(report.reason, "source-changed") && report.local_error == ESTALE);
+    assert(!close(saved) && !close(fd));
+    free(bytes);
+
+    char directory[PATH_MAX];
+    assert(realpath("owned", directory));
+    sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
+    sfs_result r;
+    sfs_image *h = NULL;
+    assert(sfs_image_create_metadata_version(directory, "stopped-fork", UINT64_C(64)<<20, 6, &root, &h, &r) == SFS_OK);
+    size_t calls = 0;
+    assert(sfs_image_begin(h, &r) == SFS_OK);
+    assert(sfs_image_load_xattr(h, 1, name, strlen(name), 2*CELL, fail_second_cell, &calls, &r) == SFS_INCOMPLETE);
+    assert(calls == 2 && !r.transaction_active && !r.poisoned && r.generation == 1);
+    assert(sfs_image_close(h, &r) == SFS_OK);
+    assert(sfs_image_open(directory, "stopped-fork", &h, &r) == SFS_OK && r.generation == 1);
+    uint64_t size;
+    assert(sfs_image_xattr_size(h, 0, 1, name, strlen(name), &size, &r) == SFS_NOT_FOUND);
+    assert(sfs_image_close(h, &r) == SFS_OK);
+}
+
 static void check_sorted_stream(void) {
     sfs_metadata_initial root = {.mode=S_IFDIR|0700, .uid=geteuid(), .gid=getegid()};
     char directory[PATH_MAX];
@@ -328,6 +375,7 @@ int main(int argc, char **argv) {
     check_deep_reopen();
     complete_import();
     check_sorted_stream();
+    check_fork();
     puts("PASS inventory");
     return 0;
 }
