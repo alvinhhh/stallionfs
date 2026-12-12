@@ -1,5 +1,7 @@
 /* Paired offline image workloads. Only image.c is built with the I/O shims. */
 #include "image.h"
+#include "_native_import.h"
+#include <dirent.h>
 #include <inttypes.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -19,10 +21,15 @@
 
 static sfs_result result;
 static sfs_image *image;
-static uint64_t reads, writes, bytes_in, bytes_out;
+static uint64_t reads, writes, bytes_in, bytes_out, directory_entries;
 static uint8_t buffer[CHUNK];
 static const sfs_metadata_initial dir_mode = {.mode = 0040755}, file_mode = {.mode = 0100644};
 
+struct dirent *workload_readdir(DIR *directory) {
+    struct dirent *entry = readdir(directory);
+    if (entry) ++directory_entries;
+    return entry;
+}
 ssize_t workload_pread(int fd, void *p, size_t n, off_t off) {
     ssize_t rc = pread(fd, p, n, off);
     ++reads;
@@ -146,10 +153,59 @@ static void seed(const char *directory, const char *paths, const uint8_t *db, si
     OK(sfs_image_close(image, &result));
 }
 
+static uint64_t captured, capture_reads, capture_dirents;
+static struct rusage capture_usage;
+static int captured_inventory(void *context) {
+    (void)context;
+    CHECK(!captured);
+    captured = now();
+    CHECK(getrusage(RUSAGE_SELF, &capture_usage) == 0);
+    capture_reads = bytes_in;
+    capture_dirents = directory_entries;
+    return 0;
+}
+
+static void import_tree(const char *source, const char *destination, const char *image_path) {
+    struct stat s, d, st;
+    CHECK(!stat(source, &s) && !stat(destination, &d));
+    sfs_import_options options = {
+        .source = source, .destination = destination, .capacity = UINT64_C(2) << 30,
+        .source_identity = {(uint64_t)s.st_dev, (uint64_t)s.st_ino},
+        .destination_identity = {(uint64_t)d.st_dev, (uint64_t)d.st_ino},
+        .before_create = captured_inventory
+    };
+    sfs_import_report report;
+    struct rusage start, stop;
+    CHECK(getrusage(RUSAGE_SELF, &start) == 0);
+    uint64_t t = now();
+    sfs_native_import(&options, &report);
+    uint64_t ns = now() - t;
+    CHECK(getrusage(RUSAGE_SELF, &stop) == 0);
+    if (report.reason) fprintf(stderr, "import: %s, errno=%d, record=%" PRIu64 ", status=%d\n",
+                               report.reason, report.local_error, report.failed_record, report.original.status);
+    CHECK(captured && report.candidate_complete && report.verified && report.import_committed);
+    CHECK(!report.reason && !report.cleanup_error && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
+    CHECK(report.close_attempted && report.reopen_attempted && report.reopen_close_attempted);
+    CHECK(!stat(image_path, &st) && (uint64_t)st.st_size == report.commit.physical_end);
+    CHECK(capture_dirents && report.entries);
+    printf("{\"wall_ns\":%" PRIu64 ",\"cpu_us\":%" PRIu64 ",\"peak_rss\":%ld,"
+           "\"read_bytes\":%" PRIu64 ",\"write_bytes\":%" PRIu64 ",\"reads\":%" PRIu64 ",\"writes\":%" PRIu64
+           ",\"growth\":%lld,\"allocated_delta\":%lld,\"units\":%" PRIu64 ",\"directory_entries\":%" PRIu64
+           ",\"inventory_ns\":%" PRIu64 ",\"inventory_cpu_us\":%" PRIu64 ",\"inventory_read_bytes\":%" PRIu64
+           ",\"inventory_dirents\":%" PRIu64 ",\"scratch_bytes\":%" PRIu64 "}\n",
+           ns, cpu(&stop) - cpu(&start), stop.ru_maxrss, bytes_in, bytes_out, reads, writes,
+           (long long)st.st_size, (long long)st.st_blocks * 512, report.entries, directory_entries,
+           captured - t, cpu(&capture_usage) - cpu(&start), capture_reads, capture_dirents, report.scratch_bytes);
+}
+
 /* Directory, workload, tree manifest, original SQLite file, desired SQLite file. */
 int main(int argc, char **argv) {
     CHECK(argc == 6);
     const char *op = argv[2];
+    if (!strcmp(op, "import")) {
+        import_tree(argv[3], argv[4], argv[5]);
+        return 0;
+    }
     size_t size;
     uint8_t *db = NULL;
     int change = !strcmp(op, "resave") || !strcmp(op, "update") || !strcmp(op, "export");

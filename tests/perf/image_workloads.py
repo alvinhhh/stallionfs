@@ -17,6 +17,7 @@ CANDIDATE = HERE.parents[1]
 BASE = 'd78a8e63ef9e347796d05e1b2be8c4ace739189b'
 FLAGS = ('-std=c11', '-O2', '-Wall', '-Wextra', '-Werror', '-Wno-deprecated-declarations')
 CASES = ('tree', 'random', 'sequential', 'sparse', 'export', 'resave', 'update', 'verify')
+IMPORT_CASES = ('checkout', 'wide')
 MUTATIONS = frozenset(('export', 'resave', 'update'))
 
 
@@ -30,16 +31,21 @@ def sha(path):
 
 def build(root, dest):
     src = root / 'filesystem'
-    obj = dest.with_suffix('.o')
-    run('clang', *FLAGS, '-Dpread=workload_pread', '-Dpwrite=workload_pwrite',
-        '-c', src / 'image.c', '-o', obj)
-    run('clang', *FLAGS, '-I', src, HERE / 'image_workloads.c', obj, '-o', dest)
+    flags = ('clang', *FLAGS, '-I', src, '-I', root / 'stallionfs')
+    obj, importer = dest.with_suffix('.o'), dest.with_suffix('.import.o')
+    for path, output in ((src / 'image.c', obj), (root / 'stallionfs/_native_import.c', importer)):
+        run(*flags, '-include', HERE / 'image_io.h', '-c', path, '-o', output)
+    run(*flags, HERE / 'image_workloads.c', obj, importer, '-o', dest)
+
+
+def source_paths(root):
+    names = run('git', 'ls-files', '-z', cwd=root).rstrip('\0').split('\0')
+    return [Path(p) for p in names if Path(p).suffix in ('.py', '.c', '.h', '.swift', '.md')]
 
 
 def corpus(root, tree, db, revised):
     """Preserve names, hierarchy and sizes. Use the real source bytes as SQLite blobs."""
-    names = run('git', 'ls-files', '-z', cwd=root).rstrip('\0').split('\0')
-    sources = [Path(p) for p in names if Path(p).suffix in ('.py', '.c', '.h', '.swift', '.md')]
+    sources = source_paths(root)
     paths = {Path('.'): 0}
     con = sqlite3.connect(db)
     try:
@@ -93,7 +99,30 @@ def summarize(pairs):
     return result
 
 
-def compare(reference, scratch, repeats):
+def workspace(executable, directory, case, reference):
+    source = directory / 'input' / 'repo'
+    dest = directory / 'owned'
+    source.mkdir(mode=0o700, parents=True)
+    dest.mkdir(mode=0o700)
+    if case == 'checkout':
+        files = source_paths(reference)
+        for path in files:
+            (source / path).parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            (source / path).write_bytes((reference / path).read_bytes())
+        expected = len(files) + len({parent for path in files for parent in path.parents})
+    else:
+        # A flat cache of small, independently named objects in insertion order.
+        expected = 2049
+        for i in range(expected - 1):
+            content = f'export const id = {i};\n'.encode()
+            (source / (hashlib.sha256(content).hexdigest() + '.js')).write_bytes(content)
+    row = json.loads(run(executable, directory, 'import', source, dest, dest / 'image.sfs'))
+    if row['units'] != expected:
+        raise ValueError('incomplete tree import')
+    return row
+
+
+def compare(reference, scratch, repeats, suite):
     roots = {'reference': reference, 'candidate': CANDIDATE}
     commits = {k: run('git', 'rev-parse', 'HEAD', cwd=v) for k, v in roots.items()}
     if commits['reference'] != BASE:
@@ -110,9 +139,11 @@ def compare(reference, scratch, repeats):
     report['corpus'] = corpus(reference, tree, db, revised)
     print('Corpus', report['corpus'], flush=True)
     seed = scratch / 'seed'
-    seed.mkdir(mode=0o700)
-    run(scratch / 'reference', seed, 'seed', tree, db, db)
-    for case in CASES:
+    if suite != 'workspace':
+        seed.mkdir(mode=0o700)
+        run(scratch / 'reference', seed, 'seed', tree, db, db)
+    cases = {'workspace': IMPORT_CASES, 'image': CASES, 'all': (*CASES, *IMPORT_CASES)}
+    for case in cases[suite]:
         pairs = []
         print('Measuring', case, flush=True)
         for rep in range(repeats + 1):
@@ -120,13 +151,16 @@ def compare(reference, scratch, repeats):
             pair = {'first': order[0]}
             for role in order:
                 with tempfile.TemporaryDirectory(dir=scratch) as tmp:
-                    dest = Path(tmp) / 'image'
-                    shutil.copyfile(seed / 'image', dest)
-                    dest.chmod(0o600)
-                    row = json.loads(run(scratch / role, tmp, case, tree, db, revised if case == 'update' else db))
+                    if case in IMPORT_CASES:
+                        row = workspace(scratch / role, Path(tmp), case, reference)
+                    else:
+                        dest = Path(tmp) / 'image'
+                        shutil.copyfile(seed / 'image', dest)
+                        dest.chmod(0o600)
+                        row = json.loads(run(scratch / role, tmp, case, tree, db, revised if case == 'update' else db))
                     if row['wall_ns'] <= 0 or row['units'] <= 0 or row['peak_rss'] <= 0:
                         raise ValueError('invalid sample')
-                    if case not in MUTATIONS and any(row[k] for k in ('growth', 'writes', 'write_bytes')):
+                    if case not in MUTATIONS and case not in IMPORT_CASES and any(row[k] for k in ('growth', 'writes', 'write_bytes')):
                         raise ValueError('read-only case wrote image bytes')
                     pair[role] = row
             if pair['reference']['units'] != pair['candidate']['units']:
@@ -144,12 +178,13 @@ def main():
     parser.add_argument('--reference', type=Path, required=True)
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--pairs', type=int, choices=range(2, 21, 2), default=10)
+    parser.add_argument('--suite', choices=('all', 'workspace', 'image'), default='all')
     args = parser.parse_args()
     if sys.platform != 'darwin' or os.geteuid() == 0:
         parser.error('run as an ordinary macOS user')
     os.umask(0o077)
     with tempfile.TemporaryDirectory(prefix='sfs-paired-') as tmp:
-        report = compare(args.reference.resolve(), Path(tmp).resolve(), args.pairs)
+        report = compare(args.reference.resolve(), Path(tmp).resolve(), args.pairs, args.suite)
     with args.output.open('x', encoding='utf-8') as f:
         print(json.dumps(report, sort_keys=True, separators=(',', ':')), file=f)
 

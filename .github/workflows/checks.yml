@@ -19,6 +19,12 @@ on:
         type: string
         default: '1'
         required: false
+      workload-set:
+        description: Offline image workloads to measure
+        type: choice
+        options: [all, image, workspace]
+        default: all
+        required: false
 permissions:
   contents: read
 jobs:
@@ -45,9 +51,11 @@ jobs:
         with:
           python-version: '3.13'
       - name: Measure paired workloads on one host
+        env:
+          SUITE: ${{ inputs.workload-set }}
         run: |
           test "$(git -C candidate rev-parse HEAD)" = "$GITHUB_SHA"
-          python -I -B candidate/tests/perf/image_workloads.py --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
+          python -I -B candidate/tests/perf/image_workloads.py --suite "${SUITE:-all}" --reference "$GITHUB_WORKSPACE/reference" --output "$RUNNER_TEMP/image-workloads.json"
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: image-workloads-${{ github.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
