@@ -1546,6 +1546,218 @@ class NativeSuite(unittest.TestCase):
         self.assertEqual((base/'fixtures/tiny').read_bytes(), b'tiny fixture payload')
         self.assertFalse(report.get('cleanup_passed'))
 
+    def test_source_cleanup_rechecks_original_metadata_on_both_passes(self):
+        walk_entries = suite.walk_entries
+        changed = b'longer replacement written into the original fixture inode'
+        cases = (('Darwin', 'copy', 'tiny_4kib', 'cp', 40),
+                 ('Darwin', 'scan', 'scan_flat_20k', 'cp', 40),
+                 ('Linux', 'clone', 'docs_5k_100mb', 'cp-clone', 20))
+        for system, operation, fixture, tool, row_count in cases:
+            for change in ('none', 'after comparison', 'before unlink'):
+                with self.subTest(system=system, operation=operation, change=change):
+                    self.output = self.root/f'{operation}-{change}.json'
+                    self.measured.clear()
+                    source_path = cleanup_root = snapshot_count = None
+                    passes = []
+
+                    def overwrite():
+                        before = source_path.lstat()
+                        source_path.write_bytes(changed)
+                        after = source_path.lstat()
+                        self.assertEqual(suite.entry_id(before), suite.entry_id(after))
+                        self.assertEqual(before.st_nlink, after.st_nlink)
+                        self.assertNotEqual(before.st_size, after.st_size)
+
+                    def after_comparisons(base, source):
+                        nonlocal source_path, cleanup_root, snapshot_count
+                        self.assertIsNone(cleanup_root)
+                        cleanup_root = source if source.parent == base else source.parent
+                        snapshot_count = len(self.snapshot_calls)
+                        source_path = source/'sparse' if operation == 'scan' else source
+                        if operation == 'scan':
+                            self.assertTrue(source_path.samefile(source/'hard-link'))
+                            self.assertEqual(os.readlink(source/'directory-link'), 'empty')
+                        if change == 'after comparison':
+                            overwrite()
+
+                    def walk(parent, name, relative, expected=None, remove=False, *args, **kwargs):
+                        if cleanup_root is not None and name == cleanup_root.name and not relative:
+                            passes.append(remove)
+                            if change == 'before unlink' and remove:
+                                overwrite()
+                        return walk_entries(parent, name, relative, expected, remove, *args, **kwargs)
+
+                    options = dict(system=system, operations=(operation,), fixture=fixture,
+                                   copy_tools=(tool,), extra=('--runs', '1'))
+                    with self.after_fixture_comparisons(after_comparisons), \
+                            mock.patch.object(suite, 'walk_entries', side_effect=walk):
+                        if change == 'none':
+                            report = self.run_suite(**options)
+                        else:
+                            with self.assertRaisesRegex(RuntimeError, 'File changed after validation'):
+                                self.run_suite(**options)
+                            report = json.loads(self.output.read_text())
+                    self.assertEqual(len(self.snapshot_calls), snapshot_count)
+                    self.assertEqual(passes, [False] if change == 'after comparison' else [False, True])
+                    self.assertEqual(len(report['rows']), row_count)
+                    self.assertTrue(all(row['validated'] and row['source_unchanged'] for row in report['rows']))
+                    self.assertEqual(len(report['comparisons']), 2)
+                    self.assertTrue(all(comparison['complete'] for comparison in report['comparisons']))
+                    if change == 'none':
+                        self.assertTrue(report['passed'] and report['cleanup_passed'])
+                        self.assertFalse(Path(report['fixture_root']).exists())
+                        continue
+
+                    self.assertIs(report['cleanup_passed'], False)
+                    self.assertIs(report['passed'], False)
+                    self.assertEqual(report['status'], 'failed')
+                    self.assertEqual(report['retained_fixture'], report['fixture_root'])
+                    self.assertEqual(source_path.read_bytes(), changed)
+                    self.assertEqual((Path(report['retained_fixture'])/'outside-sentinel').read_bytes(),
+                                     suite.SENTINEL_DATA)
+                    if operation == 'scan' and change == 'after comparison':
+                        self.assertEqual((source_path.parent/'hard-link').read_bytes(), changed)
+                        self.assertEqual(os.readlink(source_path.parent/'directory-link'), 'empty')
+                    if system == 'Linux':
+                        self.assertIn('File changed after validation', report['cleanup_error'])
+                        self.assertNotIn('case_performance_screens', report)
+                    else:
+                        self.assertIn('File changed after validation', report['error'])
+                        self.assertIs(report['all_metrics_won'], False)
+                        screen, = report['case_performance_screens']
+                        self.assertEqual(screen['status'], 'incomplete')
+                        self.assertIn('cleanup not confirmed', screen['reasons'])
+                        self.assertIs(screen['correctness_qualified'], False)
+                        self.assertIs(screen['any_two_metrics_won'], False)
+
+    def test_source_cleanup_rechecks_surviving_alias_after_owned_unlink(self):
+        root = self.root/'source'
+        root.mkdir()
+        first = root/'first'
+        second = root/'second'
+        first.write_bytes(b'old')
+        os.utime(first, (1_700_000_000, 1_700_000_000))
+        os.link(first, second)
+        snapshot = SNAPSHOT(root)
+        walk = suite.walk_entries
+        removal = walk(None, root, '', suite.snapshot_ids(snapshot), remove=True, verified=snapshot['entries'])
+        changed = None
+        old_ctime = None
+        real_stat = os.stat
+
+        def before_child(parent, name, relative, *args, **kwargs):
+            nonlocal changed, old_ctime
+            path = root/name
+            before = path.lstat()
+            if before.st_nlink == 1:
+                self.assertIsNone(changed)
+                changed = path
+                old_ctime = before.st_ctime_ns
+                path.write_bytes(b'new')
+                os.utime(path, ns=(before.st_atime_ns, before.st_mtime_ns))
+            return walk(parent, name, relative, *args, **kwargs)
+
+        def lookup(name, *args, **kwargs):
+            info = real_stat(name, *args, **kwargs)
+            # Model a distinct change tick even on filesystems with a coarse clock.
+            if changed is not None and name == changed.name and info.st_ctime_ns == old_ctime:
+                return os.stat_result(info, {'st_mtime_ns': info.st_mtime_ns, 'st_ctime_ns': old_ctime + 1})
+            return info
+
+        with mock.patch.object(suite, 'walk_entries', side_effect=before_child), \
+                mock.patch.object(os, 'stat', side_effect=lookup), \
+                self.assertRaisesRegex(RuntimeError, 'File changed after validation'):
+            list(removal)
+        self.assertIsNotNone(changed)
+        self.assertEqual(list(root.iterdir()), [changed])
+        self.assertEqual(changed.read_bytes(), b'new')
+        self.assertEqual(changed.stat().st_mtime_ns, snapshot['entries'][changed.name]['mtime_ns'])
+
+    def test_source_cleanup_removes_unchanged_aliases_across_directories(self):
+        root = self.root/'source'
+        left, right = root/'left', root/'right'
+        left.mkdir(parents=True)
+        right.mkdir()
+        (right/'empty').mkdir()
+        outside = self.root/'outside'
+        outside.write_bytes(b'keep')
+        (left/'file').write_bytes(b'ordinary file')
+        (left/'symlink').symlink_to(outside)
+        os.mkfifo(left/'fifo')
+        for entry in left.iterdir():
+            alias = right/entry.name
+            os.link(entry, alias, follow_symlinks=False)
+            self.assertEqual(suite.entry_id(entry.lstat()), suite.entry_id(alias.lstat()))
+            self.assertEqual(alias.lstat().st_nlink, 2)
+        snapshot = SNAPSHOT(root, allow_special=True)
+        entries = suite.snapshot_ids(snapshot)
+        with mock.patch.object(os, 'open', wraps=os.open) as opened:
+            removed = dict(suite.walk_entries(None, root, '', entries, remove=True,
+                                              verified=snapshot['entries']))
+        self.assertEqual(removed, entries)
+        if not hasattr(os, 'O_PATH'):
+            held = [call.args[1] for call in opened.call_args_list if call.args[0] == 'symlink']
+            self.assertEqual(held, [os.O_EVTONLY | os.O_SYMLINK | os.O_NONBLOCK])
+        self.assertFalse(root.exists())
+        self.assertEqual(outside.read_bytes(), b'keep')
+
+    def test_source_cleanup_rechecks_directory_times_after_listing(self):
+        for has_child in (False, True):
+            with self.subTest(has_child=has_child):
+                root = self.root/str(has_child)
+                root.mkdir()
+                child = root/'evidence'
+                if has_child:
+                    child.write_bytes(b'keep')
+                os.utime(root, (1_700_000_000, 1_700_000_000))
+                snapshot = SNAPSHOT(root)
+                removal = suite.walk_entries(None, root, '', suite.snapshot_ids(snapshot), remove=True,
+                                             verified=snapshot['entries'])
+                listdir = os.listdir
+                before = root.stat()
+                changed_mtime = before.st_mtime_ns - 2_000_000_000
+
+                def change_during_listing(fd):
+                    names = listdir(fd)
+                    self.assertEqual(suite.entry_id(os.fstat(fd)), suite.entry_id(before))
+                    os.utime(root, ns=(before.st_atime_ns, changed_mtime))
+                    return names
+
+                with mock.patch.object(os, 'listdir', side_effect=change_during_listing), \
+                        self.assertRaisesRegex(RuntimeError, 'Directory changed after validation'):
+                    list(removal)
+                self.assertTrue(root.is_dir())
+                self.assertEqual(root.stat().st_mtime_ns, changed_mtime)
+                if has_child:
+                    self.assertEqual(child.read_bytes(), b'keep')
+
+    def test_source_cleanup_checks_metadata_of_wrapper_siblings(self):
+        def prepare(root, *, bind, **options):
+            root.mkdir()
+            bind(root)
+            source = root/'node_modules'
+            source.write_bytes(b'test install')
+            bind(source)
+            config = root/'empty-user.npmrc'
+            config.touch()
+            bind(config)
+            return source
+
+        def change_config(base, source):
+            (source.parent/'empty-user.npmrc').write_bytes(b'changed npm config')
+
+        with mock.patch.object(suite.native_fixtures, 'installed_dependencies', side_effect=prepare), \
+                self.after_fixture_comparisons(change_config), self.assertRaisesRegex(
+                    RuntimeError, 'File changed after validation: empty-user.npmrc'):
+            self.run_suite(fixture='installed_dependencies', operations=('copy',), extra=(
+                '--runs', '1', '--node', 'node', '--npm', 'npm', '--npm-cache', 'cache'))
+        report = json.loads(self.output.read_text())
+        base = Path(report['retained_fixture'])
+        self.assertEqual((base/'installed_dependencies'/'empty-user.npmrc').read_bytes(), b'changed npm config')
+        self.assertEqual((base/'installed_dependencies'/'node_modules').read_bytes(), b'test install')
+        self.assertEqual((base/'outside-sentinel').read_bytes(), suite.SENTINEL_DATA)
+        self.assertIs(report['cleanup_passed'], False)
+
     def test_source_cleanup_reads_late_mount_inventory(self):
         for scenario in ('mounted', 'unknown', 'clear'):
             with self.subTest(scenario=scenario):

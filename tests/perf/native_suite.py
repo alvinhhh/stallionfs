@@ -253,49 +253,128 @@ def destination_manifest(snapshot, layout, protected, *, moved):
     return entries
 
 
-def walk_entries(parent, name, relative, expected=None, remove=False, links=None, verified=None):
+def source_cleanup_metadata(root, source, entries, snapshot):
+    """Key the original source snapshot and wrapper metadata by cleanup path."""
+    if root == source:
+        return snapshot['entries']
+    prefix = str(source.relative_to(root))
+    verified = {os.path.join(prefix, name) if name else prefix: row
+                for name, row in snapshot['entries'].items()}
+    kinds = {stat.S_IFDIR: 'directory', stat.S_IFREG: 'file', stat.S_IFLNK: 'symlink'}
+    for name, identity in entries.items():
+        if name in verified:
+            continue
+        info = (root / name).lstat()
+        fileops.require(entry_id(info) == identity, f'Fixture entry identity changed: {name or "."}')
+        verified[name] = {'kind': kinds.get(identity[2], 'special'), 'mtime_ns': info.st_mtime_ns,
+                          'ctime_ns': info.st_ctime_ns, 'size': info.st_size, 'link_count': info.st_nlink}
+    return verified
+
+
+def open_cleanup_alias(parent, name, kind):
+    """Hold the inode across unlink, including a symlink itself."""
+    if hasattr(os, 'O_PATH'):
+        flags = os.O_PATH | os.O_NOFOLLOW
+    else:
+        # Darwin may require read access even for an event-only descriptor.
+        # A name replaced by a FIFO must not stall the identity check.
+        fileops.require(hasattr(os, 'O_EVTONLY') and kind in (stat.S_IFREG, stat.S_IFLNK, stat.S_IFIFO),
+                        f'Cannot safely open hard link for cleanup: {name}')
+        if kind == stat.S_IFLNK:
+            fileops.require(hasattr(os, 'O_SYMLINK'), f'Cannot safely open symbolic link: {name}')
+            flags = os.O_EVTONLY | os.O_SYMLINK | os.O_NONBLOCK
+        else:
+            flags = os.O_EVTONLY | os.O_NOFOLLOW | os.O_NONBLOCK
+    return os.open(name, flags, dir_fd=parent)
+
+
+def checked_directory_stat(fd, identity, name):
+    info = os.fstat(fd)
+    fileops.require(entry_id(info) == identity, f'Fixture directory changed: {name or "."}')
+    return info
+
+
+def walk_entries(parent, name, relative, expected=None, remove=False, links=None, verified=None,
+                 changed_times=None):
     """Visit by directory descriptor. Never descend through a link or an unrecognized entry."""
     if remove:
         fileops.require(expected is not None, 'Cleanup requires a fixture manifest')
     if expected is not None and links is None:
         links = internal_links(expected)
+    if verified is not None and changed_times is None:
+        changed_times = {}
 
-    def current(*, emptied=False):
-        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    def check_identity(info):
         identity = entry_id(info)
         if expected is not None:
             fileops.require(expected.get(relative) == identity, f'Fixture entry identity changed: {name}')
             if identity[2] != stat.S_IFDIR:
                 require_link_count(name, info.st_nlink, links[identity])
-            if verified is not None and not emptied:
-                row = verified[relative]
-                # Our own unlinks change ctime on any remaining names for this inode.
-                unlinked_alias = remove and identity[2] != stat.S_IFDIR and info.st_nlink < row['link_count']
-                fileops.require(info.st_mtime_ns == row['mtime_ns']
-                                and (unlinked_alias or info.st_ctime_ns == row['ctime_ns'])
-                                and (identity[2] != stat.S_IFREG or info.st_size == row['size']),
-                                f'{row["kind"].capitalize()} changed after validation: {relative or "."}')
         return identity
 
-    identity = current()
-    if identity[2] == stat.S_IFDIR:
+    def require_metadata(info, path):
+        row = verified[path]
+        times = changed_times.get(entry_id(info), (row['mtime_ns'], row['ctime_ns']))
+        fileops.require((info.st_mtime_ns, info.st_ctime_ns) == times
+                        and (not stat.S_ISREG(info.st_mode) or info.st_size == row['size']),
+                        f'{row["kind"].capitalize()} changed after validation: {path or "."}')
+
+    info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+    identity = check_identity(info)
+    kind = identity[2]
+    if verified is not None and (remove or kind != stat.S_IFDIR):
+        require_metadata(info, relative)
+    if kind == stat.S_IFDIR:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
         try:
-            fileops.require(entry_id(os.fstat(fd)) == identity, f'Fixture directory changed: {name}')
+            checked_directory_stat(fd, identity, name)
             for child in os.listdir(fd):
                 key = f'{relative}/{child}' if relative else child
-                yield from walk_entries(fd, child, key, expected, remove, links, verified)
+                yield from walk_entries(fd, child, key, expected, remove, links, verified, changed_times)
         finally:
             os.close(fd)
+        if verified is not None and not remove:
+            # Report changed descendant identities before their parent's timestamps.
+            require_metadata(info, relative)
     if remove:
-        # Removing children changes the parent directory's timestamps.
-        fileops.require(current(emptied=identity[2] == stat.S_IFDIR) == identity,
-                        f'Fixture entry changed during cleanup: {name}')
-        if identity[2] == stat.S_IFDIR:
-            os.rmdir(name, dir_fd=parent)
-        else:
-            os.unlink(name, dir_fd=parent)
-            links[identity] -= 1
+        parent_path = relative.rpartition('/')[0]
+        check_parent = verified is not None and bool(relative)
+        alias_fd = None
+        try:
+            if verified is not None and kind != stat.S_IFDIR and links[identity] > 1:
+                alias_fd = open_cleanup_alias(parent, name, kind)
+                held = os.fstat(alias_fd)
+                check_identity(held)
+                require_metadata(held, relative)
+            if check_parent:
+                parent_info = checked_directory_stat(parent, expected[parent_path], parent_path)
+                require_metadata(parent_info, parent_path)
+            final = os.stat(name, dir_fd=parent, follow_symlinks=False)
+            fileops.require(check_identity(final) == identity, f'Fixture entry changed during cleanup: {name}')
+            if verified is not None:
+                require_metadata(final, relative)
+            if kind == stat.S_IFDIR:
+                os.rmdir(name, dir_fd=parent)
+            else:
+                os.unlink(name, dir_fd=parent)
+                links[identity] -= 1
+            if check_parent:
+                # Only a successful removal of a direct child advances these timestamps.
+                parent_info = checked_directory_stat(parent, expected[parent_path], parent_path)
+                changed_times[expected[parent_path]] = (parent_info.st_mtime_ns, parent_info.st_ctime_ns)
+            if alias_fd is not None:
+                survivor = os.fstat(alias_fd)
+                check_identity(survivor)
+                row = verified[relative]
+                fileops.require(survivor.st_mtime_ns == row['mtime_ns']
+                                and (kind != stat.S_IFREG or survivor.st_size == row['size']),
+                                f'{row["kind"].capitalize()} changed during unlink: {relative}')
+                changed_times[identity] = (row['mtime_ns'], survivor.st_ctime_ns)
+            elif verified is not None:
+                changed_times.pop(identity, None)
+        finally:
+            if alias_fd is not None:
+                os.close(alias_fd)
     yield relative, identity
 
 
@@ -442,7 +521,7 @@ def main():
     if scan_mode:
         executables.update({path: fileops.digest(Path(path)) for path in ('/usr/bin/find', '/usr/bin/stat')})
     report = {'schema': 1, 'version': None if linux else fileops.command([binary, '--version']).stdout.decode().strip(), 'status': 'running', 'passed': False, 'all_metrics_won': False,
-              'cold_cache_unavailable': None,
+              'cold_cache_unavailable': None, 'cleanup_passed': False,
               'timestamp': datetime.now(timezone.utc).isoformat(), 'system': platform.platform(),
               'source_sha256': sources, 'executables': executables, 'volume': volume,
               'selection': {key: str(value) if isinstance(value, Path) else value for key, value in vars(a).items() if value is not None} | {'scratch': str(scratch), 'output': str(output)},
@@ -480,6 +559,7 @@ def main():
                 'Stale or unavailable pool counters do not negate API acceptance; physical optimization remains inconclusive without corroboration.',
                 'Pool counters do not establish per-file full physical sharing, exclusive storage savings or causal performance benefits.'])
     report['limits'].append('Cleanup checks entry identities, types, names and current mounts before removal. '
+                            'Source cleanup also checks the original modification and change times and regular file sizes. '
                             'Paths and mounts can still change between those checks and deletion.')
     report['limits'].append('After cache preparation the runner rechecks mounts, directory names and inode metadata '
                             'before each mutating command. Move and delete also recheck file sizes and modification and '
@@ -607,6 +687,7 @@ def main():
                 require_snapshot_links(expected, source_layout)
                 fileops.require(source_layout == relative_entries(source), 'Fixture source entries changed during setup')
                 source_entries = relative_entries(cleanup_root) if cleanup_root != source else source_layout
+                source_metadata = source_cleanup_metadata(cleanup_root, source, source_entries, expected)
                 protected = set(source_entries.values()) | {sentinel_id, entry_id(identity)}
                 sample_keep = {cleanup_root.name: source_entries[''], sentinel.name: sentinel_id}
                 bound.clear()
@@ -870,7 +951,8 @@ def main():
                                               'reference': reference, 'cache': cache, 'phase': phase}), flush=True)
                 if not linux_clone:
                     check_owned(binary, base, identity, {cleanup_root.name: source_entries},
-                                keep=sentinel_keep, sentinel_stream=sentinel_stream, remove=True)
+                                keep=sentinel_keep, sentinel_stream=sentinel_stream, remove=True,
+                                snapshots={cleanup_root.name: source_metadata})
                     source_pending = False
         if linux_clone: uncertain = True
         fileops.require(all(fileops.digest(Path(path)) == value for path, value in executables.items()), 'Executable changed')
@@ -900,9 +982,11 @@ def main():
             else:
                 # Deferred Linux source cleanup also waits for the final report checkpoint.
                 roots = {cleanup_root.name: source_entries} if source_pending else {}
+                snapshots = {cleanup_root.name: source_metadata} if source_pending else {}
                 roots[sentinel.name] = {'': sentinel_id}
                 require_fixture_base(base, identity)
-                check_owned(binary, base, identity, roots, keep={}, sentinel_stream=sentinel_stream, remove=True)
+                check_owned(binary, base, identity, roots, keep={}, sentinel_stream=sentinel_stream, remove=True,
+                            snapshots=snapshots)
                 require_fixture_base(base, identity)
                 base.rmdir()
                 report['cleanup_passed'] = not base.exists()
