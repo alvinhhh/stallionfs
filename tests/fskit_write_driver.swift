@@ -3651,6 +3651,16 @@ func removalRefusals(_ parent: URL) throws {
     let revokedFixture = try Fixture(parent,"remove-revoked"), revoked = try Mounted(revokedFixture,itemLimit:3)
     revoked.resource.revoke(); need(code(removal(revoked).1) == Int(EACCES),"revoked removal refused"); revoked.close(); namespaceReopened(revokedFixture,"file",inode:revokedFixture.id)
 }
+// Repeated 4 KiB cells can share a RAW reference, including across calls.
+// Give each cell in these bounded capacity tests its own contents.
+private func capacityPayload(_ chunk: Int) -> Data {
+    var data = Data(repeating: 0x5a, count: 65536)
+    for block in 0..<16 {
+        data[block * 4096] = UInt8(chunk * 16 + block)
+    }
+    return data
+}
+
 func removalFailures(_ parent: URL, required: FSItem.Attribute) throws {
     need(!required.isEmpty,"actual removal result requirements")
     for directory in [false,true] {
@@ -3687,8 +3697,8 @@ func removalFailures(_ parent: URL, required: FSItem.Attribute) throws {
             if scenario == 6 { v.removeCommitReceiptForTesting = { original,receipt in originalCommit = original; receipt.fence_succeeded = 0 } }
             if scenario == 7 { v.diagnosticBeforePrepare = {
                 // A bounded real capacity failure after the removal edit, in its same transaction.
-                let bytes = Data(repeating:7,count:65536)
                 for part in 0..<2 {
+                    let bytes = capacityPayload(part)
                     var writeReceipt = sfs_result()
                     let status = bytes.withUnsafeBytes { sfs_image_write(m.coreHandle,f.id,UInt64(part * bytes.count),$0.baseAddress,$0.count,&writeReceipt) }
                     if status != SFS_OK {
@@ -4991,8 +5001,8 @@ func renameReplacementFailures(_ parent: URL, required: FSItem.Attribute) throws
             if scenario == 2 { v.diagnosticBeforeCommit = { sfs_image_clear_read_cache(m.coreHandle); fault(7,1) } }
             if scenario == 6 { v.renameCommitReceiptForTesting = { original,receipt in originalCommit = original; receipt.fence_succeeded = 0 } }
             if scenario == 7 { v.diagnosticBeforePrepare = {
-                let payload = Data(repeating:0x5a,count:65536)
                 for index in 0..<8 {
+                    let payload = capacityPayload(index)
                     var r = sfs_result()
                     let status = payload.withUnsafeBytes { sfs_image_write(m.coreHandle,(f.child ?? f.item).inode,UInt64(index)*65536,$0.baseAddress,$0.count,&r) }
                     if status == SFS_OK { capacityCalls += 1; capacityBytes += UInt64(payload.count); continue }

@@ -15,7 +15,8 @@ PyObject *sfs_bridge_test_text(const char *, Py_ssize_t);
 enum sfs_status sfs_bridge_test_import_verify(sfs_image *, const sfs_verify_budget *, sfs_result *);
 enum sfs_status sfs_bridge_test_import_open(const char *, const char *, sfs_image **, sfs_result *);
 enum sfs_status sfs_bridge_test_import_close(sfs_image *, sfs_result *);
-enum sfs_status sfs_bridge_test_import_write(sfs_image *, sfs_inode, uint64_t, const void *, size_t, sfs_result *);
+enum sfs_status sfs_bridge_test_import_load(sfs_image *, uint64_t, const sfs_load_source *, sfs_result *);
+int sfs_bridge_test_import_hit(void);
 void *sfs_bridge_test_import_malloc(size_t);
 ssize_t sfs_bridge_test_import_pwrite(int, const void *, size_t, off_t);
 
