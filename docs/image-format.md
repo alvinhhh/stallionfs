@@ -1109,8 +1109,13 @@ earliest failing path for external hardlinks. The table is freed before
 the image is created.
 
 For a source reopen at depth D, the importer walks the inventory up once,
-then opens and checks each component going down. For D greater than zero
-it reads 2D inventory records, including the root. A 128-index stack spills
+then opens and checks each component going down. It checks the held root
+against its initial stat on each reopen and duplicates its descriptor only
+when returning the root. The eight records nearest the target stay on the
+stack for this walk. The walk reads D + max(0, D−9) inventory records,
+saving one more if the caller has the nonroot target record. Each path
+component still gets a no-follow name check and an open-descriptor stat.
+A 128-index stack spills
 full segments to the private name scratch file as needed, one KiB per
 additional group of up to 128 levels. Path reopening, directory sorting
 and xattr enumeration use this file at separate times. The scratch

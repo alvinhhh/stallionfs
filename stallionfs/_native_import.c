@@ -47,6 +47,7 @@ typedef struct {
     size_t identity_capacity, identity_used;
     uint64_t unique;
     int has_attributes;
+    record source_root;
     struct name_pool *pool;
     sfs_image *image;
 } importer;
@@ -224,11 +225,20 @@ static int identity_fd(importer *c, int fd, const uint64_t pair[2], int private)
 }
 /* Reopen one path using record-parent offsets and one held directory at a time.
  * No depth-sized path allocation, unbounded descriptor stack, or followed link. */
-static int open_record(importer *c, uint64_t target) {
-    int fd = fcntl(c->root,F_DUPFD_CLOEXEC,0);
-    if (fd < 0) { fail(c,"io",errno); return -1; }
+enum { NEAR_RECORDS = 8 };
+static int open_record(importer *c, uint64_t target, const record *known) {
+    if (target>=c->count) return fail(c,"source-changed",ESTALE);
+    if (poll(c) || check_fd(c,c->root,&c->source_root)) return -1;
+    /* A caller always owns the returned descriptor. The root is already
+     * held for the import, so only duplicate it when returning it directly. */
+    if (!target) {
+        int duplicate=fcntl(c->root,F_DUPFD_CLOEXEC,0);
+        return duplicate<0 ? fail(c,"io",errno) : duplicate;
+    }
+    int fd=c->root;
     record r;
-    if (get_record(c,0,&r) || check_fd(c,fd,&r)) goto failed;
+    struct { uint64_t index; record item; } near[NEAR_RECORDS];
+    unsigned held=0;
     /* Push each component once on ascent, then pop in forward path order.
      * No name enumeration or attribute mapping is active during a reopen.
      * Borrow their scratch file only for stretches deeper than the stack. */
@@ -242,13 +252,22 @@ static int open_record(importer *c, uint64_t target) {
             if (saved>c->directory_scratch) c->directory_scratch=saved;
             used=0;
         }
-        if (get_record(c,child,&r)) goto failed;
+        if (child==target && known) r=*known;
+        else if (get_record(c,child,&r)) goto failed;
         if (r.parent>=child) { fail(c,"source-changed",ESTALE); goto failed; }
+        if (held<NEAR_RECORDS) {
+            near[held].index=child;
+            near[held++].item=r;
+        }
         path[used++]=child;
     }
     while (used) {
         uint64_t child=path[--used];
-        if (current && get_record(c,child,&r)) goto failed;
+        if (!saved && used<held) {
+            if (near[used].index!=child) { fail(c,"source-changed",ESTALE); goto failed; }
+            if (poll(c)) goto failed;
+            r=near[used].item;
+        } else if (current && get_record(c,child,&r)) goto failed;
         if (child<=current || child>target || r.parent!=current ||
             (child==target)!=(used==0 && saved==0) || (child!=target && !S_ISDIR(r.captured.st_mode))) {
             fail(c,"source-changed",ESTALE); goto failed;
@@ -262,7 +281,7 @@ static int open_record(importer *c, uint64_t target) {
         int next=openat(fd,r.name,flags);
         if (next < 0) { fail(c,"io",errno); goto failed; }
         int failed=check_fd(c,next,&r);
-        if (close_fd(c,fd)) failed=1;
+        if (fd!=c->root && close_fd(c,fd)) failed=1;
         if (failed) { close_fd(c,next); return -1; }
         fd=next; current=child;
         if (!used && saved) {
@@ -273,7 +292,8 @@ static int open_record(importer *c, uint64_t target) {
     }
     return fd;
 failed:
-    close_fd(c,fd); return -1;
+    if (fd!=c->root) close_fd(c,fd);
+    return -1;
 }
 static int supported_stat(importer *c, const struct stat *st) {
     if (!(S_ISREG(st->st_mode)||S_ISDIR(st->st_mode)||S_ISLNK(st->st_mode))) return fail(c,"unsupported-kind",ENOTSUP);
@@ -697,6 +717,7 @@ static int inventory(importer *c) {
     record root={.parent=NONE,.first=0};
     if (fstat(c->root,&root.captured)) return fail(c,"io",errno);
     if (supported_stat(c,&root.captured) || put_record(c,0,&root)) return -1;
+    c->source_root=root;
     c->count=1;
     if (identity_capture(c,0,&root)) return -1;
     uint64_t next_inode=2;
@@ -708,7 +729,7 @@ static int inventory(importer *c) {
             if (r.first>=i || get_record(c,r.first,&owner)) return fail(c,"source-changed",ESTALE);
             r.inode=owner.inode;
         }
-        int fd=open_record(c,i); if (fd<0) return -1;
+        int fd=open_record(c,i,&r); if (fd<0) return -1;
         int failed=empty_acl(c,fd) || attributes(c,fd,&r,VALUE_CAPTURE);
         if (!failed && r.attributes!=r.attributes_end) c->has_attributes=1;
         if (!failed && S_ISREG(r.captured.st_mode)) failed=capture_ranges(c,fd,&r);
@@ -903,7 +924,7 @@ static int load_entry(void *context,sfs_inode id,sfs_load_entry *out) {
         if (get_record(c,r->parent,&parent)) return -1;
         out->parent=parent.inode;
     }
-    input->fd=open_record(c,i);
+    input->fd=open_record(c,i,r);
     if (input->fd<0) return -1;
     out->length=i ? r->length : 4;
     memcpy(out->name,i ? r->name : "repo",out->length);
@@ -991,7 +1012,7 @@ static int populate_extras(importer *c) {
         record r;
         if (poll(c) || get_record(c,i,&r)) return -1;
         if (r.first!=i || r.attributes==r.attributes_end) continue;
-        int fd=open_record(c,i); if (fd<0) return -1;
+        int fd=open_record(c,i,&r); if (fd<0) return -1;
         int failed=attributes(c,fd,&r,VALUE_LOAD) || check_fd(c,fd,&r);
         if (close_fd(c,fd)) failed=1;
         if (failed) return -1;
@@ -1081,7 +1102,7 @@ static int verify_directory(importer *c,uint64_t index,int fd,const record *r) {
     return found ? fail(c,"verification-mismatch",EIO) : 0;
 }
 static int read_target(importer *c,const record *r,char target[4097],size_t *length) {
-    int parent=open_record(c,r->parent);
+    int parent=open_record(c,r->parent,NULL);
     if (parent<0) return -1;
     struct stat before,after; int failed=0;
     if (fstatat(parent,r->name,&before,AT_SYMLINK_NOFOLLOW)) failed=fail(c,"io",errno);
@@ -1141,7 +1162,7 @@ static int compare(importer *c) {
     for (uint64_t i=0;i<c->count;i++) {
         c->current=i; if (poll(c)) return -1;
         record r,parent; if (get_record(c,i,&r) || (i && get_record(c,r.parent,&parent))) return -1;
-        int fd=open_record(c,i); if (fd<0) return -1;
+        int fd=open_record(c,i,&r); if (fd<0) return -1;
         sfs_entry entry; sfs_metadata_entry m;
         int failed=core(c,sfs_image_lookup(c->image,0,i ? parent.inode : SFS_ROOT_INODE,i ? r.name : "repo",i ? r.length : 4,&entry,&c->report->original));
         if (!failed && entry.inode!=r.inode) failed=fail(c,"verification-mismatch",EIO);

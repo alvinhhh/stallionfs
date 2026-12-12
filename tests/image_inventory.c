@@ -239,6 +239,7 @@ static void check_deep_reopen(void) {
         if (i + 1 < c.count) assert(!mkdirat(cur, "d", 0700));
         record r = {.parent=i ? i-1 : NONE, .length=1, .name="d"};
         assert(!fstat(cur, &r.captured) && !put_record(&c, i, &r));
+        if (!i) c.source_root = r;
         if (i + 1 < c.count) {
             int next = openat(cur, "d", O_DIRECTORY|O_RDONLY|O_CLOEXEC);
             assert(next >= 0 && !close(cur));
@@ -247,26 +248,42 @@ static void check_deep_reopen(void) {
     }
     struct stat last;
     assert(!fstat(cur, &last) && !close(cur));
-    const unsigned depths[] = {0, 1, 63, 64, 65, 127, 128, 129, 135, 256, 257, 384};
+    const unsigned depths[] = {0, 1, 7, 8, 9, 10, 63, 64, 65, 127, 128, 129, 135, 256, 257, 384};
     for (size_t j = 0; j < sizeof(depths)/sizeof(*depths); ++j) {
         unsigned depth = depths[j];
-        inventory_reads = 0;
-        cur = open_record(&c, depth);
         unsigned segments = depth ? (depth - 1) / 128 : 0;
-        assert(cur >= 0 && inventory_reads == (depth ? 2*depth + segments : 1));
-        assert(c.directory_scratch == segments * 128 * sizeof(uint64_t));
+        unsigned extra = depth > NEAR_RECORDS ? depth - NEAR_RECORDS - 1 : 0;
         record r;
-        assert(!get_record(&c, depth, &r) && !check_fd(&c, cur, &r));
-        if (depth == 384) assert(stable_stat(&r.captured, &last));
-        assert(!close(cur));
+        assert(!get_record(&c, depth, &r));
+        for (int known = 0; known <= 1; ++known) {
+            inventory_reads = 0;
+            cur = open_record(&c, depth, known ? &r : NULL);
+            assert(cur >= 0 && cur != fd && inventory_reads == depth + extra + segments - (known && depth));
+            assert(c.directory_scratch == segments * 128 * sizeof(uint64_t));
+            assert(!check_fd(&c, cur, &r));
+            if (depth == 384) assert(stable_stat(&r.captured, &last));
+            assert(!close(cur) && !check_fd(&c, fd, &c.source_root));
+        }
     }
+    /* A supplied record saves scratch reads, never the live checks. */
+    record stale;
+    assert(!get_record(&c, 1, &stale));
+    ++stale.captured.st_ino;
+    assert(open_record(&c, 1, &stale) < 0 && report.reason && !strcmp(report.reason, "source-changed"));
+    assert(!check_fd(&c, fd, &c.source_root));
+    report = (sfs_import_report){0};
+    ++c.source_root.captured.st_ino;
+    assert(open_record(&c, 1, NULL) < 0 && report.reason && !strcmp(report.reason, "source-changed"));
+    --c.source_root.captured.st_ino;
+    assert(!check_fd(&c, fd, &c.source_root));
+    report = (sfs_import_report){0};
     path_fault = names;
-    assert(open_record(&c, 384) < 0 && report.reason && !strcmp(report.reason, "source-changed"));
+    assert(open_record(&c, 384, NULL) < 0 && report.reason && !strcmp(report.reason, "source-changed"));
     path_fault = -1; report = (sfs_import_report){0};
     record bad;
     assert(!get_record(&c, 65, &bad));
     bad.parent = 65;
-    assert(!put_record(&c, 65, &bad) && open_record(&c, 135) < 0);
+    assert(!put_record(&c, 65, &bad) && open_record(&c, 135, NULL) < 0);
     assert(report.reason && !strcmp(report.reason, "source-changed"));
     assert(!close(scratch) && !close(names) && !close(fd));
 }
