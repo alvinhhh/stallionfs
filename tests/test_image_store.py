@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext
 import errno
 import os
 from pathlib import Path
+import plistlib
 import re
 import sys
 import subprocess
@@ -11,13 +12,83 @@ import tempfile
 import time
 import traceback
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
+from stallionfs import images
 from stallionfs.core import StallionError, Store, git, read_json, remove_tree, write_json
 if __package__:
     from .image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection, observe_seed_create
 else:
     from image_failure_diagnostics import failure_scope, observe_detach, detach_observation_selection, observe_seed_create
+
+
+def _held_file_eject_refused(error, device):
+    disk = device.removeprefix('/dev/')
+    if (not isinstance(error, images._CommandFailure) or error.__cause__ is not None or
+            error.returncode != 1 or error.args_native != ('/usr/sbin/diskutil', 'eject', device) or
+            error.stdout.strip() not in (b'', f'Eject failed for {disk}'.encode())):
+        return False
+    diagnostic = error.stderr.decode(errors='surrogateescape').removesuffix('\n')
+    match = re.fullmatch(
+        rf'Unmount of {re.escape(disk)} failed: at least one volume could not be unmounted\n'
+        rf'Unmount was dissented by PID {os.getpid()} \((/[^\n]+)\)\n'
+        rf'Dissenter parent PPID {os.getppid()} \((/[^\n]+)\)', diagnostic)
+    return match is not None and all(path.isprintable() for path in match.groups())
+
+
+def _expect_busy_move(move, workspace, image, point):
+    before = images.mounted(image)
+    if before is None or before['mountpoint'] != str(point):
+        raise StallionError(f'Expected mounted workspace at {point}')
+    backing = images._backing_identity(image)
+    node = images._device_identity(before['device'])
+    mounted, command = images.mounted, images._command
+    unchanged = True
+    eject_error = None
+
+    def observe_command(*args):
+        nonlocal eject_error
+        try:
+            return command(*args)
+        except (StallionError, OSError) as error:
+            if args == ('/usr/sbin/diskutil', 'eject', before['device']):
+                eject_error = error
+            raise
+
+    def observe(actual):
+        nonlocal unchanged
+        try:
+            result = mounted(actual)
+        except BaseException:
+            unchanged = False
+            raise
+        # The same continuation error can also mean a changed or vanished graph.
+        unchanged = unchanged and actual == image and result == before
+        return result
+
+    with patch.object(images, 'mounted', observe), patch.object(images, '_command', observe_command):
+        try:
+            move(workspace)
+        except (StallionError, OSError) as error:
+            if error is not eject_error or not unchanged:
+                raise
+            cause = error.__cause__
+            refused = (images._completed_eject_failure(error, before['device']) and
+                       type(cause) is StallionError and
+                       str(cause) == 'Image attachment did not become the same unmounted graph')
+            if not refused and not _held_file_eject_refused(error, before['device']):
+                raise
+            try:
+                still_owned = (images.mounted(image) == before and
+                               images._backing_identity(image) == backing and
+                               images._device_identity(before['device']) == node)
+            except Exception as inspection:
+                error.add_note(f'Could not verify held workspace: {inspection}')
+                still_owned = False
+            if not still_owned:
+                raise
+            return
+    raise AssertionError('Moving a workspace with an open file succeeded')
 
 
 class ImageFixture:
@@ -34,9 +105,11 @@ class ImageFixture:
         point = image.parent / 'volume' if image else None
         with failure_scope(self.base, image, workspace=workspace, mountpoint=point, stage=stage, expected=expected == 'busy'):
             try:
+                if expected == 'busy':
+                    return _expect_busy_move(method, *args, image=image, point=point)
                 return method(*args, **kwargs)
             except Exception as error:
-                if not (expected and isinstance(error, (StallionError, OSError))):
+                if not (expected is True and isinstance(error, (StallionError, OSError))):
                     if workspace:
                         self.failed.add(workspace)
                     else:
@@ -106,6 +179,135 @@ def image_fixture(store, base):
         except BaseException as error:
             _cleanup_notes(error, [], base)
             raise
+
+
+class BusyMoveFixtureTests(unittest.TestCase):
+    def test_busy_move_checks_refusal_and_retains_uncertain_workspace(self):
+        base = Path(self.enterContext(tempfile.TemporaryDirectory())).resolve()
+        workspace, sibling = 'a' * 32, 'b' * 32
+        store = Mock(root=base / 'store')
+        store.list.return_value = [
+            dict(id=w, backend='image', path=str(store.root / 'workspaces' / w / 'volume/repo'))
+            for w in (workspace, sibling)]
+        path = store.root / 'workspaces' / workspace
+        image, point = path / 'workspace.sparseimage', path / 'volume'
+        path.mkdir(parents=True, mode=0o700)
+        image.write_bytes(b'owned backing')
+        image.chmod(0o600)
+        identity = images._backing_identity(image)
+        device = '/dev/disk7'
+        entry = {'system-entities': [{'dev-entry': device}, {'dev-entry': '/dev/disk8s1', 'mount-point': str(point)}]}
+        mounted = dict(image=str(image), device=device, mountpoint=str(point),
+                       volume_device='/dev/disk8s1', attachment=plistlib.dumps(entry, fmt=plistlib.FMT_BINARY))
+        args = ('/usr/sbin/diskutil', 'eject', device)
+        stdout = b'Eject failed for disk7'
+        binary = '/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python'
+        pid, ppid = os.getpid(), os.getppid()
+        diagnostic = ('Unmount of disk7 failed: at least one volume could not be unmounted\n'
+                      f'Unmount was dissented by PID {pid} ({binary})\n'
+                      f'Dissenter parent PPID {ppid} ({binary})\n').encode()
+        direct_cases = {
+            'direct': {},
+            'direct-stdout': dict(stdout=stdout),
+            'wrong-pid': dict(stderr=diagnostic.replace(f'PID {pid} ('.encode(),
+                                                       f'PID {pid + 1} ('.encode(), 1)),
+            'wrong-ppid': dict(stderr=diagnostic.replace(f'PPID {ppid} ('.encode(),
+                                                        f'PPID {ppid + 1} ('.encode())),
+            'wrong-disk': dict(stderr=diagnostic.replace(b'disk7', b'disk9')),
+            'wrong-command': dict(args=('/usr/sbin/diskutil', 'unmount', device)),
+            'wrong-command-device': dict(args=(*args[:2], '/dev/disk9')),
+            'wrong-status': dict(returncode=2),
+            'wrong-message': dict(stderr=diagnostic.replace(b'dissented', b'denied')),
+            'wrong-stdout': dict(stdout=b'Eject failed for disk9'),
+            'relative-path': dict(stderr=diagnostic.replace(binary.encode(), binary[1:].encode(), 1)),
+            'control-in-path': dict(stderr=diagnostic.replace(b'/Library/', b'/Library/\t', 1)),
+            'extra-line': dict(stderr=diagnostic + b'\n'),
+            'direct-with-cause': {},
+            'direct-changed': {},
+            'direct-inaccessible': {},
+            'direct-backing-changed': {},
+            'direct-device-changed': {},
+        }
+        for case in ('errno', 'held', 'ownership', 'wrapped-ownership', 'changed', 'postcheck', 'success', *direct_cases):
+            with self.subTest(case=case):
+                if case in direct_cases:
+                    native = dict(args=args, returncode=1, stdout=b'', stderr=diagnostic)
+                    result = subprocess.CompletedProcess(**(native | direct_cases[case]))
+                else:
+                    result = subprocess.CompletedProcess(args, 1, b'', b'Volume failed to eject')
+                failure = images._CommandFailure(result.args, result)
+                if case == 'direct-with-cause':
+                    failure.__cause__ = StallionError('Image attachment did not become the same unmounted graph')
+                if case == 'errno':
+                    failure = OSError(errno.EBUSY, 'held open')
+                elif case == 'ownership':
+                    failure = StallionError('Image attachment changed before eject')
+
+                def move(identifier):
+                    self.assertEqual(identifier, workspace)
+                    if case != 'success':
+                        images.detach(image, point)
+
+                store.move.side_effect = move
+                store.unmount.reset_mock()
+                readings = [mounted, mounted, mounted]  # Fixture preflight and the two normal detach reads.
+                if case == 'ownership':
+                    readings[1] = failure
+                if case in ('held', 'changed', 'wrapped-ownership', 'postcheck'):
+                    recovery = None if case == 'changed' else mounted
+                    if case == 'wrapped-ownership':
+                        recovery = StallionError('Image attachment belongs to another user')
+                    readings.append(recovery)
+                postcheck = mounted
+                if case == 'direct-changed':
+                    postcheck = dict(mounted, volume_device='/dev/disk9s1')
+                elif case in ('postcheck', 'direct-inaccessible'):
+                    postcheck = OSError('inventory failed')
+                readings.append(postcheck)
+                with patch.object(images, 'mounted', side_effect=readings) as inventory, \
+                        patch.object(images, '_command', side_effect=failure) as eject, \
+                        patch.object(images, '_backing_identity', wraps=images._backing_identity) as backing, \
+                        patch.object(images, '_device_identity', return_value=(3, 4)) as node, \
+                        patch(__name__ + '.remove_tree') as remove:
+                    if case == 'direct-backing-changed':
+                        backing.side_effect = [identity, identity, identity, object()]
+                    if case == 'direct-device-changed':
+                        node.side_effect = [(3, 4), (3, 4), (3, 4), (5, 6)]
+
+                    def body():
+                        with image_fixture(store, base) as fixture:
+                            fixture.call(store.move, workspace, workspace=workspace, expected='busy')
+
+                    if case in ('held', 'direct', 'direct-stdout'):
+                        body()
+                        self.assertEqual([c.args for c in store.unmount.call_args_list],
+                                         [(workspace,), (sibling,)])
+                        remove.assert_called_once_with(base)
+                    else:
+                        with self.assertRaises(AssertionError if case == 'success' else type(failure)) as caught:
+                            body()
+                        if case != 'success':
+                            self.assertIs(caught.exception, failure)
+                        store.unmount.assert_called_once_with(sibling)
+                        remove.assert_not_called()
+                    if case in ('ownership', 'success'):
+                        eject.assert_not_called()
+                    else:
+                        eject.assert_called_once_with('/usr/sbin/diskutil', 'eject', device)
+                    if case in direct_cases:
+                        # A depleted mock also raises during inspection. Require the
+                        # precise reads that reached the intended refusal.
+                        mounts, files, devices = {
+                            'direct': (4, 4, 4),
+                            'direct-stdout': (4, 4, 4),
+                            'direct-changed': (4, 3, 3),
+                            'direct-inaccessible': (4, 3, 3),
+                            'direct-backing-changed': (4, 4, 3),
+                            'direct-device-changed': (4, 4, 4),
+                        }.get(case, (3, 3, 3))
+                        self.assertEqual(inventory.call_args_list, [call(image)] * mounts)
+                        self.assertEqual(backing.call_args_list, [call(image)] * files)
+                        self.assertEqual(node.call_args_list, [call(device)] * devices)
 
 
 class ImageRecoveryTests(unittest.TestCase):
@@ -336,7 +538,8 @@ class ImageRecoveryTests(unittest.TestCase):
                     context = patch.object(images, '_plist', side_effect=[inventory, inventory,
                         inventory if case == 'attached' else {'images': []}])
                 with context, patch.object(images, '_command', side_effect=command) as native, \
-                        patch.object(images.os.path, 'ismount', return_value=case in ('mounted', 'absent-mounted')):
+                        patch.object(images.os.path, 'ismount', side_effect=lambda _: (
+                            case == 'absent-mounted' or (case == 'mounted' and native.called))):
                     if case == 'success':
                         images.detach(image, point)
                     else:
@@ -739,8 +942,7 @@ for path in (root, root / 'directory', root / 'file', root / 'sparse', root / 'r
             self.assertEqual((second_repo / "file").read_bytes(), b"original\n")
             self.assertEqual((source / "file").read_bytes(), b"original\n")
             with (first_repo / "file").open("rb"):
-                with self.assertRaises((StallionError, OSError)):
-                    fixture.call(store.move, first["id"], workspace=first["id"], expected='busy')
+                fixture.call(store.move, first["id"], workspace=first["id"], expected='busy')
                 self.assertTrue(first_repo.is_dir())
             fixture.call(store.unmount, first["id"], workspace=first["id"])
             self.assertFalse(first_repo.exists())
