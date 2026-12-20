@@ -101,12 +101,11 @@ def continue_locked(store, a, record, spec, held):
             and not a.exists(a.root / 'workspaces' / record['workspace']), 'not-replaceable')
     _native.check_pending(record['workspace'], record)
     from ._native_create_authority import current
-    current(spec)
+    budget = current(spec)
     preflight_archive(a, record, Path(record['stage']))
     actors(record, spec, pending=True)
     runtime = git.qualified_runtime(spec['host'])
     require(runtime['contract'] == spec['runtime'] and spec['method'] == request.METHOD, 'runtime-changed')
-    require(spec['budget'] == request.DEFAULT_BUDGET or (type(spec['budget']) is dict and set(spec['budget']) == {'explicit'}), 'budget-policy-changed')
     base, metadata = store.object('seeds', record['seed'])
     require(pair(base.lstat()) == spec['seed_identity'] and metadata['commit'] == spec['commit']
             and metadata.get('backend', 'folder') == 'folder', 'seed-changed')
@@ -162,7 +161,7 @@ def continue_locked(store, a, record, spec, held):
     # No actor has ever started in a valid bootstrap prefix. Producer receives
     # held store/seed descriptors and does not open/flock the store a second time.
     response = store._build_owned_native_candidate(spec['seed'], name=spec['name'], jobs=spec['jobs'],
-        native_capacity_gib=spec['capacity_gib'], native_verification_budget=spec['budget'].get('explicit'),
+        native_capacity_gib=spec['capacity_gib'], native_verification_budget=budget,
         install_profile=spec['profile'] if spec['install'] else None, native_host=spec['host'], _held=held,
         _attempt={**value, 'parent': parent}, _resume=True)
     if spec['install']:

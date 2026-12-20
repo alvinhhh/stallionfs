@@ -19,6 +19,80 @@ class WriterAuthority(unittest.TestCase):
         self.fixture = CreateRecovery('test_success_repeated_calls_and_guarded_rename_syncs')
         self.fixture.setUp(); self.addCleanup(self.fixture.doCleanups)
 
+    def test_protocol_two_request_is_readable_but_has_no_writer_authority(self):
+        f = self.fixture
+        value = copy.deepcopy(f.proof)
+        spec = value['writer']['spec']
+        spec.update(protocol=2, method=request.LEGACY_METHOD, runtime={**_bundle.LEGACY_GIT_CONTRACT,
+            **{key: spec['runtime'][key] for key in ('payload_entries', 'payload_sha256', 'descriptor_sha256',
+                'executable_sha256', 'source_build_id', 'publisher')}})
+        value['writer']['spec_digest'] = request.digest(spec)
+        for actor in value['writer']['actors']:
+            actor.update(runtime=spec['runtime'], environment='native-git-empty-environment-v2')
+        request.schema(spec)
+        with self.assertRaises(recovery.Refusal) as caught:
+            authority.proof(f.meta, value)
+        self.assertEqual(caught.exception.code, 'unverified-writer')
+
+    def test_historical_completed_proof_keeps_its_recorded_default(self):
+        f = self.fixture
+        value = copy.deepcopy(f.proof)
+        writer = value['writer']
+        spec = writer['spec']
+        spec['budget'] = {
+            'policy': 'finite-traversal-v2-derived',
+            'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+            'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+        }
+        writer['spec_digest'] = request.digest(spec)
+        before = copy.deepcopy(value)
+        self.assertEqual(authority.proof(f.meta, value), writer)
+        with self.assertRaises(recovery.Refusal) as caught:
+            authority.current(spec)
+        self.assertEqual(caught.exception.code, 'budget-policy-changed')
+        self.assertEqual(value, before)
+
+    def test_writer_result_budget_must_agree_with_request(self):
+        f = self.fixture
+        default = copy.deepcopy(f.proof)
+        authority.proof(f.meta, default)
+        explicit = copy.deepcopy(default)
+        budget = explicit['result']['resources']['budget'].copy()
+        explicit['writer']['spec']['budget'] = {'explicit': budget}
+        explicit['writer']['spec_digest'] = request.digest(explicit['writer']['spec'])
+        explicit['result']['budget_explicit'] = True
+        authority.proof(f.meta, explicit)
+        cases = []
+        wrong_default = copy.deepcopy(default); wrong_default['result']['budget_explicit'] = True
+        cases.append(('default-flag', wrong_default))
+        wrong_explicit = copy.deepcopy(explicit); wrong_explicit['result']['budget_explicit'] = False
+        cases.append(('explicit-flag', wrong_explicit))
+        for key in sorted(budget):
+            wrong_limit = copy.deepcopy(explicit)
+            wrong_limit['result']['resources']['budget'][key] += 1
+            cases.append((key, wrong_limit))
+        for case, value in cases:
+            with self.subTest(case=case), self.assertRaises(recovery.Refusal) as caught:
+                authority.proof(f.meta, value)
+            self.assertEqual(caught.exception.code, 'result-budget-disagreement')
+
+    def test_malformed_result_budget_keeps_resource_schema_diagnostic(self):
+        f = self.fixture
+        cases = []
+        for field in ('budget_explicit', 'budget_saturated'):
+            value = copy.deepcopy(f.proof); value['result'][field] = 1
+            cases.append((field, value))
+        for limit in (True, 0, -1, 1 << 64, 1.0, '1', None):
+            value = copy.deepcopy(f.proof); value['result']['resources']['budget']['checks'] = limit
+            cases.append((repr(limit), value))
+        for budget in (None, [], {'checks': 1}, dict(f.proof['result']['resources']['budget'], extra=1)):
+            value = copy.deepcopy(f.proof); value['result']['resources']['budget'] = budget
+            cases.append((repr(budget), value))
+        for case, value in cases:
+            with self.subTest(case=case), self.assertRaises(recovery.Refusal) as caught:
+                authority.proof(f.meta, value)
+            self.assertEqual(caught.exception.code, 'invalid-result-resources')
+
     def test_complete_packet_survives_retired_stage_without_opening_logs(self):
         f = self.fixture
         authority.proof(f.meta, f.proof)

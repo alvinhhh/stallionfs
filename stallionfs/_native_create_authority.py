@@ -9,12 +9,26 @@ from ._native_create_recovery import require
 MAX_PACKET = 65536
 
 
-def current(spec):
+def recorded(spec):
     from . import _native_create_request as request
     request.schema(spec)
     require(spec['protocol'] == request.PROTOCOL and spec['method'] == request.METHOD,
             'unverified-writer')
-    runtime = spec['runtime']
+    qualified(spec['runtime'])
+
+
+def current(spec):
+    """Only a fresh request may select the installed default implementation."""
+    from . import _native_create_request as request
+    recorded(spec)
+    budget = spec['budget']
+    if budget == request.DEFAULT_BUDGET:
+        return None
+    require('explicit' in budget, 'budget-policy-changed')
+    return budget['explicit']
+
+
+def qualified(runtime):
     try:
         _bundle.git_contract({key: runtime[key] for key in set(_bundle.GIT_CONTRACT) | {'input_inventory_sha256'}}, architecture='arm64')
     except (ValueError, KeyError):
@@ -40,7 +54,9 @@ def proof(origin, created):
     require(type(value) is dict and set(value) == {'schema', 'spec_digest', 'spec', 'actors', 'preflight'}
             and type(value['schema']) is int and value['schema'] == 1, 'unverified-writer')
     require(len(json.dumps(value, sort_keys=True, allow_nan=False).encode()) <= MAX_PACKET, 'unverified-writer')
-    spec = value['spec']; current(spec)
+    spec = value['spec']
+    recorded(spec)
+    request.result_budget(spec, created['result'])
     require(value['spec_digest'] == request.digest(spec), 'unverified-writer')
     stage = Path(spec['stage'])
     require(stage.is_absolute() and stage.name == 'native-create-' + spec['transaction']

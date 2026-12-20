@@ -19,13 +19,13 @@ from unittest.mock import patch
 def native_creation(runtime_value=None):
     """Use admitted host Git in controlled tests; this grants no companion authority."""
     from stallionfs import _bundle, _native_create_authority as authority
-    from stallionfs import _native_create_git as git, _native_create_request as request
+    from stallionfs import _native_create_git as git
     from stallionfs._native_create_recovery import require
     value = runtime() if runtime_value is None else runtime_value
     expected = copy.deepcopy(value['contract'])
     executable, exec_path, live_check = value['executable'], value['exec_path'], value['check']
     architecture = platform.machine()
-    production_current = authority.current
+    production_current, production_qualified = authority.current, authority.qualified
     active = True
 
     def same_contract(candidate):
@@ -45,20 +45,21 @@ def native_creation(runtime_value=None):
                              architecture=architecture)
         return value
 
-    def current(spec):
-        request.schema(spec)
-        require(spec['protocol'] == request.PROTOCOL and spec['method'] == request.METHOD,
-                'unverified-writer')
+    def qualified(candidate):
         checked_runtime()
-        require(same_contract(spec['runtime']), 'fixture-runtime-changed')
-        _bundle.git_contract({key: spec['runtime'][key] for key in set(_bundle.GIT_CONTRACT) | {'input_inventory_sha256'}},
-                             architecture=architecture)
+        require(same_contract(candidate), 'fixture-runtime-changed')
         if architecture == 'arm64':
-            production_current(spec)
+            production_qualified(candidate)
+
+    def current(spec):
+        require(active, 'fixture-scope-ended')
+        return production_current(spec)
 
     try:
         checked_runtime()
-        with patch.object(git, 'qualified_runtime', checked_runtime), patch.object(authority, 'current', current):
+        with (patch.object(git, 'qualified_runtime', checked_runtime),
+              patch.object(authority, 'qualified', qualified),
+              patch.object(authority, 'current', current)):
             yield value
     finally:
         active = False

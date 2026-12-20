@@ -118,6 +118,111 @@ class CreationDisposal(unittest.TestCase):
         self.assertFalse(journal.exists())
         self.assertEqual(core.read_json(completion)['replacement'], record['replacement'])
 
+    def assert_refused(self, record, *, status='blocked', code=None):
+        before = self.snapshot()
+        with patch.object(request, 'publish', side_effect=AssertionError('unexpected publication')), \
+                patch.object(purge, 'execute', side_effect=AssertionError('unexpected deletion')):
+            for confirm in (False, True):
+                result = self.call(record, confirm)
+                self.assertEqual(result['status'], status, result)
+                self.assertFalse(result.get('eligible', False), result)
+                self.assertIs(result['files_removed'], None if status == 'interrupted' else False)
+                if code:
+                    self.assertEqual(result.get('code'), code, result)
+                self.assertEqual(self.snapshot(), before)
+
+    def successful_import(self, record):
+        # Rebind the recovery suite's complete synthetic receipt to this image.
+        from test_native_create_recovery import CreateRecovery
+        fixture = CreateRecovery()
+        try:
+            fixture.setUp()
+            result = fixture.record['result']
+        finally:
+            fixture.doCleanups()
+        image = Path(record['candidate']) / 'image.sfs'
+        image.touch(mode=0o600)
+        identity = recovery.pair(image.stat())
+        result['observed_file'] = result['identity']['file'] = identity
+        for operation in ('creation', 'original', 'commit', 'verify', 'close', 'reopen', 'reopen_close'):
+            result[operation].update(device=identity[0], inode=identity[1])
+        record.update(phase='import', creation_attempted=True, outcome=result['outcome'], result=result)
+        record['native_image'].update(result['identity'], anchor=result['anchor'])
+        recovery.completed_result(result, record['native_image'])
+        return result
+
+    def assert_missing_receipt_refused(self, record):
+        journal, _ = self.paths(record)
+        for outcome in ('missing', None, 'unknown', 'candidate-created', 'retained-incomplete', 'not-created'):
+            with self.subTest(outcome=outcome):
+                damaged = dict(record)
+                damaged.pop('result', None)
+                if outcome == 'missing':
+                    damaged.pop('outcome', None)
+                else:
+                    damaged['outcome'] = outcome
+                journal.write_bytes(request.encoded(damaged))
+                self.assert_refused(record, code='invalid-result-state')
+        for invalid in (None, [], False, 'invalid'):
+            with self.subTest(result=invalid):
+                journal.write_bytes(request.encoded(dict(record, result=invalid)))
+                self.assert_refused(record, code='invalid-result-resources')
+        journal.write_bytes(request.encoded(record))
+
+    def test_ambiguous_success_never_authorizes_disposal(self):
+        record = self.attempt()
+        result = self.successful_import(record)
+        journal, _ = self.paths(record)
+        journal.write_bytes(request.encoded(record))
+        self.assert_refused(record, code='installation-entered')
+        self.assert_missing_receipt_refused(record)
+        for damaged in (None, 0, False):
+            with self.subTest(damaged=damaged):
+                if damaged is None:
+                    del result['candidate_complete']
+                else:
+                    result['candidate_complete'] = damaged
+                journal.write_bytes(request.encoded(record))
+                self.assert_refused(record, code='invalid-result-state')
+
+    def test_protocol_mismatch_after_marker_removal_cannot_resume(self):
+        record = self.attempt()
+        journal, _ = self.paths(record)
+        publish = request.publish
+        def stop(a, path, value):
+            publish(a, path, value)
+            if any(item['path'] == 'native-create' and item.get('absent') for item in value['disposal']['entries']):
+                raise OSError('interrupted after marker removal')
+        with patch.object(request, 'publish', stop):
+            self.assertEqual(self.call(record)['status'], 'interrupted')
+        self.assertFalse((Path(record['stage']) / 'native-create').exists())
+        value = core.read_json(journal)
+        self.assertEqual(value['disposal']['spec']['protocol'], 3)
+        self.assert_missing_receipt_refused(value)
+        for protocol in (2, 3.0):
+            with self.subTest(protocol=protocol):
+                value['protocol'] = protocol
+                journal.write_text(json.dumps(value))
+                self.assert_refused(record, code='request-protocol')
+
+    def test_historical_default_purge_preserves_request_without_receipt(self):
+        for outcome in ('preparing', 'creation-attempted'):
+            with self.subTest(outcome=outcome):
+                record = self.attempt()
+                stage = Path(record['stage'])
+                journal, completion = self.paths(record)
+                spec = recovery.semantic(core.read_json(stage / 'create-spec.json'))
+                spec['budget'] = request.HISTORICAL_BUDGET.copy()
+                record.update(spec_digest=request.digest(spec), phase='import', outcome=outcome,
+                              creation_attempted=outcome == 'creation-attempted')
+                record['replacement']['parent_spec_digest'] = record['spec_digest']
+                (stage / 'create-spec.json').write_bytes(request.encoded(spec))
+                (stage / 'native-create').write_bytes(request.encoded(request.marker(record)))
+                journal.write_bytes(request.encoded(record))
+                self.assertEqual(self.call(record, False)['status'], 'preview')
+                self.assert_fenced_retry(record)
+                self.assertEqual(core.read_json(completion)['spec'], spec)
+
     def test_inspection_after_each_removal_keeps_truthful_progress(self):
         for boundary in ('input/repo', 'owned/image.sfs', 'native-create', 'create-spec.json', '.'):
             with self.subTest(boundary=boundary):
@@ -154,7 +259,7 @@ class CreationDisposal(unittest.TestCase):
                 raise OSError('historical fixture interruption after removal')
             return result
         # Only fixture construction models the formerly permitted v2 disposal.
-        with patch.object(authority, 'current', return_value=None), patch.object(request, 'publish', stop):
+        with patch.object(authority, 'recorded', return_value=None), patch.object(request, 'publish', stop):
             self.assertEqual(self.call(record)['status'], 'interrupted')
         self.assertFalse((Path(record['stage']) / 'input/repo').exists())
         return record
@@ -202,7 +307,7 @@ class CreationDisposal(unittest.TestCase):
 
     def test_retired_completion_reports_history_and_refuses_reused_stage(self):
         record = self.legacy_attempt()
-        with patch.object(authority, 'current', return_value=None):
+        with patch.object(authority, 'recorded', return_value=None):
             self.assertEqual(self.call(record)['status'], 'purged')
         before = self.snapshot()
         with patch.object(purge, 'execute', side_effect=AssertionError('completed deletion')) as execute:

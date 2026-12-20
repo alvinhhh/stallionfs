@@ -16,6 +16,7 @@ from native_writer_fixture import writer
 ARM = '9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700'
 INTEL = '020c08613be10d2d21d46a4defd6c4c98724b0af61426a9a2096e1bee48d546a'
 PRODUCTION_CURRENT = authority.current
+PRODUCTION_QUALIFIED = authority.qualified
 PRODUCTION_RUNTIME = git.qualified_runtime
 ORIGIN = dict(id='a' * 32, transaction='b' * 32, seed='c' * 64, commit='d' * 40,
               name='typed', branch=request.branch_name('typed', 'a' * 32), capacity_gib=1,
@@ -69,6 +70,7 @@ class TypedFeasibility(unittest.TestCase):
 
     def assert_restored(self):
         self.assertIs(authority.current, PRODUCTION_CURRENT)
+        self.assertIs(authority.qualified, PRODUCTION_QUALIFIED)
         self.assertIs(git.qualified_runtime, PRODUCTION_RUNTIME)
         self.actor.assert_not_called()
         self.clone.assert_not_called()
@@ -100,6 +102,18 @@ class TypedFeasibility(unittest.TestCase):
             self.assertIs(git.qualified_runtime(), value)
             authority.current(spec)
             self.assertGreater(self.admission.calls, 3)
+        self.refuses(lambda: authority.current(spec))
+
+    def test_controlled_intel_keeps_explicit_limits_and_revokes_qualification(self):
+        from stallionfs._native_create_recovery import BUDGET_KEYS
+        spec = spec_for(INTEL)
+        limits = {key: i for i, key in enumerate(sorted(BUDGET_KEYS), 1)}
+        spec['budget'] = {'explicit': dict(limits)}
+        with native_creation():
+            qualified = authority.qualified
+            self.assertEqual(authority.current(spec), limits)
+            self.refuses(lambda: qualified(contract(ARM)))
+        self.refuses(lambda: qualified(contract(INTEL)))
         self.refuses(lambda: authority.current(spec))
 
     def test_request_contract_mutations_and_missing_fields_refuse(self):
