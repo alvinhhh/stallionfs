@@ -16,8 +16,8 @@ RETENTION_COUNT = 32
 STALE_SECONDS = 7 * 86400
 
 
-def replace_json(path, value):
-    """Replace mutable state atomically; write_json remains create-only."""
+def replace_json(path, value, *, _new_move_parent=None):
+    """Publish a complete document. A missing MOVE owner must remain absent until publication."""
     fd, temporary = tempfile.mkstemp(prefix=f'.{path.name}.', dir=path.parent)
     try:
         with os.fdopen(fd, 'w', encoding='utf-8') as stream:
@@ -25,10 +25,23 @@ def replace_json(path, value):
             stream.write('\n')
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temporary, path)
+        if _new_move_parent is None:
+            os.replace(temporary, path)
+        else:
+            from . import _scan
+            _scan._publish_no_replace(_new_move_parent, Path(temporary).name, path.name)
+            os.fsync(_new_move_parent)
     finally:
         if os.path.lexists(temporary):
             os.unlink(temporary)
+
+
+def entry_exists(path):
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return False
+    return True
 
 
 def identity(path):
@@ -495,6 +508,10 @@ class Lifecycle:
                 replace_json(self.root / 'cleanup.json', value)
             return value
 
+    def _no_pending_restore(self, workspace):
+        if entry_exists(self.root / 'protected' / f'{workspace}.restored'):
+            raise core.StallionError('Pending restore requires an explicit workspace operation')
+
     def _no_pending_rollback(self, workspace):
         if os.path.lexists(self.root / 'journals' / f'{workspace}.json'):
             raise core.StallionError('Pending rollback requires an explicit workspace operation')
@@ -601,7 +618,7 @@ class Lifecycle:
                         eligible = self._eligible(workspace, now, observe=apply)
                         if eligible is None:
                             continue
-                        path, meta, state = eligible
+                        path, meta, state = eligible[:3]
                         if apply and meta.get('backend') == 'native-image':
                             from ._native_recovery import move_locked
                             moved = move_locked(self, workspace, selected=eligible)

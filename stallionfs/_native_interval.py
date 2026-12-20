@@ -6,12 +6,15 @@ from ._native_create_recovery import Admission, require
 FIELDS = {'lifecycle_version', 'interval_seed', 'ordinary_interval'}
 
 
-def load(a, path):
+def load(a, path, *, initializing=None):
     records = {}
     if a.exists(path / 'native-operations'):
         for name in a.names(path / 'native-operations'):
             require(re.fullmatch('[0-9a-f]{32}', name), 'binding-operation-schema')
-            records[name] = a.read(path / 'native-operations' / name / 'record.json')
+            archive = path / 'native-operations' / name / 'record.json'
+            if name == initializing and not a.exists(archive):
+                continue  # Explicit restore checks this directory before completing the first publication.
+            records[name] = a.read(archive)
     return records
 
 
@@ -174,7 +177,7 @@ def correlate_marker(records, marker, path, metadata, pending=None):
 
 class Index:
     def __init__(self, records, path, metadata, *, active_compound=None):
-        from ._native_binding import _same_evidence, _chain_member, completed_operation, closed_catalog_failure
+        from ._native_binding import _same_evidence, _chain_member, completed_operation, closed_catalog_failure, terminal_move
         self.origins, self.closes, self.tokens = {}, {}, {}
         self.closed_guards = []
         self.records = records
@@ -198,6 +201,9 @@ class Index:
                     and record['id'] == name and record.get('workspace') == path.name,
                     'interval-owner')
             core.native_target({'ownership': 'external-reference', 'native_image': record.get('target')})
+            if terminal_move(record, path, metadata, name):
+                require(name not in incoming, 'binding-move-owner')
+                continue
             if record.get('outcome') == 'complete':
                 completed_operation(record, path, metadata, name)
             elif closed_catalog_failure(record, path, metadata, name) is not None:

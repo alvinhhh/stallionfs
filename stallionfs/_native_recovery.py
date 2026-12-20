@@ -1,16 +1,19 @@
 """Owned catalog operations and recoverable, protected native directory moves."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import errno
+import hashlib
 import os
 from pathlib import Path
 import re
 import shlex
+import stat
 import time
 
 from . import _native, core
-from .lifecycle import identity, finite_time, STALE_SECONDS
+from .lifecycle import entry_exists, identity, finite_time, STALE_SECONDS
 
 CATALOG = ('native-snapshot', 'native-restore', 'native-catalog-observe')
 MOVES = ('native-retire', 'native-return')
@@ -854,10 +857,22 @@ def validate_intent(workspace, record, *, moving=False):
         core.Store._native_name(record.get('recovery_name'))
 
 
-def location(store, path, metadata, *, override=None, current=None):
+def _initial_location(path, metadata, proof):
+    original = metadata['native_image']
+    return {'schema': 1, 'workspace': path.name, 'transaction': metadata['transaction'],
+            'origin_target': original, 'collection': 'workspaces', 'parent': original['parent'],
+            'object': original['object'], 'file': original['file'], 'uuid': original['uuid'],
+            'operation': metadata['transaction'], 'complete': True, 'guard': proof.get('guard')}
+
+
+_UNRESOLVED = object()
+
+
+def location(store, path, metadata, *, override=None, current=_UNRESOLVED):
     """Validate current location separately from immutable installation evidence."""
     original = metadata['native_image']
-    if current is None:
+    # None is an already resolved legacy target, including during explicit restore.
+    if current is _UNRESOLVED:
         from ._native_binding import resolve
         current = resolve(store, path, metadata)
     live_object = current['parent'] if current else original['object']
@@ -868,10 +883,7 @@ def location(store, path, metadata, *, override=None, current=None):
         if path.parent != store.root / 'workspaces' or (current is None and original['parent'] != identity(path.parent)):
             raise core.StallionError('Native object has no confirmed current location')
         proof = core.read_json(path / 'native-install.json') if (path / 'native-install.json').exists() else {}
-        return {'schema': 1, 'workspace': path.name, 'transaction': metadata['transaction'],
-                'origin_target': original, 'collection': 'workspaces', 'parent': original['parent'],
-                'object': original['object'], 'file': original['file'], 'uuid': original['uuid'],
-                'operation': metadata['transaction'], 'complete': True, 'guard': proof.get('guard')}
+        return _initial_location(path, metadata, proof)
     if (not isinstance(record, dict) or type(record.get('schema')) is not int or record['schema'] != 1 or record.get('workspace') != path.name
             or record.get('transaction') != metadata['transaction'] or record.get('origin_target') != original
             or record.get('collection') not in ('workspaces', 'trash')
@@ -887,11 +899,16 @@ def location(store, path, metadata, *, override=None, current=None):
     return record
 
 
-def ready(store, path, metadata):
+def ready(store, path, metadata, *, _location=None, _initial_move=None, _admission=None):
     from ._native_create_authority import installed
     installed(path, metadata)
-    target = _native.installed_target(store, path, metadata)
-    proof = core.read_json(path / 'native-install.json')
+    target = _native.installed_target(store, path, metadata, _location=_location, _initial_move=_initial_move)
+    read = _admission.read if _admission is not None else core.read_json
+    _first_use(store, path, read(path / 'native-install.json'))
+    return target
+
+
+def _first_use(store, path, proof):
     first = proof.get('first_use')
     if (not isinstance(first, dict) or first.get('accepted') is not True
             or not isinstance(first.get('operation'), str) or not re.fullmatch('[0-9a-f]{32}', first['operation'])
@@ -901,7 +918,6 @@ def ready(store, path, metadata):
             or Path(first['write_probe']['path']).parent != store.root / 'workspaces' / path.name / 'volume/repo'
             or not re.fullmatch(r'\.stallionfs-write-[0-9a-f]{32}', Path(first['write_probe']['path']).name)):
         raise core.StallionError('Native recovery requires successful first managed use')
-    return target
 
 
 def absent(store, path):
@@ -972,11 +988,13 @@ def catalog_locked(store, path, metadata, action, name=None):
 
 
 def closed_baseline(store, path, metadata):
+    from ._native_binding import _move_guard
     _native.unmount_locked(store, path, metadata)
     metadata = core.read_json(path / 'meta.json')
     target = ready(store, path, metadata)
     absent(store, path)
     receipt = _native.guarded(target)
+    _move_guard(receipt, target)
     state = store._open(path.name, path, metadata)
     state.update(status='closed', closed_at=time.time(), native_idle={
         'generation': state['generation'], 'target': target, 'anchor': anchor(receipt),
@@ -985,20 +1003,29 @@ def closed_baseline(store, path, metadata):
     return state
 
 
+def _installation_pin(a, path):
+    file = path / 'native-install.json'
+    return a.files[file], a.raw_hashes[file]
+
+
 def eligible(store, path, metadata, state, now, *, observe=False):
+    from ._native_binding import _move_guard
+    from ._native_create_recovery import Admission, require
     if not store._valid_state(path.name, path, metadata, state, now): return None
-    target = ready(store, path, metadata)
-    absent(store, path)
-    baseline = state.get('native_idle')
-    if baseline is not None and (not isinstance(baseline, dict)
-            or baseline.get('generation') != state['generation'] or baseline.get('target') != target
-            or not finite_time(baseline.get('observed_at')) or baseline['observed_at'] > now
-            or not _valid_anchor(baseline.get('anchor'))
-            or not _native._consumed(baseline.get('guard'), target, baseline['anchor'])):
-        if observe: store._open(path.name, path, metadata)
-        return None
-    if baseline is None and not observe: return None
-    receipt = _native.guarded(target)
+    with contextlib.closing(Admission(store.root)) as a:
+        target = ready(store, path, metadata, _admission=a)
+        # First use is mutable and deliberately outside the binding fingerprint.
+        installation = _installation_pin(a, path)
+        absent(store, path)
+        _exact_move_pairs(store, path, metadata, target)
+        baseline = _move_lifecycle(state, path.name, target)
+        if baseline is not None and baseline['observed_at'] > now: return None
+        if baseline is None and not observe: return None
+        receipt = _native.guarded(target)
+        _move_guard(receipt, target)
+        a.read(path / 'native-install.json')
+        require(_installation_pin(a, path) == installation, 'binding-installation-changed')
+        a.check()
     if baseline is None or baseline['anchor'] != anchor(receipt):
         if observe:
             state = store._open(path.name, path, metadata)
@@ -1008,7 +1035,9 @@ def eligible(store, path, metadata, state, now, *, observe=False):
         return None
     since = state.get('closed_at') if state['status'] == 'closed' else baseline['observed_at']
     if not finite_time(since) or since > now or now - since < STALE_SECONDS: return None
-    return path, metadata, state
+    if not observe and not entry_exists(path / 'native-binding.json'):
+        raise core.StallionError('Native retirement requires a current binding. Mount or reconcile the offline image first.')
+    return path, metadata, state, installation
 
 
 def _no_external_references(store, target):
@@ -1020,14 +1049,297 @@ def _no_external_references(store, target):
                 raise core.StallionError('External registration conflicts with owned native movement')
 
 
-def _protection(store, workspace, metadata):
+def _protection(store, workspace, metadata, *, admission=None, generation=None):
+    from ._native_binding import _same_evidence
+    from ._native_create_recovery import semantic
     path = store.root / 'protected' / (workspace + '.json')
-    record = core.read_json(path)
-    if (record.get('id') != workspace or record.get('kind') != 'native-owned'
-            or record.get('transaction') != metadata['transaction']
-            or record.get('target') != metadata['native_image']):
+    record = admission.read(path) if admission else semantic(core.read_json(path))
+    if (set(record) != {'id', 'kind', 'transaction', 'target', 'generation', 'retired_at'}
+            or record['id'] != workspace or record['kind'] != 'native-owned'
+            or type(record['generation']) is not str or not re.fullmatch('[0-9a-f]{32}', record['generation'])
+            or generation is not None and record['generation'] != generation
+            or not finite_time(record['retired_at']) or record['transaction'] != metadata['transaction']
+            or not _same_evidence(record['target'], metadata['native_image'])):
         raise core.StallionError('Native protection does not match immutable ownership')
     return path
+
+
+def move_history(store, a, path, metadata, records, proof, *, pending=None):
+    """Each new source is the preceding published location, starting at installation."""
+    from ._native_binding import _same_evidence, move_record
+    from ._native_create_recovery import require, semantic
+    initial = _initial_location(path, metadata, proof)
+    locations = {metadata['transaction']: initial}
+    sources = {}
+    for name, row in records.items():
+        if row.get('operation') not in MOVES:
+            continue
+        current = move_record(row, path, metadata, name)
+        if current is not None:
+            require(name not in locations, 'binding-move-owner')
+            locations[name] = current
+        sources[name] = semantic(row['source_location'])
+    if pending is not None:
+        move_record(pending, path, metadata, pending['id'], pending=True)
+        require(pending['id'] not in locations, 'binding-move-owner')
+        tip = semantic(pending['source_location'])
+    else:
+        trash = path.parent == a.root / 'trash'
+        opposite = 'workspaces' if trash else 'trash'
+        require(not a.exists(a.root / opposite / path.name)
+                and not a.exists(a.root / 'protected' / (path.name + '.restored')), 'binding-move-location')
+        if trash:
+            require(a.exists(a.root / 'protected' / (path.name + '.json')), 'binding-retirement')
+            _protection(store, path.name, metadata, admission=a)
+        else:
+            require(not a.exists(a.root / 'protected' / (path.name + '.json')), 'binding-retirement')
+        location_path = path / 'native-location.json'
+        tip = a.read(location_path) if a.exists(location_path) else initial
+        require(type(tip.get('operation')) is str and tip.get('collection') == path.parent.name
+                and (tip is initial or tip['operation'] != metadata['transaction']), 'binding-move-location')
+        if tip is not initial:
+            require(_same_evidence(tip.get('parent'), identity(path.parent))
+                    and _same_evidence(tip.get('object'), identity(path))
+                    and _same_evidence(tip.get('file'), identity(path / 'image.sfs')), 'binding-move-location')
+    # A stale reset publishes no location. Check its source too, but never
+    # count it as a successor or use timestamps to choose between branches.
+    for source in sources.values():
+        require(_same_evidence(source, locations.get(source['operation'])), 'binding-move-owner')
+    require(_same_evidence(tip, locations.get(tip['operation'])), 'binding-move-owner')
+    seen = set()
+    while tip['operation'] != metadata['transaction']:
+        name = tip['operation']
+        require(name not in seen, 'binding-move-owner')
+        seen.add(name)
+        tip = sources[name]
+    require(len(seen) == len(locations) - 1, 'binding-move-owner')
+
+
+def _exact_move_pairs(store, path, metadata, target):
+    from ._native_binding import historical_target, _pair_guard, _same_evidence
+    from ._native_create_recovery import require
+    history = store.root / 'workspaces' / path.name
+    binding = path / 'native-binding.json'
+    if entry_exists(binding):
+        epoch = core.read_json(binding)
+        require(_same_evidence(epoch.get('origin_target'), metadata['native_image'])
+                and _same_evidence(epoch.get('admitted_target'), historical_target(history, metadata)),
+                'binding-move-identity')
+        _pair_guard(epoch.get('guard'), epoch['admitted_target'])
+    require(_same_evidence(target, historical_target(path, metadata))
+            and _same_evidence(identity(store.root / 'workspaces'), metadata['native_image']['parent'])
+            and _same_evidence(identity(path), target['parent'])
+            and _same_evidence(identity(path / 'image.sfs'), target['file']), 'binding-move-identity')
+
+
+def _move_lifecycle(state, workspace, target):
+    """Return the exact idle baseline, or None for a freshly opened workspace."""
+    from ._native_binding import _move_guard, _same_evidence
+    from ._native_create_recovery import require, semantic
+    state = semantic(state)
+    reason = 'binding-move-lifecycle'
+    fields = {'id', 'generation', 'status', 'enrolled', 'object', 'payload'}
+    require(state.get('id') == workspace and type(state.get('enrolled')) is bool
+            and type(state.get('generation')) is str and re.fullmatch('[0-9a-f]{32}', state['generation'])
+            and state.get('status') in ('open', 'closed')
+            and _same_evidence(state.get('object'), target['parent'])
+            and _same_evidence(state.get('payload'), target['file']), reason)
+    if state['status'] == 'open' and set(state) == fields:
+        return None
+    if state['status'] == 'closed':
+        fields.add('closed_at')
+        require(finite_time(state.get('closed_at')), reason)
+    baseline = state.get('native_idle')
+    require(state['enrolled'] and set(state) == fields | {'native_idle'}
+            and type(baseline) is dict
+            and set(baseline) == {'generation', 'target', 'anchor', 'observed_at', 'guard'}
+            and baseline['generation'] == state['generation']
+            and _same_evidence(baseline['target'], target)
+            and finite_time(baseline['observed_at']) and _valid_anchor(baseline['anchor']), reason)
+    _move_guard(baseline['guard'], target)
+    require(_same_evidence(anchor(baseline['guard']), baseline['anchor']), reason)
+    return baseline
+
+
+def _move_inputs(store, a, path, metadata, target, *, pending=None, initializing=None):
+    from ._native_binding import NAME, _same_evidence
+    from ._native_create_recovery import require, semantic
+    from ._native_interval import Index, correlate_marker, load
+    _exact_move_pairs(store, path, metadata, target)
+    store._no_pending_restore(path.name)
+    journals = a.root / 'journals'
+    for entry in a.names(journals):
+        if entry == path.name + '.json' or not re.fullmatch(r'[0-9a-f]{32}\.json', entry):
+            continue
+        other = a.read(journals / entry)
+        other_target = other.get('target') or other.get('native_image')
+        require(other.get('workspace') != path.name and other.get('transaction') != metadata['transaction']
+                and not (type(other_target) is dict and other_target.get('file') == target['file']),
+                'binding-move-owner')
+    require(_same_evidence(a.read(path / 'meta.json'), semantic(metadata)), 'binding-move-owner')
+    bound = a.exists(path / NAME)
+    if a.exists(path / 'native-reconciliations'):
+        require(bound and a.read(path / NAME).get('schema') == 2, 'reconciliation-basis')
+    history = a.root / 'workspaces' / path.name
+    records = load(a, path, initializing=initializing)
+    proof = sealed = None
+    if bound or 'origin' in metadata or a.exists(path / 'native-install.json'):
+        from ._native_binding import evidence, validate
+        fingerprint, proof = evidence(a, path, metadata)
+        _first_use(store, path, proof)
+    if bound:
+        binding = a.read(path / NAME)
+        validate(binding, metadata, fingerprint)
+        require(binding['publication_file_id'] == a.files[path / NAME][0][1], 'binding-publication-substitution')
+        if binding.get('schema') == 2:
+            # Pin the basis and every sealed raw file in this admission, even
+            # when the pending row matches the sealed bytes exactly.
+            from ._native_reconcile import read_basis
+            sealed = read_basis(a, path, metadata, binding.get('basis'), records=records)
+            require(pending is None or all(row['id'] != pending['id'] for row in sealed['scope']['inventory']),
+                    'binding-move-owner')
+    marker = path / 'native-mount.json'
+    mounted = a.read(marker) if a.exists(marker) else None
+    if mounted is not None:
+        require(mounted.get('state') == 'absent', 'binding-mount-uncertain')
+        correlate_marker(records, mounted, history, metadata, pending)
+    if sealed is not None:
+        owner = mounted.get('operation') if mounted is not None else None
+        if owner not in records or any(row['id'] == owner for row in sealed['scope']['inventory']):
+            require(mounted is not None and _same_evidence(mounted, sealed['marker'])
+                    and a.raw_hashes[marker] == sealed['marker_hash'], 'binding-resolution-marker')
+    if pending is not None:
+        name = pending['id']
+        require((name in records or name == initializing)
+                and (mounted is None or mounted.get('operation') != name), 'binding-move-owner')
+        records.pop(name, None)
+        reference = str(history / 'native-operations' / name / 'record.json')
+        for row in records.values():
+            edge = row.get('previous_unresolved')
+            require(type(edge) is not dict or edge.get('id') != name and edge.get('record') != reference,
+                    'binding-move-owner')
+    require(not Index(records, history, metadata).open, 'binding-open-interval')
+    if proof is not None:
+        move_history(store, a, path, metadata, records, proof, pending=pending)
+        if not bound:
+            # Old unbound moves can be resolved and returned under their exact
+            # original pairs. Legacy closes still require explicit reconciliation.
+            from ._native_reconcile import missing_closes
+            missing_closes(a, path, metadata, records, proof)
+    _no_external_references(store, target)
+    return not bound and proof is not None
+
+
+@contextlib.contextmanager
+def _move_inventory(root, path, pinned=None):
+    from ._native_create_recovery import Admission, require
+    if pinned is None:
+        with contextlib.closing(Admission(root)) as a:
+            yield a
+        return
+
+    # Keep the first inventory pinned across the guard. Reopen and validate
+    # each archive independently, retaining only one descriptor per directory.
+    operations = path / 'native-operations'
+
+    class Recheck(Admission):
+        def read(self, file):
+            value = super().read(file)
+            directory = file.parent
+            if directory.parent == operations:
+                require(self.bindings[directory] == pinned.bindings.get(directory), 'binding-move-owner')
+                del self.bindings[directory]
+                os.close(self.fds.pop(directory))
+            return value
+
+    with contextlib.closing(Recheck(root)) as a:
+        yield a
+    pinned.check()
+
+
+class _MoveCustody:
+    """Keep the admitted bytes and file identities across the directory rename."""
+    def __init__(self, a, path, metadata, record):
+        self.root, self.path, self.metadata = a.root, path, metadata
+        self.journal = a.root / 'journals' / (path.name + '.json')
+        self.archive = Path('native-operations') / record['id'] / 'record.json'
+        # The empty side of the move must still be the admitted collection.
+        self.collections = {a.root / side['collection']: side['parent'][:]
+                            for side in (record['source_location'], record['destination_location'])}
+        self.check_collections(a)
+        self.protection = a.root / 'protected' / self.journal.name
+        self.files = {}
+        for file in a.files:
+            if file in (self.journal, self.protection) or file.is_relative_to(path):
+                key = file.relative_to(path) if file.is_relative_to(path) else file
+                self.files[key] = a.files[file], a.raw_hashes[file]
+
+    def check_collections(self, admission=None):
+        from ._native_create_recovery import require
+        for parent, expected in self.collections.items():
+            require((admission is None or admission.bindings.get(parent) == expected)
+                    and identity(parent) == expected, 'binding-move-location')
+
+    def check(self, *, pinned=None):
+        from ._native_binding import historical_target
+        from ._native_create_recovery import require, safe
+        path = self.path
+        reason = 'binding-move-owner'
+        opposite = 'trash' if path.parent.name == 'workspaces' else 'workspaces'
+        with _move_inventory(self.root, path, pinned) as a:
+            require(not a.exists(self.root / opposite / path.name) and safe((path / 'image.sfs').lstat()), reason)
+            for key, expected in self.files.items():
+                file = path / key
+                a.read(file)
+                require((a.files[file], a.raw_hashes[file]) == expected, reason)
+            _exact_move_pairs(a, path, self.metadata, historical_target(path, self.metadata))
+            for key in (self.journal, Path('native-location.json'), Path('native-binding.json'), Path('native-mount.json')):
+                require(a.exists(path / key) == (key in self.files), reason)
+            for directory in ('native-operations', 'native-reconciliations'):
+                parent = path / directory
+                names = set(a.names(parent)) if a.exists(parent) else set()
+                if directory == 'native-operations' and self.archive not in self.files:
+                    if self.archive.parent.name in names:
+                        require(not a.exists(path / self.archive), reason)
+                        names.remove(self.archive.parent.name)
+                if directory == 'native-reconciliations':
+                    names = {name for name in names if not name.startswith('.')}
+                require(names == {key.parts[1] for key in self.files if key.parts[0] == directory}, reason)
+            a.check()
+        self.check_collections(a)
+
+    def accept(self, file, value):
+        from ._native_binding import _same_evidence
+        from ._native_create_recovery import Admission, require, semantic
+        self.check_collections()
+        with contextlib.closing(Admission(self.root)) as a:
+            raw = core.json.dumps(dict(format=1, **semantic(value)), sort_keys=True, indent=2, allow_nan=False) + '\n'
+            require(_same_evidence(a.read(file), semantic(value))
+                    and a.raw_hashes[file] == hashlib.sha256(raw.encode()).hexdigest(), 'binding-move-owner')
+            key = file.relative_to(self.path) if file.is_relative_to(self.path) else file
+            self.files[key] = a.files[file], a.raw_hashes[file]
+
+    def write(self, file, value, *, pinned=None):
+        self.check(pinned=pinned)
+        try:
+            _native._persist(file, value)
+        except BaseException:
+            # A fence may fail after replacement. Admit only the attempted
+            # document; otherwise the next check still requires the old one.
+            with contextlib.suppress(BaseException):
+                self.accept(file, value)
+            raise
+        self.accept(file, value)
+
+    def release_protection(self):
+        self.check()
+        self.protection.unlink()
+        del self.files[self.protection]
+
+    def publish(self, record):
+        self.write(self.path / self.archive, record)
+        self.write(self.journal, record)
+        self.check()
 
 
 def _save_move(operation, path):
@@ -1036,112 +1348,334 @@ def _save_move(operation, path):
     operation.persist()
 
 
-def recover_move(store, workspace):
-    """Resolve one actual location with a fresh guard; never repeat its rename."""
-    journal = store.root / 'journals' / (workspace + '.json')
-    record = core.read_json(journal)
-    validate_intent(workspace, record, moving=True)
-    if record['operation'] not in MOVES: raise core.StallionError('Expected retained native move')
-    metadata = record.get('metadata')
-    if not isinstance(metadata, dict) or metadata.get('id') != workspace:
-        raise core.StallionError('Native move metadata is malformed')
-    candidates = []
-    for key in ('source_location', 'destination_location'):
-        saved = record.get(key)
-        if not isinstance(saved, dict) or saved.get('collection') not in ('workspaces', 'trash'):
-            raise core.StallionError('Native move location is malformed')
-        path = store.root / saved['collection'] / workspace
-        if os.path.lexists(path): candidates.append((path, saved))
-    if len(candidates) != 1 or record['source_location']['collection'] == record['destination_location']['collection']:
-        raise core.StallionError('Native move has ambiguous actual locations; retained unchanged')
-    path, saved = candidates[0]
-    if core.read_json(path / 'meta.json') != metadata:
-        raise core.StallionError('Native moved metadata changed')
-    from ._native_create_authority import installed
-    installed(path, metadata)
-    target = _native.installed_target(store, path, metadata, _location=saved)
-    intended_source = store.root / record['source_location']['collection'] / workspace
-    if record['target'] != dict(target, directory=str(intended_source)):
-        raise core.StallionError('Native move intent target changed')
-    recorded_location = path / 'native-location.json'
-    if recorded_location.exists():
-        observed = core.read_json(recorded_location)
-        observed.pop('format', None)
-        prior = dict(record['source_location']); prior.pop('format', None)
-        if observed != prior:
-            # A destination record may have become durable before the failure.
-            location(store, path, metadata)
-            if (observed.get('operation') != record['id']
-                    or observed.get('collection') != saved['collection']):
-                raise core.StallionError('Unexpected native move location proof; retained unchanged')
-    protection_path = store.root / 'protected' / (workspace + '.json')
-    completed_location = record.get('current_location') or record.get('resolution', {}).get('current_location')
-    restored_complete = (isinstance(completed_location, dict)
-        and completed_location.get('collection') == 'workspaces'
-        and completed_location.get('complete') is True
-        and _native._consumed(completed_location.get('guard'), target))
-    if os.path.lexists(protection_path):
-        protection = _protection(store, workspace, metadata)
-    elif (path.parent == store.root / 'workspaces'
-          and (record.get('rename_attempted') is False
-               or restored_complete)):
-        # Either no move was admitted, or restored-location completion was
-        # durable before the existing protection was removed.
-        protection = None
+def _move_transition(journal, archive, at_source):
+    """Only a single archive-first publication may lead the journal."""
+    from ._native_binding import _same_evidence
+    from ._native_create_recovery import require
+    if _same_evidence(journal, archive):
+        return
+    reason = 'binding-move-publication'
+    recovery = {'resolution', 'recovery_failures', 'last_recovery_error'}
+    def without(row, keys):
+        return {k: v for k, v in row.items() if k not in keys}
+    if _same_evidence(without(journal, recovery), without(archive, recovery)):
+        require('resolution' not in journal or 'resolution' in archive, reason)
+        if archive.get('recovery_failures') == journal.get('recovery_failures'):
+            require('resolution' in archive and _same_evidence(archive.get('last_recovery_error'),
+                                                              journal.get('last_recovery_error')), reason)
+        else:
+            require(archive.get('recovery_failures') == journal.get('recovery_failures', 0) + 1, reason)
+        return
+    require(not recovery.intersection(journal) and not recovery.intersection(archive), reason)
+    changes = {'outcome', 'rename_attempted', 'current_location', 'stale_reset', 'current_guard',
+               'reset_error', 'error', 'failed_current_guard', 'native_image_result'}
+    require(_same_evidence(without(journal, changes), without(archive, changes)), reason)
+    before, after = journal['outcome'], archive['outcome']
+    if before == 'prepared' and not journal['rename_attempted']:
+        require(at_source and 'current_location' not in archive and
+                (after == 'incomplete' or after == 'prepared' and archive['rename_attempted']
+                 or after == 'complete' and archive.get('stale_reset')), reason)
+    elif before == 'prepared' and 'current_location' not in journal:
+        require(archive['rename_attempted'] and (after == 'incomplete'
+                or after == 'prepared' and 'current_location' in archive), reason)
+    elif before in ('prepared', 'complete') and 'current_location' in journal:
+        require((after == 'incomplete' or before == 'prepared' and after == 'complete')
+                and _same_evidence(journal['current_location'], archive.get('current_location')), reason)
     else:
-        raise core.StallionError('Native move protection is missing; retained unchanged')
-    absent(store, path)
-    _no_external_references(store, target)
+        require(before == 'complete' and journal.get('stale_reset') and after == 'incomplete'
+                and _same_evidence(journal['current_guard'], archive.get('current_guard')), reason)
+
+
+def _linked_protection(store, a, path, metadata, generation, *, release=None):
+    # write_json links its fully synced mkstemp before removing that name.
+    # No other two-link metadata is admitted, even during explicit restore.
+    from ._native_create_recovery import MAX_DOCUMENT_BYTES, require
+    parent = a.directory(path.parent)
+    def stamp(name):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        require(stat.S_ISREG(info.st_mode) and stat.S_IMODE(info.st_mode) == 0o600
+                and info.st_uid == os.getuid() and info.st_nlink == 2
+                and info.st_dev == a.bindings[path.parent][0] and info.st_size <= MAX_DOCUMENT_BYTES,
+                'binding-retirement')
+        return info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+    before = stamp(path.name)
+    names = [n for n in a.names(path.parent) if n.startswith('.' + path.name + '.')]
+    require(len(names) == 1 and re.fullmatch(r'\.' + re.escape(path.name) + r'\.[a-z0-9_]{8}', names[0])
+            and stamp(names[0]) == before, 'binding-retirement')
+    with core.json_read_limit(MAX_DOCUMENT_BYTES):
+        _protection(store, metadata['id'], metadata, generation=generation)
+    a.check()
+    require(stamp(path.name) == stamp(names[0]) == before, 'binding-retirement')
+    if release is not None:
+        require(release == (names[0], before), 'binding-retirement')
+        os.unlink(names[0], dir_fd=parent)
+        os.fsync(parent)
+        _protection(store, metadata['id'], metadata, admission=a, generation=generation)
+        pair, size, modified, _ = a.files[path]
+        require((pair[1], size, modified) == before[:3], 'binding-retirement')
+    return names[0], before
+
+
+def _pending_move(store, a, path, metadata, journal, target, *, restoring, initial=False, initializing=None):
+    from ._native_binding import _same_evidence, move_record, move_location
+    from ._native_create_recovery import MAX_DOCUMENT_BYTES, require, safe, semantic
+    workspace = path.name
+    name = journal['id']
+    directory = path / 'native-operations' / name
+    entries = a.names(directory) if a.exists(directory) else []
+    require('record.json' in entries or name == initializing, 'binding-move-owner')
+    # replace_json can stop before replacing the canonical archive. Only
+    # explicit restore may leave its private mkstemp remnants in place.
+    for entry in entries:
+        if entry == 'record.json':
+            continue
+        require(restoring and re.fullmatch(r'\.record\.json\.[a-z0-9_]{8}', entry), 'binding-move-owner')
+        info = os.stat(entry, dir_fd=a.directory(directory), follow_symlinks=False)
+        require(safe(info) and stat.S_IMODE(info.st_mode) == 0o600 and info.st_size <= MAX_DOCUMENT_BYTES
+                and info.st_dev == a.bindings[directory][0], 'binding-move-owner')
+    archive = a.read(directory / 'record.json') if 'record.json' in entries else dict(journal)
+    if initial:
+        require(_same_evidence(archive, journal), 'binding-move-publication')
+    previous = move_record(journal, path, metadata, name, pending=True)
+    current = move_record(archive, path, metadata, name, pending=True)
+    at_source = path.parent.name == archive['source_location']['collection']
+    _move_transition(journal, archive, at_source)
+    source = semantic(archive['source_location'])
+    destination = semantic(archive['destination_location'])
+    saved = source if at_source else destination
+    require((previous is None or previous['collection'] == saved['collection'])
+            and _same_evidence(source['parent'], identity(a.root / source['collection']))
+            and _same_evidence(destination['parent'], identity(a.root / destination['collection']))
+            and not a.exists(a.root / (destination if at_source else source)['collection'] / workspace)
+            and (not at_source or 'native_image_result' not in archive)
+            and (at_source or archive['rename_attempted'])
+            and (current is None or current['collection'] == saved['collection']), 'binding-move-location')
+    location_path = path / 'native-location.json'
+    observed = a.read(location_path) if a.exists(location_path) else None
+    late = initial and archive['outcome'] == 'incomplete'
+    if initial:
+        expected = None if source['operation'] == metadata['transaction'] else source
+        require(_same_evidence(observed, current if current is not None else expected), 'binding-move-location')
+    elif current is not None and not restoring:
+        require(_same_evidence(observed, current), 'binding-move-location')
+    elif current is not None or (observed is not None and not _same_evidence(observed, source)):
+        # Restore may have published a new consumed close just before losing
+        # its resolution. Only the guard can differ, never the owner or side.
+        move_location(observed, saved, name, target)
+    elif observed is None:
+        require(source['operation'] == metadata['transaction'], 'binding-move-location')
+
+    # Before retirement reopens the lifecycle, the baseline still names
+    # workspaces even if the rename has already reached trash.
+    state = a.read(store._state(workspace))
+    reopened = _move_lifecycle(state, workspace, archive['target']) is None
+    if (archive['operation'] == 'native-return' or archive['outcome'] == 'complete'
+            or 'resolution' in archive or 'stale_reset' in archive):
+        require(reopened, 'binding-move-lifecycle')
+    protection = a.root / 'protected' / (workspace + '.json')
+    require(not a.exists(protection.with_suffix('.restored')), 'binding-retirement')
+    linked = None
+    if initial:
+        require((reopened if late else at_source and reopened == (archive['operation'] == 'native-return'))
+                and a.exists(protection) == (path.parent.name == 'trash'), 'binding-move-publication')
+    if a.exists(protection):
+        info = os.stat(protection.name, dir_fd=a.directory(protection.parent), follow_symlinks=False)
+        if restoring and info.st_nlink == 2:
+            require(not initial and not reopened and at_source and archive['operation'] == 'native-retire'
+                    and not archive['rename_attempted'] and 'resolution' not in archive
+                    and archive['outcome'] in ('prepared', 'incomplete')
+                    and _same_evidence(observed, None if source['operation'] == metadata['transaction'] else source)
+                    and not {'failed_current_guard', 'reset_error'}.intersection(archive), 'binding-retirement')
+            linked = _linked_protection(store, a, protection, metadata, state['generation'])
+        else:
+            _protection(store, workspace, metadata, admission=a, generation=None if reopened else state['generation'])
+        require(not (archive.get('stale_reset') and archive['outcome'] == 'complete'), 'binding-retirement')
+    else:
+        # A return persists complete before unlink. A later failure can
+        # replace that outcome with incomplete while keeping its location.
+        released = reopened and current is not None and ('resolution' in journal or
+            'current_location' in journal and journal['outcome'] in ('complete', 'incomplete'))
+        require(path.parent.name == 'workspaces' and (not archive['rename_attempted'] or released),
+                'binding-retirement')
+        protection = None
+    return archive, saved, protection, linked
+
+
+def recover_move(store, workspace, *, restoring=False):
+    """Resolve one actual location with a fresh guard; never repeat its rename."""
+    from ._native_binding import _same_evidence, _move_guard, move_record
+    from ._native_create_recovery import Admission, require
+    journal = store.root / 'journals' / (workspace + '.json')
+    guard_error = None
     try:
-        receipt = _native.guarded(target)
+        with contextlib.closing(Admission(store.root)) as a:
+            published = a.read(journal) if a.exists(journal) else None
+            candidates = [a.root / collection / workspace for collection in ('workspaces', 'trash')
+                          if a.exists(a.root / collection / workspace)]
+            require(len(candidates) == 1, 'binding-move-location')
+            path = candidates[0]
+            initializing = None
+            if published is None:
+                # Older producers could lose their first journal, or downgrade
+                # a terminal archive after unlink. Both require independent custody.
+                from ._native_interval import load
+                require(restoring, 'binding-move-owner')
+                with contextlib.closing(Admission(store.root)) as discovery:
+                    owners = [(name, row) for name, row in load(discovery, path).items()
+                              if row.get('operation') in MOVES and row.get('outcome') in ('prepared', 'incomplete')
+                              and 'resolution' not in row]
+                if not owners:
+                    return None
+                require(len(owners) == 1 and owners[0][0] == owners[0][1].get('id'), 'binding-move-owner')
+                prior = owners[0][1]
+            else:
+                prior = dict(published)
+                if 'initializing' in prior:
+                    require(restoring and prior['initializing'] is True, 'binding-move-publication')
+                    del prior['initializing']
+                    initializing = prior.get('id')
+            initial = published is None or initializing is not None
+            validate_intent(workspace, prior, moving=True)
+            require(prior['operation'] in MOVES, 'binding-move-owner')
+            metadata = core.read_json(path / 'meta.json')
+            move_record(prior, path, metadata, prior['id'], pending=True)
+            if initial:
+                prepared = prior['outcome'] == 'prepared' and not prior['rename_attempted']
+                late = (published is None and prior['outcome'] == 'incomplete'
+                        and ('current_location' in prior or 'stale_reset' in prior))
+                require((prepared or late) and 'resolution' not in prior and 'recovery_failures' not in prior,
+                        'binding-move-publication')
+            side = 'source_location' if path.parent.name == prior['source_location']['collection'] else 'destination_location'
+            target = ready(store, path, metadata, _location=prior[side], _initial_move=prior if initial else None)
+
+            def check(a):
+                require(_same_evidence(a.read(journal) if a.exists(journal) else None, published), 'binding-move-owner')
+                _move_inputs(store, a, path, metadata, target, pending=prior, initializing=initializing)
+                controls = _pending_move(store, a, path, metadata, prior, target, restoring=restoring,
+                                         initial=initial, initializing=initializing)
+                absent(store, path)
+                a.check()
+                return controls
+
+            record, saved, protection, linked = check(a)
+            custody = _MoveCustody(a, path, metadata, record)
+            try:
+                receipt = _native.guarded(target)
+                _move_guard(receipt, target)
+            except BaseException as error:
+                guard_error = error
+            # Recheck the same controls after the guard, including a failed close.
+            # Do not write retry diagnostics into a substituted owner.
+            with _move_inventory(store.root, path, a) as again:
+                checked, _, held, sibling = check(again)
+                require(_same_evidence(checked, record) and held == protection and linked == sibling
+                        and a.files == again.files and a.raw_hashes == again.raw_hashes, 'binding-move-owner')
+            custody.check(pinned=a)
+            if initial:
+                if guard_error is not None:
+                    raise guard_error
+                from .lifecycle import replace_json
+                directory = path / 'native-operations' / prior['id']
+                archive = directory / 'record.json'
+                if initializing is not None and archive not in a.files:
+                    if directory not in a.bindings:
+                        os.mkdir(directory.name, mode=0o700, dir_fd=a.directory(directory.parent))
+                    replace_json(archive, prior, _new_move_parent=a.directory(directory))
+                    custody.accept(archive, prior)
+                os.fsync(a.directory(directory))
+                os.fsync(a.directory(directory.parent))
+                if published is None:
+                    custody.check(pinned=a)
+                    replace_json(journal, prior, _new_move_parent=a.directory(journal.parent))
+                    custody.accept(journal, prior)
+                else:
+                    require(_same_evidence(a.read(journal), published), 'binding-move-owner')
+                    custody.write(journal, prior, pinned=a)
+            if linked is not None and guard_error is None:
+                generation = a.read(store._state(workspace))['generation']
+                _linked_protection(store, a, protection, metadata, generation, release=linked)
+                custody.files[protection] = a.files[protection], a.raw_hashes[protection]
+        if not _same_evidence(record, prior):
+            # Catch up before another archive-first write, including a failed retry.
+            custody.write(journal, record)
+    except BaseException as secondary:
+        if guard_error is None or secondary is guard_error:
+            raise
+        # An uncertain owner cannot receive even a failure receipt.
+        raise guard_error from secondary
+    try:
+        if guard_error is not None:
+            raise guard_error
         # Fence both sides of an uncertain rename before releasing its journal.
         for key in ('source_location', 'destination_location'):
             core.sync_directory(store.root / record[key]['collection'])
         current = dict(saved, operation=record['id'], complete=True, guard=receipt)
-        _native._persist(path / 'native-location.json', current)
+        custody.write(path / 'native-location.json', current)
+        custody.check()
         store._open(workspace, path, metadata)
         record['resolution'] = {'current_location': current, 'prior_outcome': record['outcome']}
-        _native._persist(path / 'native-operations' / record['id'] / 'record.json', record)
-        _native._persist(journal, record)
-        if path.parent == store.root / 'workspaces' and protection is not None:
-            protection.unlink(); core.sync_directory(protection.parent)
-        journal.unlink(); core.sync_directory(journal.parent)
+        move_record(record, path, metadata, record['id'])
+        custody.publish(record)
+        if path.parent == store.root / 'workspaces':
+            if protection is not None:
+                _protection(store, workspace, metadata)
+                custody.release_protection()
+            # An earlier unlink may have succeeded before its fence failed.
+            core.sync_directory(store.root / 'protected')
     except BaseException as error:
         try:
             record['recovery_failures'] = record.get('recovery_failures', 0) + 1
             record['last_recovery_error'] = {'type': type(error).__name__, 'message': str(error),
                 'guard': getattr(error, 'native_current_guard', None)}
-            _native._persist(path / 'native-operations' / record['id'] / 'record.json', record)
-            _native._persist(journal, record)
+            custody.publish(record)
+        except BaseException as saving:
+            raise error from saving
+        try:
             error.native_candidate_result = record
         except BaseException:
             pass
+        raise
+    # Never recreate a released journal or downgrade its terminal archive.
+    try:
+        custody.check()
+        journal.unlink()
+        core.sync_directory(journal.parent)
+    except BaseException as error:
+        with contextlib.suppress(BaseException):
+            error.native_candidate_result = record
         raise
     return path, metadata, record
 
 
 def move_locked(store, workspace, *, restore=False, selected=None):
+    from ._native_binding import _move_guard, _same_evidence, move_record
+    from ._native_create_recovery import Admission, require, semantic
     journal = store.root / 'journals' / (workspace + '.json')
-    if journal.exists():
+    if entry_exists(journal):
         record = core.read_json(journal)
-        if record.get('operation') in MOVES:
-            if not restore: raise core.StallionError('Resolve the retained native move with explicit restore')
-            # Existing protection recovery has no new-slot admission check.
-            resolved = None
-            try:
-                with core.lock(store.root / 'locks/retention', blocking=False):
-                    path, metadata, resolved = recover_move(store, workspace)
-            except BaseException as error:
-                if resolved is not None:
-                    try:
-                        error.native_candidate_result = resolved
-                    except BaseException:
-                        pass
-                raise
-            if path.parent == store.root / 'workspaces':
-                return {'restored': workspace, 'mounted': False, 'next': 'sfs mount ' + workspace,
-                        'native_operation': resolved}
-        else: _native.check_pending(workspace, record)
+        if record.get('operation') not in MOVES:
+            _native.check_pending(workspace, record)
+            raise core.StallionError('Resolve the pending native operation before moving the workspace')
+        if not restore:
+            raise core.StallionError('Resolve the retained native move with explicit restore')
+    if restore:
+        # Existing protection recovery has no new-slot admission check.
+        resolved = None
+        try:
+            with core.lock(store.root / 'locks/retention', blocking=False):
+                recovery = recover_move(store, workspace, restoring=True)
+                if recovery is not None:
+                    path, metadata, resolved = recovery
+        except BaseException as error:
+            if resolved is not None:
+                try:
+                    error.native_candidate_result = resolved
+                except BaseException:
+                    pass
+            raise
+        if resolved is not None and path.parent == store.root / 'workspaces':
+            return {'restored': workspace, 'mounted': False, 'next': 'sfs mount ' + workspace,
+                    'native_operation': resolved}
     source = 'trash' if restore else 'workspaces'
     destination = 'workspaces' if restore else 'trash'
     path, metadata = store.object(source, workspace)
@@ -1160,50 +1694,99 @@ def move_locked(store, workspace, *, restore=False, selected=None):
     completed = None
     try:
         with admission:
-            if restore: _protection(store, workspace, metadata)
+            protection = store.root / 'protected' / (workspace + '.json')
+            with contextlib.closing(Admission(store.root)) as a:
+                unbound = _move_inputs(store, a, path, metadata, target)
+                if not restore and path / 'native-install.json' in a.files:
+                    require(len(selected) == 4 and selected[3] == _installation_pin(a, path),
+                            'binding-installation-changed')
+                location_path = path / 'native-location.json'
+                if location_path not in a.files and a.exists(location_path):
+                    a.read(location_path)
+                admitted = a.read(store._state(workspace))
+                idle = _move_lifecycle(admitted, workspace, target)
+                require(not a.exists(journal) and not a.exists(final), 'binding-move-owner')
+                if restore:
+                    require(idle is None, 'binding-move-lifecycle')
+                    _protection(store, workspace, metadata, admission=a)
+                else:
+                    require(idle is not None and _same_evidence(admitted, semantic(state)), 'binding-move-lifecycle')
+                    require(not a.exists(protection), 'binding-retirement')
+                a.check()
+            stale = None
+            if unbound and not restore:
+                # A changed anchor can invalidate an old idle baseline without
+                # granting an unbound image permission to move.
+                try:
+                    _move_guard(_native.guarded(target, expected_anchor=idle['anchor']), target)
+                except BaseException as error:
+                    if not getattr(error, 'native_anchor_mismatch', False):
+                        raise
+                    _move_guard(getattr(error, 'native_current_guard', None), target)
+                    stale = error
+                else:
+                    raise core.StallionError('Native retirement requires a current binding. Mount or reconcile the offline image first.')
             import uuid
             operation_id = uuid.uuid4().hex
             old_location = location(store, path, metadata)
             new_location = dict(old_location, collection=destination, parent=identity(final.parent),
                                 object=target['parent'], file=target['file'], uuid=target['uuid'],
                                 operation=operation_id, complete=False, guard=None)
-            operation = _native.Operation(store, path, 'native-return' if restore else 'native-retire', target,
-                operation_id=operation_id, details={'metadata': metadata, 'source_location': old_location,
-                    'destination_location': new_location, 'rename_attempted': False})
-            protection = store.root / 'protected' / (workspace + '.json')
+            action = 'native-return' if restore else 'native-retire'
+            details = dict(metadata=metadata, source_location=old_location,
+                           destination_location=new_location, rename_attempted=False)
+            intent = dict(details, operation=action, id=operation_id, target=target, workspace=workspace,
+                          outcome='prepared', helpers=[], child_pending=False, previous_unresolved=None)
+            move_record(intent, path, metadata, operation_id, pending=True)
+            custody = _MoveCustody(a, path, metadata, intent)
+            operation = _native.Operation(store, path, action, target, operation_id=operation_id,
+                                          details=details, move_custody=custody)
             try:
                 operation.persist()
                 if not restore:
                     if os.path.lexists(protection): raise core.StallionError('Existing protection requires explicit restore')
-                    core.write_json(protection, {'id': workspace, 'kind': 'native-owned',
-                        'transaction': metadata['transaction'], 'target': metadata['native_image'],
-                        'generation': state['generation'], 'retired_at': time.time()})
+                    marker = {'id': workspace, 'kind': 'native-owned', 'transaction': metadata['transaction'],
+                              'target': metadata['native_image'], 'generation': admitted['generation'], 'retired_at': time.time()}
+                    core.write_json(protection, marker)
+                    custody.accept(protection, marker)
                     core.sync_directory(protection.parent)
-                expected = None if restore else state['native_idle']['anchor']
+                expected = None if restore else idle['anchor']
                 def held(token):
-                    if not restore and core.read_json(store._state(workspace)) != state:
-                        error = core.StallionError('Native lifecycle changed before retirement')
+                    if not _same_evidence(semantic(core.read_json(store._state(workspace))), admitted):
+                        error = core.StallionError('Native lifecycle changed before movement')
                         error.native_lifecycle_mismatch = True
                         raise error
                     absent(store, path)
                     _no_external_references(store, target)
+                    _exact_move_pairs(store, path, metadata, target)
+                    _protection(store, workspace, metadata, generation=None if restore else admitted['generation'])
+                    location_path = path / 'native-location.json'
+                    require(not entry_exists(final) and _same_evidence(identity(final.parent), new_location['parent'])
+                            and (_same_evidence(core.read_json(location_path), old_location) if entry_exists(location_path)
+                                 else old_location['operation'] == metadata['transaction']), 'binding-move-location')
                     token.verify(target)
                     operation.record['rename_attempted'] = True
                     operation.persist()
                     from ._scan import move
+                    custody.check_collections()
                     move(path, final)
                     token.verify(dict(target, directory=str(final)))
                     core.sync_directory(path.parent); core.sync_directory(final.parent)
+                if stale is not None:
+                    raise stale
                 receipt = _native.guarded(target, held, expected_anchor=expected)
+                _move_guard(receipt, target)
                 current = dict(new_location, complete=True, guard=receipt)
-                _native._persist(final / 'native-location.json', current)
+                custody.path = final
+                custody.write(final / 'native-location.json', current)
                 operation.record['current_location'] = current
                 _save_move(operation, final)
                 store._open(workspace, final, metadata)
                 if restore:
                     operation.record['outcome'] = 'complete'
                     operation.persist()
-                    protection.unlink(); core.sync_directory(protection.parent)
+                    _protection(store, workspace, metadata)
+                    custody.release_protection(); core.sync_directory(protection.parent)
                 operation.finish()
                 completed = {'restored' if restore else 'retired': workspace, 'mounted': False,
                         'next': 'sfs mount ' + workspace if restore else 'sfs restore ' + workspace,
@@ -1213,19 +1796,34 @@ def move_locked(store, workspace, *, restore=False, selected=None):
                 # Rename may complete before its caller sees an error. Locate the
                 # archive by the immutable object; the top-level journal stays fixed.
                 actual = final if os.path.lexists(final) and not os.path.lexists(path) else path
-                operation.path = actual
+                if getattr(operation, 'releasing_journal', False):
+                    with contextlib.suppress(BaseException):
+                        error.native_candidate_result = operation.record
+                    raise
+                custody.path = operation.path = actual
                 operation.directory = actual / 'native-operations' / operation.record['id']
+                try:
+                    custody.check()
+                except BaseException as secondary:
+                    raise error from secondary
                 receipt = getattr(error, 'native_current_guard', None)
                 if (not restore and (getattr(error, 'native_anchor_mismatch', False)
                                          or getattr(error, 'native_lifecycle_mismatch', False))
                         and actual == path and _native._consumed(receipt, target)):
                     try:
+                        _move_guard(receipt, target)
                         store._open(workspace, path, metadata)
                         operation.record.update(stale_reset=True, current_guard=receipt)
-                        protection.unlink(); core.sync_directory(protection.parent)
+                        custody.check()
+                        _protection(store, workspace, metadata)
+                        custody.release_protection(); core.sync_directory(protection.parent)
                         operation.finish()
                         return None
                     except BaseException as reset_error:
+                        if getattr(operation, 'releasing_journal', False):
+                            with contextlib.suppress(BaseException):
+                                reset_error.native_candidate_result = operation.record
+                            raise
                         operation.record['reset_error'] = type(reset_error).__name__
                 _failure(error, operation)
                 raise

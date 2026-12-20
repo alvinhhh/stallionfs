@@ -42,18 +42,23 @@ def legacy_closes(records, path, metadata, endpoints):
     return guards
 
 
-def scope(a, path, metadata, records, stable, target):
-    from ._native_binding import evidence
-    from ._native_interval import FIELDS
-    fingerprint, proof = evidence(a, path, metadata)
+def missing_closes(a, path, metadata, records, proof):
     from ._native_binding import archive_anchor
     marker_path = path / 'native-mount.json'
     marker = a.read(marker_path) if a.exists(marker_path) else None
     # Discover only the exact missing predicate after all other archive checks.
     # This temporary value is never published or used as a binding basis.
     provisional = {'scope': {'endpoints': sorted(records)}, 'guard': proof['guard']}
-    _, missing = archive_anchor(records, path, metadata, marker, proof,
+    _, missing = archive_anchor(records, a.root / 'workspaces' / path.name, metadata, marker, proof,
                                 reconciliation=provisional, collect_legacy=True)
+    return missing
+
+
+def scope(a, path, metadata, records, stable, target):
+    from ._native_binding import evidence
+    from ._native_interval import FIELDS
+    fingerprint, proof = evidence(a, path, metadata)
+    missing = missing_closes(a, path, metadata, records, proof)
     endpoints = sorted(missing)
     require(endpoints, 'reconciliation-no-legacy-ambiguity')
     return dict(workspace=path.name, transaction=metadata['transaction'], fingerprint=fingerprint,
@@ -64,7 +69,7 @@ def scope(a, path, metadata, records, stable, target):
                 acceptance=proof.get('first_use'))
 
 
-def validate_scope(a, path, metadata, receipt):
+def validate_scope(a, path, metadata, receipt, *, records=None):
     from ._native_binding import evidence, _same_evidence, _pair_guard
     from ._native_interval import load
     require(type(receipt) is dict and set(receipt) == {'schema', 'id', 'authority', 'scope', 'scope_digest', 'marker', 'marker_hash', 'guard', 'complete'}
@@ -83,7 +88,8 @@ def validate_scope(a, path, metadata, receipt):
     for name in ('meta.json', 'native-create.json', 'native-install.json'):
         require(a.raw_hashes.get(path / name) == sealed['evidence_hashes'].get(name), 'reconciliation-evidence-changed')
     core.native_target({'ownership': 'external-reference', 'native_image': sealed['target']})
-    records = load(a, path)
+    if records is None:
+        records = load(a, path)
     require(type(sealed['inventory']) is list and type(sealed['endpoints']) is list, 'reconciliation-scope')
     names = []
     for row in sealed['inventory']:
@@ -94,11 +100,13 @@ def validate_scope(a, path, metadata, receipt):
                 and a.raw_hashes[path / 'native-operations' / name / 'record.json'] == row['sha256'], 'reconciliation-history-changed')
     require(names == sorted(set(names)) and sealed['endpoints'] == sorted(set(sealed['endpoints']))
             and set(sealed['endpoints']) <= set(names), 'reconciliation-scope')
-    legacy_closes(records, path, metadata, sealed['endpoints'])
+    history = a.root / 'workspaces' / path.name
+    sealed_records = {name: records[name] for name in names}
+    legacy_closes(sealed_records, history, metadata, sealed['endpoints'])
     _pair_guard(receipt['guard'], sealed['target'])
     require(receipt['guard'].get('physical_end') == receipt['guard']['committed_end'], 'reconciliation-physical-end')
     from ._native_binding import archive_anchor
-    closed, missing = archive_anchor({name: records[name] for name in names}, path, metadata,
+    closed, missing = archive_anchor(sealed_records, history, metadata,
                             receipt['marker'], proof, reconciliation=receipt, collect_legacy=True)
     require(sorted(missing) == sealed['endpoints'], 'reconciliation-widened-scope')
     require(all(_same_evidence(closed[k], receipt['guard'][k]) for k in
@@ -112,7 +120,7 @@ def binding_basis(a, path, receipt):
     return dict(version=1, reconciliation=receipt['id'], sha256=a.raw_hashes[location], scope_digest=receipt['scope_digest'])
 
 
-def read_basis(a, path, metadata, basis):
+def read_basis(a, path, metadata, basis, *, records=None):
     require(type(basis) is dict and set(basis) == {'version', 'reconciliation', 'sha256', 'scope_digest'}
             and type(basis['version']) is int and basis['version'] == 1
             and type(basis['reconciliation']) is str and re.fullmatch('[0-9a-f]{32}', basis['reconciliation']), 'reconciliation-basis')
@@ -123,7 +131,7 @@ def read_basis(a, path, metadata, basis):
     receipt = a.read(location)
     require(a.raw_hashes[location] == basis['sha256'] and receipt.get('id') == basis['reconciliation']
             and receipt.get('scope_digest') == basis['scope_digest'], 'reconciliation-basis')
-    validate_scope(a, path, metadata, receipt)
+    validate_scope(a, path, metadata, receipt, records=records)
     return receipt
 
 

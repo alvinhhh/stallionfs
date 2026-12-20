@@ -3008,6 +3008,14 @@ class Workspaces(unittest.TestCase):
                             with lock(target, *args, **kwargs): yield
                             target_name = {'root': '.lock', 'retention': 'retention', 'workspace': 'workspace-' + workspace}.get(boundary)
                             if Path(target).name == target_name:
+                                if action == 'return' and boundary == 'retention':
+                                    # Discovery releases this lock before the ordinary return.
+                                    if not rename.called:
+                                        return
+                                    trash = self.store.root / 'trash' / workspace
+                                    rename.assert_called_once_with(trash, path)
+                                    self.assertFalse(os.path.lexists(trash))
+                                    self.assertTrue(path.is_dir())
                                 raise primary
                         @contextmanager
                         def closing_lease(value):
@@ -3036,9 +3044,89 @@ class Workspaces(unittest.TestCase):
                             self.assertFalse(response['mounted'])
                             if action == 'retire': path = self.store.root / 'trash' / workspace
                         self.assertEqual(read_json(path / 'native-operations' / operation['id'] / 'record.json')['outcome'], 'complete')
+                        if action == 'return':
+                            self.assertEqual(operation['operation'], 'native-return')
+                            archive = path / 'native-operations' / operation['id'] / 'record.json'
+                            self.assertEqual(read_json(archive), {'format': 1, **operation})
+
+    def test_owned_native_return_discovery_close_failure_preserves_protected_trash(self):
+        import stat
+        from stallionfs import core, _native_recovery, _scan
+        from stallionfs.lifecycle import STALE_SECONDS
+        seed = self.prepare()
+        with self.native_controller_fixture(), self.native_wall_clock() as now:
+            workspace = self.store.create(seed['id'], backend='native-image', capacity_gib=1)['id']
+            self.store.unmount(workspace)
+            self.store.snapshot(workspace, name='before')
+            self.store.enroll(workspace)
+            self.store.close(workspace, quiescent=True)
+            now[0] += STALE_SECONDS
+            retired = self.store.move(workspace)
+            self.assertEqual(retired['retired'], workspace)
+            root = self.store.root
+            active, trash = root / 'workspaces' / workspace, root / 'trash' / workspace
+            protection = root / 'protected' / (workspace + '.json')
+            journal = root / 'journals' / protection.name
+            archives = {entry.name for entry in (trash / 'native-operations').iterdir()}
+            self.assertIn(retired['native_operation']['id'], archives)
+            self.assertEqual(core.read_json(protection)['kind'], 'native-owned')
+
+            def custody():
+                self.assertFalse(os.path.lexists(active))
+                self.assertFalse(os.path.lexists(journal))
+                self.assertFalse(os.path.lexists(protection.with_suffix('.restored')))
+                evidence = {}
+                for path in (protection, self.store._state(workspace), trash, *trash.rglob('*')):
+                    info = path.lstat()
+                    if stat.S_ISREG(info.st_mode):
+                        with path.open('rb') as stream:
+                            content = hashlib.file_digest(stream, 'sha256').digest()
+                    else:
+                        content = os.readlink(path) if stat.S_ISLNK(info.st_mode) else None
+                    evidence[path] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                                      info.st_size, info.st_mtime_ns, info.st_ctime_ns, content)
+                return evidence
+
+            before = custody()
+            primary = OSError(errno.EIO, 'discovery retention close')
+            lock = core.lock
+
+            @contextmanager
+            def closing_lock(target, *args, **kwargs):
+                with lock(target, *args, **kwargs) as held:
+                    yield held
+                if target == root / 'locks/retention':
+                    raise primary
+
+            with patch.object(_scan, 'move', wraps=_scan.move) as rename:
+                with patch.object(core, 'lock', side_effect=closing_lock), \
+                     patch.object(_native_recovery, 'recover_move', wraps=_native_recovery.recover_move) as discover:
+                    with self.assertRaises(OSError) as caught:
+                        self.store.move(workspace, restore=True)
+                self.assertIs(caught.exception, primary)
+                discover.assert_called_once_with(self.store, workspace, restoring=True)
+                rename.assert_not_called()
+                self.assertIsNone(core.native_failure_details(primary))
+                self.assertEqual(custody(), before)
+
+                restored = self.store.move(workspace, restore=True)
+                rename.assert_called_once_with(trash, active)
+            self.assertEqual(restored['restored'], workspace)
+            self.assertFalse(restored['mounted'])
+            operation = restored['native_operation']
+            self.assertEqual(operation['operation'], 'native-return')
+            self.assertEqual(operation['outcome'], 'complete')
+            self.assertNotIn(operation['id'], archives)
+            self.assertEqual({entry.name for entry in (active / 'native-operations').iterdir()},
+                             archives | {operation['id']})
+            archive = active / 'native-operations' / operation['id'] / 'record.json'
+            self.assertEqual(core.read_json(archive), {'format': 1, **operation})
+            self.assertFalse(os.path.lexists(trash))
+            self.assertFalse(os.path.lexists(journal))
+            self.assertFalse(os.path.lexists(protection))
 
     def test_owned_native_missing_or_malformed_protection_never_allows_restore_or_delete(self):
-        from stallionfs import _scan
+        from stallionfs import _scan, core
         from stallionfs.lifecycle import STALE_SECONDS
         seed = self.prepare()
         with self.native_controller_fixture(), self.native_wall_clock() as now:
@@ -3049,23 +3137,79 @@ class Workspaces(unittest.TestCase):
             self.store.move(workspace)
             trash = self.store.root / 'trash' / workspace
             protection = self.store.root / 'protected' / (workspace + '.json')
-            saved = protection.read_bytes()
-            for damaged in (None, b'{"format": 1, "id": "wrong"}'):
-                with self.subTest(protection=damaged):
-                    if damaged is None: protection.unlink()
-                    else: protection.write_bytes(damaged)
-                    with patch('stallionfs._scan.move', wraps=_scan.move) as rename:
-                        with self.assertRaises((StallionError, FileNotFoundError)):
+            active = self.store.root / 'workspaces' / workspace
+            backing = trash / 'image.sfs'
+            resource, image = trash.lstat(), backing.lstat()
+            original, saved = protection.lstat(), protection.read_bytes()
+            held = self.base / 'original-protection'
+            protection.rename(held)
+
+            def marker():
+                if not os.path.lexists(protection):
+                    return None
+                info = protection.lstat()
+                return (info.st_dev, info.st_ino, info.st_uid, info.st_mode, info.st_nlink,
+                        info.st_ctime_ns, protection.read_bytes())
+
+            for case in ('missing', 'malformed', 'public', 'linked'):
+                with self.subTest(protection=case):
+                    if case != 'missing':
+                        core.write_json(protection, {'id': 'wrong'} if case == 'malformed' else json.loads(saved))
+                        if case == 'public':
+                            protection.chmod(0o644)
+                        if case == 'linked':
+                            os.link(protection, self.base / 'linked-protection')
+                        info = protection.lstat()
+                        self.assertEqual(info.st_mode & 0o7777, 0o644 if case == 'public' else 0o600)
+                        self.assertEqual(info.st_nlink, 2 if case == 'linked' else 1)
+                        if case != 'malformed':
+                            self.assertEqual(protection.read_bytes(), saved)
+                    before = marker()
+                    with patch('stallionfs._scan.move', wraps=_scan.move) as rename, \
+                         patch.object(os, 'rename', wraps=os.rename) as relocate, \
+                         patch.object(os, 'replace', wraps=os.replace) as replace, \
+                         patch.object(os, 'unlink', wraps=os.unlink) as unlink:
+                        with self.assertRaises((StallionError, FileNotFoundError)) as caught:
                             self.store.move(workspace, restore=True)
+                        if case == 'malformed':
+                            self.assertEqual(str(caught.exception), 'Native protection does not match immutable ownership')
+                        elif case in ('public', 'linked'):
+                            self.assertEqual(str(caught.exception), 'unsafe-metadata')
+                        # Missing protection still cannot defeat native data retention.
+                        if case == 'missing':
+                            with self.assertRaises(StallionError): self.store.gc(older_than=0, yes=True)
+                        else:
+                            self.assertEqual(self.store.gc(older_than=0, yes=True), [])
+                        with self.assertRaises(StallionError): self.store.purge('trash', workspace, yes=True)
                         rename.assert_not_called()
-                    # Missing protection still cannot defeat native data retention.
-                    if damaged is None:
-                        with self.assertRaises(StallionError): self.store.gc(older_than=0, yes=True)
-                    else: self.assertEqual(self.store.gc(older_than=0, yes=True), [])
-                    with self.assertRaises(StallionError): self.store.purge('trash', workspace, yes=True)
-                    self.assertTrue((trash / 'image.sfs').is_file())
-                    protection.write_bytes(saved)
-            self.store.move(workspace, restore=True)
+                        relocate.assert_not_called()
+                        replace.assert_not_called()
+                        unlink.assert_not_called()
+                    self.assertEqual(marker(), before)
+                    self.assertFalse(os.path.lexists(active))
+                    self.assertTrue(os.path.samestat(resource, trash.lstat()))
+                    self.assertTrue(backing.is_file())
+                    self.assertTrue(os.path.samestat(image, backing.lstat()))
+                    if case != 'missing':
+                        protection.unlink()
+                    if case == 'linked':
+                        (self.base / 'linked-protection').unlink()
+
+            self.assertFalse(os.path.lexists(protection))
+            held.rename(protection)
+            self.assertEqual(protection.lstat().st_nlink, 1)
+            self.assertEqual(protection.lstat().st_mode & 0o7777, 0o600)
+            self.assertTrue(os.path.samestat(original, protection.lstat()))
+            self.assertEqual(protection.read_bytes(), saved)
+            with patch('stallionfs._scan.move', wraps=_scan.move) as rename:
+                restored = self.store.move(workspace, restore=True)
+            rename.assert_called_once_with(trash, active)
+            self.assertEqual(restored['restored'], workspace)
+            self.assertIs(restored['mounted'], False)
+            self.assertTrue(os.path.samestat(resource, active.lstat()))
+            self.assertTrue(os.path.samestat(image, (active / 'image.sfs').lstat()))
+            self.assertFalse(os.path.lexists(trash))
+            self.assertFalse(os.path.lexists(protection))
 
     def test_owned_native_restore_rename_response_loss_never_replays(self):
         from stallionfs import _scan

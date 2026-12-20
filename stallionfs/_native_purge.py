@@ -582,7 +582,12 @@ def admit_move_inputs(store, workspace, prior):
             if at(fds[collection], workspace) is None: continue
             resource = opening(fds[collection], workspace)
             for name in PROOFS:
-                if at(resource, name) is not None: record_json(read_file(resource, name)[0])
+                if at(resource, name) is None: continue
+                proof = record_json(read_file(resource, name)[0])
+                if name == 'native-binding.json' and proof.get('schema') == 2:
+                    refuse('reconciled native moves require explicit restore')
+            if at(resource, 'native-reconciliations') is not None:
+                refuse('reconciled native moves require explicit restore')
             operations = opening(resource, 'native-operations')
             for name in names(operations):
                 if not re.fullmatch('[0-9a-f]{32}', name): refuse('unexpected operation directory')
