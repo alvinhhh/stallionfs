@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/xattr.h>
 #include <time.h>
 #include <unistd.h>
 #include "../stallionfs/_native_import.h"
@@ -107,6 +108,47 @@ static int observe_conflict(int fd, const char *name, struct stat *st, int flags
     }
     return result;
 }
+/* Fixed capacity and compactness fixtures exclude only host provenance.
+ * Match their open source identities; retain every other name and real error. */
+static const struct stat *fixture_xattr_sources;
+static size_t fixture_xattr_count;
+static ssize_t fixture_flistxattr(int fd, char *names, size_t size, int options) {
+    if (!fixture_xattr_sources) return flistxattr(fd, names, size, options);
+    struct stat st;
+    if (fstat(fd, &st)) return -1;
+    int source = 0;
+    for (size_t i = 0; i < fixture_xattr_count; ++i)
+        if (st.st_dev == fixture_xattr_sources[i].st_dev &&
+            st.st_ino == fixture_xattr_sources[i].st_ino) source = 1;
+    if (!source) return flistxattr(fd, names, size, options);
+    ssize_t length = flistxattr(fd, NULL, 0, options);
+    if (length < 0) return -1;
+    if (!length) return 0;
+    char *all = malloc((size_t)length);
+    if (!all) { errno = ENOMEM; return -1; }
+    ssize_t got = flistxattr(fd, all, (size_t)length, options);
+    int error = errno;
+    if (got < 0) { free(all); errno = error; return -1; }
+    if (got != length) { free(all); errno = ERANGE; return -1; }
+    size_t kept = 0;
+    for (size_t at = 0; at < (size_t)got;) {
+        size_t n = strnlen(all + at, (size_t)got - at);
+        if (!n || n == (size_t)got - at) { free(all); errno = EIO; return -1; }
+        if (strcmp(all + at, "com.apple.provenance")) {
+            memmove(all + kept, all + at, n + 1);
+            kept += n + 1;
+        }
+        at += n + 1;
+    }
+    if (names && size) {
+        if (size < kept) { free(all); errno = ERANGE; return -1; }
+        memcpy(names, all, kept);
+    }
+    free(all);
+    errno = error;
+    return (ssize_t)kept;
+}
+#define flistxattr fixture_flistxattr
 #define fstatat observe_conflict
 #define sfs_image_close swap_on_close
 #define malloc inventory_malloc
@@ -124,6 +166,7 @@ static int observe_conflict(int fd, const char *name, struct stat *st, int flags
 #undef malloc
 #undef sfs_image_close
 #undef fstatat
+#undef flistxattr
 
 static void file_at(int fd, const char *name) {
     int f = openat(fd, name, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
@@ -609,10 +652,13 @@ static void check_attribute_capacity(void) {
             const char *name = i == 3 ? "com.apple.ResourceFork" : "org.test.tag";
             assert(!fsetxattr(fd, name, value, lengths[i], 0, 0));
         }
+        struct stat sources[2];
+        assert(!fstat(fd, &sources[1]));
         assert(!close(fd));
         struct stat s, d;
         assert(realpath("input/repo", source) && realpath("owned", destination));
         assert(!stat(source, &s) && !stat(destination, &d));
+        sources[0] = s;
         int calls = 0;
         sfs_import_options options = {
             .source=source, .destination=destination, .capacity=10 * CELL,
@@ -621,7 +667,12 @@ static void check_attribute_capacity(void) {
             .before_create=before_create, .context=&calls
         };
         sfs_import_report report;
+        assert(!fixture_xattr_sources);
+        fixture_xattr_sources = sources;
+        fixture_xattr_count = 2;
         sfs_native_import(&options, &report);
+        fixture_xattr_sources = NULL;
+        fixture_xattr_count = 0;
         assert(calls == 1 && report.entries == 2 && report.creation.status == SFS_OK);
         assert(report.close_attempted && report.close.status == SFS_OK && !report.cleanup_error);
         if (!i) {
@@ -639,14 +690,115 @@ static void check_attribute_capacity(void) {
         assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
     }
 }
-static void complete_import(void) {
+static size_t check_imported_attributes(sfs_image *h, const sfs_result *commit, int fd, sfs_inode id) {
+    assert(!fixture_xattr_sources);
+    ssize_t length = flistxattr(fd, NULL, 0, XATTR_SHOWCOMPRESSION);
+    assert(length >= 0);
+    char *names = length ? malloc((size_t)length) : NULL;
+    assert(!length || names);
+    assert(flistxattr(fd, names, (size_t)length, XATTR_SHOWCOMPRESSION) == length);
+    size_t count = 0;
+    sfs_result r;
+    for (size_t at = 0; at < (size_t)length;) {
+        const char *name = names + at;
+        size_t n = strnlen(name, (size_t)length - at);
+        assert(n && n < (size_t)length - at);
+        ssize_t size = fgetxattr(fd, name, NULL, 0, 0, XATTR_SHOWCOMPRESSION);
+        assert(size >= 0);
+        unsigned char *expected = malloc(size ? (size_t)size : 1);
+        unsigned char *actual = malloc(size ? (size_t)size : 1);
+        assert(expected && actual);
+        assert(fgetxattr(fd, name, expected, (size_t)size, 0, XATTR_SHOWCOMPRESSION) == size);
+        uint64_t stored; size_t got;
+        assert(sfs_image_xattr_size(h, 0, id, name, n, &stored, &r) == SFS_OK && stored == (uint64_t)size);
+        assert(sfs_image_read_xattr(h, 0, id, name, n, 0, actual, (size_t)size, &got, &r) == SFS_OK);
+        assert(got == (size_t)size && !memcmp(expected, actual, got));
+        free(actual); free(expected);
+        ++count; at += n + 1;
+    }
+    unsigned char after[255]; size_t after_length = 0, seen = 0;
+    for (;;) {
+        sfs_xattr_entry entry; int found;
+        assert(sfs_image_next_xattr(h, 0, commit->generation, commit->root_digest, id,
+            after_length ? after : NULL, after_length, &entry, &found, &r) == SFS_OK);
+        if (!found) break;
+        assert(++seen <= count && entry.name_length <= sizeof(after));
+        memcpy(after, entry.name, entry.name_length); after_length = entry.name_length;
+    }
+    assert(seen == count);
+    free(names);
+    return count;
+}
+/* Exercise all real directory and file attributes with filtering disabled. */
+static void check_unfiltered_attribute_import(void) {
+    for (int full = 0; full < 2; ++full) {
+        const char *folder = full ? "attr-real-full" : "attr-real-short";
+        assert(!mkdir(folder, 0700) && !chdir(folder));
+        assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
+        int root = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        int fd = open("input/repo/z", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+        assert(root >= 0 && fd >= 0 && write(fd, "x", 1) == 1);
+        assert(!fsetxattr(root, "org.test.dir", "a\0b", 3, 0, 0));
+        assert(!fsetxattr(fd, "org.test.file", "c\0d", 3, 0, 0));
+        char source[PATH_MAX], destination[PATH_MAX];
+        struct stat s, d;
+        assert(realpath("input/repo", source) && realpath("owned", destination));
+        assert(!stat(source, &s) && !stat(destination, &d));
+        int calls = 0;
+        sfs_import_options options = {
+            .source=source, .destination=destination, .capacity=full ? UINT64_C(64) << 20 : 10 * CELL,
+            .source_identity={(uint64_t)s.st_dev, (uint64_t)s.st_ino},
+            .destination_identity={(uint64_t)d.st_dev, (uint64_t)d.st_ino},
+            .before_create=before_create, .context=&calls
+        };
+        sfs_import_report report;
+        assert(!fixture_xattr_sources);
+        sfs_native_import(&options, &report);
+        assert(calls == 1 && report.entries == 2 && report.creation.status == SFS_OK);
+        assert(report.close_attempted && report.close.status == SFS_OK && !report.cleanup_error);
+        if (full) {
+            assert(!report.reason && report.candidate_complete && report.import_committed && report.verified);
+            assert(report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
+        } else {
+            assert(report.reason && !strcmp(report.reason, "capacity"));
+            assert(report.failed_record == 0 && report.failure_path && !strcmp(report.failure_path, "."));
+            assert(report.original.status == SFS_LIMIT && report.original.phase == SFS_PHASE_ADMISSION);
+            assert(report.original.limit_reason == SFS_LIMIT_APPEND_CAPACITY && report.original.physical_end == 9 * CELL);
+            assert(!report.original.transaction_active && !report.import_committed && !report.candidate_complete);
+            free(report.failure_path);
+        }
+        sfs_image *h = NULL; sfs_result r;
+        assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == (full ? 2u : 1u));
+        if (full) {
+            check_imported_attributes(h, &report.commit, root, 2);
+            check_imported_attributes(h, &report.commit, fd, 3);
+        } else {
+            sfs_entry entry;
+            assert(sfs_image_lookup(h, 0, 1, "repo", 4, &entry, &r) == SFS_NOT_FOUND);
+        }
+        assert(sfs_image_close(h, &r) == SFS_OK && !close(fd) && !close(root) && !chdir(".."));
+    }
+}
+static void complete_import(int unfiltered) {
+    const char *stage = unfiltered ? "complete-real" : "complete-compact";
+    assert(!mkdir(stage, 0700) && !chdir(stage));
     assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
     int fd = open("input/repo", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
     assert(fd >= 0);
+    struct stat sources[2*NAME_PAGE + 12];
+    size_t source_count = 0;
     for (unsigned i = 0; i < 2*NAME_PAGE + 1; ++i) {
         char name[16];
         snprintf(name, sizeof(name), "m-%04u", 1000 - i);
         file_at(fd, name);
+        if (unfiltered) {
+            const unsigned char value[11] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10};
+            int owner = openat(fd, name, O_RDONLY|O_NOFOLLOW|O_CLOEXEC);
+            assert(owner >= 0);
+            assert(!fsetxattr(owner, "org.test.small", value, sizeof(value), 0, XATTR_CREATE));
+            assert(!close(owner));
+        }
+        assert(!fstatat(fd, name, &sources[source_count++], AT_SYMLINK_NOFOLLOW));
     }
     file_at(fd, "a"); file_at(fd, "aa");
     sparse_files(fd);
@@ -664,6 +816,13 @@ static void complete_import(void) {
     assert(shared >= 0);
     assert(!fsetxattr(shared, "org.test.bytes", "a\0b", 3, 0, 0) && !close(shared));
     assert(!fsetxattr(fd, "org.test.dir", "value", 5, 0, 0));
+    const char *paths[] = {".", "a", "aa", "islands", "blank", longest, "sub",
+                           "sub/symlink", "dangling", "sub/child", "sub/child/file"};
+    for (size_t i = 0; i < sizeof(paths)/sizeof(*paths); ++i) {
+        assert(source_count < sizeof(sources)/sizeof(*sources));
+        assert(!fstatat(fd, paths[i], &sources[source_count++], AT_SYMLINK_NOFOLLOW));
+    }
+    assert(source_count == sizeof(sources)/sizeof(*sources));
     assert(!close(fd));
     char source[PATH_MAX], destination[PATH_MAX];
     assert(realpath("input/repo", source) && realpath("owned", destination));
@@ -676,21 +835,40 @@ static void complete_import(void) {
         .destination_identity={(uint64_t)d.st_dev, (uint64_t)d.st_ino},
         .before_create=before_create, .context=&calls
     };
+    if (unfiltered) opts.capacity = UINT64_C(1) << 30;
     sfs_import_report report;
     inventory_reads = visits = 0;
     inventory_bytes = 0;
+    assert(!fixture_xattr_sources);
+    if (!unfiltered) {
+        fixture_xattr_sources = sources;
+        fixture_xattr_count = source_count;
+    }
     sfs_native_import(&opts, &report);
+    fixture_xattr_sources = NULL;
+    fixture_xattr_count = 0;
     if (report.reason) fprintf(stderr, "import failed: %s (%d) at %llu\n", report.reason, report.local_error, (unsigned long long)report.failed_record);
     assert(calls == 1 && report.candidate_complete && report.verified && !report.cleanup_error);
     assert(report.entries == 2*NAME_PAGE + 15 && report.verify.coverage == SFS_COVERAGE_FULL_REACHABLE);
-    assert(report.commit.physical_end < (4u << 20));
+    if (!unfiltered) {
+        assert(report.commit.physical_end < (4u << 20));
+    } else {
+        assert(!report.reason && report.import_committed && report.commit.status == SFS_OK);
+        assert(!report.budget_explicit && !report.budget_saturated && report.verify.status == SFS_OK);
+        assert(report.close_attempted && report.close.status == SFS_OK);
+        assert(report.reopen_attempted && report.reopen.status == SFS_OK);
+        assert(report.reopen_close_attempted && report.reopen_close.status == SFS_OK);
+        assert(report.entries == 527 && visits == 1578);
+        assert(report.commit.physical_end > 0 && report.commit.physical_end <= opts.capacity);
+        assert(report.reopen.physical_end == report.commit.physical_end);
+    }
     /* One capture and both independent comparisons enumerate every name. */
     assert(visits == 3*(report.entries-1));
     assert(inventory_reads < 100*report.entries);
     assert(inventory_bytes < (32u << 20));
     int inventory_fd = open("native-inventory", O_RDONLY|O_CLOEXEC);
     assert(inventory_fd >= 0);
-    importer c = {.options=&opts, .report=&report, .inventory=inventory_fd, .count=report.entries};
+    importer c = {.options=&opts, .report=&report, .inventory=inventory_fd, .names=-1, .count=report.entries};
     uint64_t a, aa, sub, alias, missing; record entry, link;
     assert(!child_named(&c, 0, "a", 1, &a, &entry) && a != NONE);
     assert(!child_named(&c, 0, "aa", 2, &aa, &entry) && aa == a + 1);
@@ -700,8 +878,37 @@ static void complete_import(void) {
     assert(!child_named(&c, sub, "aa", 2, &missing, &link) && missing == NONE);
     assert(!child_named(&c, 0, "b", 1, &alias, &link) && alias != NONE && link.inode == entry.inode);
     assert(!child_named(&c, sub, "symlink", 7, &alias, &link) && alias != NONE && S_ISLNK(link.captured.st_mode));
+    if (unfiltered) {
+        sfs_image *image = NULL; sfs_result result;
+        assert(sfs_image_open_readonly(destination, "image.sfs", &image, &result) == SFS_OK);
+        assert(result.generation == report.commit.generation && result.physical_end == report.commit.physical_end);
+        assert(result.committed_end == report.commit.committed_end && result.physical_end == result.committed_end);
+        assert(!memcmp(result.root_digest, report.commit.root_digest, sizeof(result.root_digest)));
+        c.root = open(source, O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+        assert(c.root >= 0 && !get_record(&c, 0, &c.source_root));
+        size_t owners = 0, attributes = 0, empty = 0, symlinks = 0;
+        for (uint64_t i = 0; i < c.count; ++i) {
+            record owner;
+            assert(!get_record(&c, i, &owner));
+            if (owner.first != i) continue;
+            /* open_record uses O_SYMLINK for links, including the dangling one. */
+            int host = open_record(&c, i, &owner);
+            assert(host >= 0);
+            size_t count = check_imported_attributes(image, &report.commit, host, owner.inode);
+            assert(!close(host));
+            ++owners; attributes += count; empty += !count;
+            symlinks += S_ISLNK(owner.captured.st_mode) != 0;
+        }
+        assert(owners == 524 && symlinks == 2 && attributes >= 515);
+        assert(!close(c.root) && sfs_image_close(image, &result) == SFS_OK);
+        printf("inventory full: physical_end=%llu owners=%zu attributes=%zu empty_owners=%zu\n",
+            (unsigned long long)report.commit.physical_end, owners, attributes, empty);
+    } else {
+        printf("inventory compact: physical_end=%llu entries=%llu\n",
+            (unsigned long long)report.commit.physical_end, (unsigned long long)report.entries);
+    }
     check_sparse(&c, destination);
-    assert(!close(inventory_fd));
+    assert(!close(inventory_fd) && !chdir(".."));
 }
 enum run_fault { GOOD, UNORDERED, REPEAT, FORWARD, NON_DIRECTORY, BAD_RUN, BAD_EOF,
                  DUPLICATE_BLOCK, NUL_TARGET, EMPTY_TARGET, LONG_TARGET, LINK_HOLE,
@@ -1363,9 +1570,12 @@ int main(int argc, char **argv) {
     check_deep_reopen();
     check_alias_failure();
     check_attribute_capacity();
+    check_unfiltered_attribute_import();
     check_global_admission();
     check_owned_scratch();
-    complete_import();
+    complete_import(0);
+    complete_import(1);
+    assert(!mkdir("owned", 0700));
     check_sorted_stream();
     check_sorted_links();
     check_attribute_passes();

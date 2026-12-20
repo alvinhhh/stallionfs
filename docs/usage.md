@@ -250,6 +250,11 @@ directory, completes its ownership proof, then mounts and checks the writable
 repository path. Capacity is required in GiB; APFS-image seeds are not accepted.
 Ordinary folder creation remains the default.
 
+Leave capacity for extended attributes and index writes as well as file contents.
+Extended attributes, including host-added metadata, consume image cells and index
+data even on empty or small files. The source files' logical sizes alone do not
+account for this space.
+
 `run` holds the managed-use lease while the command executes. Stop shells,
 editors and other users before `unmount`; unmount never forces a busy volume.
 After successful ordinary unmount, the controller requires namespace absence
