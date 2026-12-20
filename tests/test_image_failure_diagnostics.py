@@ -698,25 +698,44 @@ class CreateStatusObservationTests(unittest.TestCase):
 
     def test_clone_seed_opt_in_follows_only_the_named_fixture_setup(self):
         selected = 'test_clone_ownership_busy_detach_and_recovery'
-        for method, flag, expected in ((selected, '1', True), (selected, '0', False),
-                                       ('test_build_empty_tree', '1', False)):
-            fixture = image_cases.Images(method)
-            def build(source, image, capacity):
-                scope = diagnostics._create_scope.get()
-                if expected:
-                    self.assertTrue(scope['clone_ownership'])
-                    self.assertEqual(image, scope['base'] / 'seed.sparseimage')
-                else:
-                    self.assertIsNone(scope)
+        for method in (selected, 'test_attach_interruption_is_discoverable_and_paths_are_checked',
+                       'test_build_empty_tree'):
+            for flag in ('0', '1'):
+                for selection in ('initial-unmount', 'closed-snapshot', 'enospc-initial-detach',
+                                  'enospc-sibling-detach', 'restored-cleanup'):
+                    fixture = image_cases.Images(method)
+                    expected = method == selected and flag == '1'
+                    def build(source, image, capacity):
+                        scope = diagnostics._create_scope.get()
+                        if expected:
+                            self.assertTrue(scope['clone_ownership'])
+                            self.assertEqual(image, scope['base'] / 'seed.sparseimage')
+                        else:
+                            self.assertIsNone(scope)
+                        self.assertEqual(diagnostics._scope.get()['stage'], 'setup')
 
-            with self.subTest(method=method, flag=flag), tempfile.TemporaryDirectory() as temporary, \
-                    patch.dict(os.environ, STALLIONFS_TEST_CLONE_SEED_CREATE=flag), \
-                    patch.object(image_cases.tempfile, 'mkdtemp', return_value=temporary), \
-                    patch.object(image_cases.subprocess, 'run'), \
-                    patch.object(image_cases.images, 'build', side_effect=build) as prepare:
-                fixture._prepare()
-                prepare.assert_called_once()
-                self.assertIsNone(diagnostics._create_scope.get())
+                    with self.subTest(method=method, flag=flag, selection=selection), \
+                            tempfile.TemporaryDirectory() as temporary, \
+                            patch.dict(os.environ, STALLIONFS_TEST_CLONE_SEED_CREATE=flag,
+                                       STALLIONFS_TEST_SNAPSHOT_OBSERVATION=selection), \
+                            patch.object(image_cases.tempfile, 'mkdtemp', return_value=temporary), \
+                            patch.object(image_cases.subprocess, 'run') as xattr, \
+                            patch.object(image_cases.images, 'build', side_effect=build) as prepare:
+                        fixture._prepare()
+                        self.assertEqual(fixture.observation, selection)
+                        if method == 'test_build_empty_tree':
+                            prepare.assert_not_called()
+                            xattr.assert_not_called()
+                            self.assertEqual(list(fixture.base.iterdir()), [])
+                        else:
+                            prepare.assert_called_once_with(fixture.source, fixture.seed, 1)
+                            xattr.assert_called_once_with(['/usr/bin/xattr', '-w', 'com.stallionfs.test',
+                                                          'attribute', str(fixture.source / 'file')], check=True)
+                            self.assertEqual((fixture.source / 'file').read_bytes(), b'original')
+                            self.assertEqual(stat.S_IMODE((fixture.source / 'file').stat().st_mode), 0o640)
+                            self.assertEqual(os.readlink(fixture.source / 'link'), 'file')
+                        self.assertIsNone(diagnostics._create_scope.get())
+                        self.assertIsNone(diagnostics._scope.get())
 
     def test_primary_exception_nested_scope_and_lock_restoration(self):
         temporary = self.enterContext(tempfile.TemporaryDirectory())
@@ -761,6 +780,51 @@ class DirectImageFixtureTests(unittest.TestCase):
     def run_file_body(self, fixture):
         method = fileops.FileOperations.test_actual_mounted_subtree_refused_and_cross_volume_clone_move_fail
         getattr(method, '__wrapped__', method)(fixture)
+
+    def test_empty_fixture_builds_only_its_independent_image_and_cleans_up(self):
+        fixture = image_cases.Images('test_build_empty_tree')
+        with tempfile.TemporaryDirectory() as temporary:
+            base = Path(temporary).resolve()
+            source, image, point = base / 'empty-source', base / 'empty.sparseimage', base / 'empty-mount'
+            def build(actual_source, actual_image, capacity):
+                self.assertEqual((actual_source, actual_image, capacity), (source, image, 1))
+                self.assert_scope(base, image, point, 'empty-build')
+                self.assertIsNone(diagnostics._create_scope.get())
+                self.assertEqual(list(source.iterdir()), [])
+                self.assertEqual(stat.S_IMODE(source.stat().st_mode), 0o750)
+                image.write_bytes(b'synthetic backing'); image.chmod(0o600)
+            def attach(actual_image, actual_point):
+                self.assertEqual((actual_image, actual_point), (image, point))
+                self.assert_scope(base, image, point, 'empty-build')
+                point.mkdir(mode=0o700)
+                repo = point / 'repo'; repo.mkdir(mode=0o750); repo.chmod(0o750)
+                return repo
+            def detach(actual_image, actual_point):
+                self.assertEqual((actual_image, actual_point), (image, point))
+                self.assert_scope(base, image, point, 'body')
+                self.assertIsNone(diagnostics._detach_observation.get())
+            with patch.dict(os.environ, STALLIONFS_TEST_SNAPSHOT_OBSERVATION='initial-unmount',
+                            STALLIONFS_TEST_CLONE_SEED_CREATE='1'), \
+                    patch.object(image_cases.tempfile, 'mkdtemp', return_value=temporary), \
+                    patch.object(image_cases.subprocess, 'run') as xattr, \
+                    patch.object(image_cases.images, 'build', side_effect=build) as prepare, \
+                    patch.object(image_cases.images, 'attach', side_effect=attach) as mount, \
+                    patch.object(image_cases.images, 'detach', side_effect=detach) as unmount, \
+                    patch.object(image_cases.images, 'mounted', return_value=None) as inspect, \
+                    patch.object(image_cases.shutil, 'rmtree') as remove:
+                fixture.setUp()
+                prepare.assert_not_called()
+                fixture.test_build_empty_tree()
+                fixture.tearDown()
+                prepare.assert_called_once_with(source, image, 1)
+                mount.assert_called_once_with(image, point)
+                unmount.assert_called_once_with(image, point)
+                self.assertEqual(inspect.call_args_list, [call(image), call(image)])
+                remove.assert_called_once_with(base)
+                xattr.assert_not_called()
+                self.assertFalse(fixture.retain)
+                self.assertEqual(fixture.failed_images, set())
+            self.assertIsNone(diagnostics._scope.get())
 
     def test_failed_build_registers_image_before_return_and_retains_attached_base(self):
         fixture = self.file_fixture()
@@ -1955,13 +2019,16 @@ class DiagnosticTests(unittest.TestCase):
             self.assertEqual(collector.attempts, 1, (getattr(primary, '__notes__', []), events))
 
     def test_clone_fixture_selector_validates_before_allocation(self):
-        for value in ('enospc-initial-detach', '', 'unknown'):
-            with patch.dict(os.environ, STALLIONFS_TEST_SNAPSHOT_OBSERVATION=value), \
-                    patch.object(image_cases.tempfile, 'mkdtemp', side_effect=OSError('stop before allocation')) as allocate:
-                fixture = image_cases.Images()
-                with self.assertRaises(OSError if value == 'enospc-initial-detach' else ValueError):
-                    fixture._prepare()
-                self.assertEqual(allocate.call_count, int(value == 'enospc-initial-detach'))
+        for method in ('test_build_empty_tree', 'test_clone_ownership_busy_detach_and_recovery',
+                       'test_attach_interruption_is_discoverable_and_paths_are_checked'):
+            for value in ('enospc-initial-detach', '', 'unknown'):
+                with self.subTest(method=method, value=value), \
+                        patch.dict(os.environ, STALLIONFS_TEST_SNAPSHOT_OBSERVATION=value), \
+                        patch.object(image_cases.tempfile, 'mkdtemp', side_effect=OSError('stop before allocation')) as allocate:
+                    fixture = image_cases.Images(method)
+                    with self.assertRaises(OSError if value == 'enospc-initial-detach' else ValueError):
+                        fixture._prepare()
+                    self.assertEqual(allocate.call_count, int(value == 'enospc-initial-detach'))
 
     def events(self):
         return [json.loads(s) for s in (self.reporter.directory / diagnostics.REPORT).read_text().splitlines()]
@@ -2361,6 +2428,81 @@ class DiagnosticTests(unittest.TestCase):
                 self.assertEqual(fixture.seed.read_bytes(), b'retained seed')
                 self.assertEqual(self.reporter.before_attempts, 0)
                 self.assertIsNone(diagnostics._scope.get())
+
+    def test_seed_create_timeout_without_backing_retains_fixture_without_detach(self):
+        fixture = image_cases.Images('test_clone_ownership_busy_detach_and_recovery')
+        base = self.base / 'setup-timeout'; base.mkdir(mode=0o700)
+        seed = base / 'seed.sparseimage'
+        point = base / 'prepare-mount'; point.mkdir(mode=0o700)
+        primary = subprocess.TimeoutExpired(['/usr/bin/hdiutil', 'create', str(seed)], 300)
+        with patch.object(image_cases.tempfile, 'mkdtemp', side_effect=[str(base), str(point)]), \
+                patch.object(image_cases.subprocess, 'run'), \
+                patch.object(image_cases.images, '_require_supported'), \
+                patch('stallionfs.core.validate_tree'), \
+                patch.object(image_cases.images, '_command', side_effect=primary) as command, \
+                patch.object(image_cases.images, 'attach') as attach, \
+                patch.object(image_cases.images, 'mounted') as inspect, \
+                patch.object(image_cases.images, 'detach') as detach, \
+                patch('stallionfs.copy') as populate, \
+                patch.object(Path, 'unlink') as unlink, \
+                patch.object(image_cases.shutil, 'rmtree') as remove:
+            with self.assertRaises(subprocess.TimeoutExpired) as caught:
+                fixture.setUp()
+            fixture.tearDown()
+            self.assertIs(caught.exception, primary)
+            command.assert_called_once()
+            self.assertEqual(command.call_args.args[:2], ('/usr/bin/hdiutil', 'create'))
+            self.assertEqual(command.call_args.args[-1], seed)
+            for operation in (attach, inspect, detach, populate, unlink, remove):
+                operation.assert_not_called()
+        self.assertFalse(seed.exists())
+        self.assertTrue(base.is_dir())
+        self.assertEqual((fixture.source / 'file').read_bytes(), b'original')
+        self.assertTrue(fixture.retain)
+        self.assertEqual(fixture.failed_images, set())
+        self.assertIsNone(diagnostics._scope.get())
+
+    def test_reported_missing_seed_after_timeout_blocks_later_attach_with_fresh_inventory(self):
+        images = image_cases.images
+        seed = self.base / 'missing-seed.sparseimage'
+        primary = subprocess.TimeoutExpired(['/usr/bin/hdiutil', 'create', str(seed)], 300)
+        missing = dict(self.record, **{'image-path': str(seed)})
+        inventory = dict(images=[missing])
+        with patch.object(images, '_require_supported'), \
+                patch.object(images, '_command', side_effect=primary) as command, \
+                patch.object(images, '_plist', return_value=inventory) as query:
+            collector = diagnostics.install(images, self.reporter.directory)
+            self.addCleanup(collector.close); self.reporter = collector
+            with patch.object(collector, '_capture', return_value=captured(plistlib.dumps(inventory))) as capture:
+                with diagnostics.failure_scope(self.base, seed, stage='setup'), \
+                        self.assertRaises(subprocess.TimeoutExpired) as caught:
+                    images._command('/usr/bin/hdiutil', 'create', seed)
+                self.assertIs(caught.exception, primary)
+                capture.assert_called_once()
+                command.assert_called_once_with('/usr/bin/hdiutil', 'create', seed, '-verbose')
+                query.assert_not_called()
+                reported = self.events()
+                self.assertEqual([event['error'] for event in reported if event['kind'] == 'failure'],
+                                 ['TimeoutExpired'])
+                self.assertTrue(any(event['kind'] == 'unavailable' for event in reported))
+                self.assertFalse(any(event['kind'] == 'mapping' for event in reported))
+                for _ in range(2):
+                    with diagnostics.failure_scope(self.base, self.image, mountpoint=self.point), \
+                            self.assertRaisesRegex(images.StallionError, 'Cannot classify') as refused:
+                        images.attach(self.image, self.point)
+                    self.assertIsInstance(refused.exception.__cause__, FileNotFoundError)
+                    self.assertIsNone(diagnostics._detach_call.get())
+                    self.assertIsNone(diagnostics._validation_read.get())
+                self.assertEqual(query.call_args_list, [call('/usr/bin/hdiutil', 'info', '-plist')] * 2)
+                command.assert_called_once_with('/usr/bin/hdiutil', 'create', seed, '-verbose')
+                capture.assert_called_once()
+                self.assertEqual(self.events(), reported)
+                self.assertEqual(collector.eject_contexts, {})
+                self.assertEqual(collector.backing_identities, {})
+                self.assertEqual((collector.attempts, collector.before_attempts, collector.operations), (1, 0, 1))
+        self.assertFalse(seed.exists())
+        self.assertEqual(self.image.read_bytes(), b'mock, not a disk image')
+        self.assertIsNone(diagnostics._scope.get())
 
     def test_actual_clone_fixture_selects_remounted_detach_and_never_retries_failure(self):
         for failure in ('none', 'release', 'selected', 'interrupt', 'body'):
