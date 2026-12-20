@@ -36,6 +36,7 @@ SCAN_FIELDS = ('files', 'directories', 'symlinks', 'other', 'logical_bytes', 'sk
 ZPOOL = '/usr/sbin/zpool'
 LINUX_BULK_FIXTURES = ('dependencies_100k', 'git_50k_2gb', 'cache_200k_10gb',
                        'docs_5k_100mb', 'dataset_2k_50gb')
+LINUX_IMPLICIT_COPY_FIXTURES = ('docs_5k_100mb', 'dependencies_100k')
 LINUX_REFERENCES = {
     ('copy', 'cp'): 'gnu-cp',
     ('clone', 'cp-clone'): 'gnu-cp-reflink',
@@ -223,6 +224,20 @@ def preserved(result):
             and result.get('move_source_absent', True) is True)
 
 
+def source_payload_sha256(snapshot):
+    """Fingerprint all fixture payloads, including Git files, from the sorted snapshot."""
+    digest = hashlib.sha256(b'stallionfs-native-source-payload-v1\n')
+    fields = {'directory': (), 'file': ('size', 'sha256'), 'symlink': ('symlink_bytes',)}
+    for relative, entry in snapshot['entries'].items():
+        kind = entry['kind']
+        record = (relative, kind, *(entry[key] for key in fields[kind]))
+        digest.update(json.dumps(record, separators=(',', ':')).encode('ascii') + b'\n')
+    digest.update(b'hardlinks\n')
+    for group in snapshot['hardlink_groups']:
+        digest.update(json.dumps(group, separators=(',', ':')).encode('ascii') + b'\n')
+    return digest.hexdigest()
+
+
 def require_linux_delete_paths(base, identity, volume, operand, expected):
     """Bind the one owned operand and recheck mounts before a copy or deletion."""
     current = base.lstat()
@@ -279,14 +294,17 @@ def main():
     p.add_argument('--fixtures', nargs='+', choices=[*fileops.SAMPLES, *PROFILES, *native_fixtures.PROFILES, *native_fixtures.SCAN_PROFILES, 'installed_dependencies'],
                    default=['docs_5k_100mb'] if linux else list(fileops.SAMPLES) + list(PROFILES) + list(native_fixtures.PROFILES))
     p.add_argument('--copy-tools', nargs='+', choices=list(COPY_TOOLS), default=['cp'] if linux else list(COPY_TOOLS),
-                   help='Linux: bulk clone/cp-clone or delete/cp, docs or dependencies copy/cp; macOS clone references and ordinary cp -Rp')
-    p.add_argument('--operations', nargs='+', choices=['clone', 'copy', 'move', 'delete', 'scan'], default=['copy'] if linux else ['clone', 'move', 'delete'])
+                   help='Linux: bulk copy/cp, clone/cp-clone or delete/cp; macOS clone references and ordinary cp -Rp')
+    p.add_argument('--operations', nargs='+', choices=['clone', 'copy', 'move', 'delete', 'scan'], default=None if linux else ['clone', 'move', 'delete'])
     p.add_argument('--jobs', type=int, choices=range(1, 5), help='Explicit StallionFS worker count for clone, copy, delete and scan')
     p.add_argument('--node', type=Path, help='Node executable for installed_dependencies')
     p.add_argument('--npm', type=Path, help='npm CLI JavaScript entrypoint for installed_dependencies')
     p.add_argument('--npm-cache', type=Path, help='Existing isolated offline npm cache')
     p.add_argument('--timeout', type=float, default=600)
     a = p.parse_args()
+    implicit_linux_copy = linux and a.operations is None
+    if implicit_linux_copy:
+        a.operations = ['copy']
     for selection in (a.fixtures, a.operations, a.cache, a.copy_tools):
         fileops.require(len(selection) == len(set(selection)), 'Duplicate benchmark selectors are not allowed')
     fileops.require(system in ('Darwin', 'Linux'), 'macOS or Linux is required')
@@ -294,12 +312,14 @@ def main():
     if linux:
         linux_reference = LINUX_REFERENCES.get((*a.operations, *a.copy_tools)) if (
             len(a.operations) == len(a.copy_tools) == 1) else None
-        allowed = ('docs_5k_100mb', 'dependencies_100k') if linux_reference == 'gnu-cp' else LINUX_BULK_FIXTURES
+        allowed = LINUX_IMPLICIT_COPY_FIXTURES if implicit_linux_copy else LINUX_BULK_FIXTURES
         fileops.require(linux_reference is not None and len(a.fixtures) == 1 and a.fixtures[0] in allowed
                         and a.cache == ['warm']
                         and a.samples == 10 and a.runs == 1
                         and all(value is None for value in (a.binary, a.jobs, a.node, a.npm, a.npm_cache)),
-                        'Linux admits only one warm frozen bulk clone/cp-clone or delete/cp, or docs/dependencies copy/cp, with 10 samples per phase, one run and no binary, jobs or install arguments')
+                        'Linux admits only one warm bulk copy/cp, clone/cp-clone or delete/cp cell, '
+                        'with 10 samples per phase, one run and no binary, jobs or install arguments. '
+                        'Select --operations copy explicitly for Git, cache or dataset fixtures.')
     else:
         fileops.require(a.binary is not None, 'An installed executable is required')
     fileops.require(a.samples >= 10 and a.runs >= 1, 'At least 10 samples and 1 collection run are required')
@@ -486,6 +506,8 @@ def main():
                     expected, metadata['seed'], precision_links=native_fixtures.precision_link_paths(name),
                     precision_scope='scan-only' if scan_mode else 'copy-clone')
                 fileops.require(metadata['coverage']['populated'] is True, 'Metadata coverage incomplete')
+                if name in fileops.LARGE_PROFILES:
+                    metadata['source_payload_sha256'] = source_payload_sha256(expected)
                 metadata['status'] = 'prepared'
                 checkpoint()
                 release('metadata_preparation')
