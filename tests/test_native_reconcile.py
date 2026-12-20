@@ -26,6 +26,123 @@ def run(t):
     return reconcile.reconcile_current(t.store.root, t.path.name, t.meta['transaction'])
 
 
+# The suite watchdog shares the process limit. Admit the same installation
+# before importing the fixture, then run only the non-discoverable case.
+_DESCRIPTOR_CHILD = r"""
+import importlib.util
+from importlib.machinery import EXTENSION_SUFFIXES
+import os
+from pathlib import Path
+import resource
+import signal
+import sys
+import tempfile
+import threading
+import traceback
+
+test, core_path, image, scan, fd, parent, checkout, scratch = sys.argv[1:]
+fd, parent = int(fd), int(parent)
+os.set_inheritable(fd, False)
+
+def check_parent(*args):
+    if os.getppid() != parent:
+        os._exit(1)
+
+check_parent()
+signal.signal(signal.SIGALRM, check_parent)
+signal.setitimer(signal.ITIMER_REAL, 0.5, 0.5)
+try:
+    from stallionfs import core, _image, _scan
+    paths = [str(Path(m.__file__).resolve(strict=True)) for m in (core, _image, _scan)]
+    if paths != [core_path, image, scan]:
+        raise RuntimeError('Descriptor test imported a different installation')
+    if not all(path.endswith(tuple(EXTENSION_SUFFIXES)) for path in (image, scan)):
+        raise RuntimeError('Native extensions required')
+    if checkout:
+        checkout = Path(checkout)
+        if any(Path(path).is_relative_to(checkout) for path in paths):
+            raise RuntimeError('Installed wheel required')
+        spec = importlib.util.spec_from_file_location('ci_build', checkout / 'tools/ci_build.py')
+        controller = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(controller)
+        admitted = controller.initialize_installed(checkout, Path(os.environ['RUNNER_TEMP']).resolve() / 'qualified-wheel')
+        admitted['check']()
+
+    tempfile.tempdir = scratch
+    sys.path.insert(0, str(Path(test).parent))
+    import test_native_reconcile as tests
+    case = tests.Reconciliation('_catalog_descriptor_case')
+    case.assertEqual(Path(tests.__file__).resolve(strict=True), Path(test))
+    case.assertIs(tests.core, core)
+    case.assertIs(tests._native._image, _image)
+    case.assertIs(tests._native._scan, _scan)
+    case.assertEqual(threading.active_count(), 1)
+    original = resource.getrlimit(resource.RLIMIT_NOFILE)
+    result = case.run()
+    case.assertEqual(resource.getrlimit(resource.RLIMIT_NOFILE), original)
+    if checkout:
+        admitted['check']()
+    case.assertEqual(result.testsRun, 1)
+    case.assertFalse(result.skipped or result.expectedFailures or result.unexpectedSuccesses)
+    if not result.wasSuccessful():
+        raise AssertionError((result.errors + result.failures)[0][1])
+    case.assertIs(case._catalog_verified, True)
+except BaseException:
+    os.write(fd, traceback.format_exc().encode()[-4096:])
+    sys.exit(1)
+signal.setitimer(signal.ITIMER_REAL, 0)
+os.write(fd, b'passed')
+"""
+
+
+def _isolated_catalog_case():
+    import os
+    import signal
+    import subprocess
+    import sys
+    import tempfile
+    import threading
+    import time
+
+    test = Path(__file__).resolve(strict=True)
+    origins = [str(Path(m.__file__).resolve(strict=True)) for m in (core, _native._image, _native._scan)]
+    checkout = str(test.parents[1]) if 'ci_git_input' in sys.modules else ''
+    cancelled = []
+    # Defer suite termination through spawn so we always retain wait ownership.
+    handle_term = (threading.current_thread() is threading.main_thread()
+                   and signal.getsignal(signal.SIGTERM) == signal.SIG_DFL)
+    if handle_term:
+        signal.signal(signal.SIGTERM, lambda signum, frame: cancelled.append(signum))
+    try:
+        with tempfile.TemporaryDirectory() as scratch, tempfile.TemporaryFile(dir=scratch) as report:
+            fd = report.fileno()
+            command = [sys.executable, '-I', '-B', '-c', _DESCRIPTOR_CHILD, str(test), *origins,
+                       str(fd), str(os.getpid()), checkout, scratch]
+            deadline = time.monotonic() + 120
+            child = subprocess.Popen(command, pass_fds=(fd,), stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                while child.poll() is None:
+                    if cancelled:
+                        raise InterruptedError('Descriptor test cancelled')
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError('Descriptor case exceeded 120 seconds')
+                    time.sleep(0.05)
+            finally:
+                if child.poll() is None:
+                    child.kill()
+                    child.wait(timeout=1)
+            report.seek(0)
+            data = report.read(4097)
+            if child.returncode != 0 or data != b'passed':
+                raise AssertionError(f'Descriptor case exited {child.returncode}: {data.decode(errors="replace")}')
+    finally:
+        if handle_term:
+            signal.signal(signal.SIGTERM, signal.SIG_DFL)
+            if cancelled:
+                signal.raise_signal(signal.SIGTERM)
+
+
 class Reconciliation(unittest.TestCase):
     def test_public_reconciliation_rejects_malformed_current_marker(self):
         with owned() as t:
@@ -1782,14 +1899,30 @@ class Reconciliation(unittest.TestCase):
             self.skipTest('No process descriptor limit')
         limit = resource.RLIMIT_NOFILE
         original = resource.getrlimit(limit)
-        soft, hard = original
+        soft = original[0]
         if soft != resource.RLIM_INFINITY and soft < 256:
             self.skipTest('The test never raises the initial descriptor limit')
 
+        if soft != 256 and (threading.current_thread() is not threading.main_thread() or threading.active_count() != 1):
+            try:
+                _isolated_catalog_case()
+            finally:
+                self.assertEqual(resource.getrlimit(limit), original)
+            return
+        self._catalog_descriptor_case()
+
+    def _catalog_descriptor_case(self):
+        import resource
+        import threading
+        limit = resource.RLIMIT_NOFILE
+        original = resource.getrlimit(limit)
+        soft, hard = original
+        self.assertTrue(soft == resource.RLIM_INFINITY or soft >= 256)
         with self._move_fixture(schema=1) as t:
             catalog = self._catalog_history(t)
-            if soft != 256 and (threading.current_thread() is not threading.main_thread() or threading.active_count() != 1):
-                self.skipTest('Changing the descriptor limit requires an isolated test process')
+            if soft != 256:
+                self.assertIs(threading.current_thread(), threading.main_thread())
+                self.assertEqual(threading.active_count(), 1)
             self.assertEqual(resource.getrlimit(limit), original)
             try:
                 if soft != 256:
@@ -1826,6 +1959,7 @@ class Reconciliation(unittest.TestCase):
                 if soft != 256:
                     resource.setrlimit(limit, original)
                 self.assertEqual(resource.getrlimit(limit), original)
+        self._catalog_verified = True
 
     @contextlib.contextmanager
     def _replace_empty_collection(self, t, actual):
