@@ -307,6 +307,8 @@ def stage_policy(o, proof, baseline, prepare_attempt, session, validators):
         data = proof.raw(member, rows[0]['sha256'], o.RESOURCE_LIMIT)
         old_versions = o.predecessor_versions(old, data, baseline['predecessor_bundle_version'], member)
 
+    validators.inherited = stages
+
     def select(access, path):
         same(o, o.fd_identity(access.directory(access.root)), roots[access.root], COVERAGE)
         expected = stages.get(str(path))

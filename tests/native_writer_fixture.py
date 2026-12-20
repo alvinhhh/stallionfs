@@ -23,12 +23,12 @@ def runtime():
             'source_build_id': '4' * 64, 'publisher': _bundle.PUBLISHER_TEAM}
 
 
-def writer(origin, stage):
+def writer(origin, stage, *, budget=None):
     stage = Path(stage)
     spec = dict(protocol=request.PROTOCOL, workspace=origin['id'], transaction=origin['transaction'],
         seed=origin['seed'], seed_identity=[1, 2], commit=origin['commit'], name=origin['name'],
         branch=origin['branch'], capacity_gib=origin['capacity_gib'], jobs=1,
-        budget=copy.deepcopy(request.DEFAULT_BUDGET), install=False, profile='production', host=str(_native.HOST),
+        budget=copy.deepcopy(request.DEFAULT_BUDGET if budget is None else budget), install=False, profile='production', host=str(_native.HOST),
         stage=str(stage), stage_identity=origin['native_image']['parent'], input_identity=[1, 3],
         object=origin['native_image']['object'], store_lock=[1, 4], seed_lock=[1, 5],
         lease={'file': [1, 6], 'generation': request.generation(None, origin['id'], origin['transaction'])},

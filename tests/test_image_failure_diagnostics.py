@@ -1586,10 +1586,15 @@ class WorkflowTests(unittest.TestCase):
         image = ast.parse((Path(__file__).with_name('test_image.py')).read_text())
         core = next(n for n in image.body if isinstance(n, ast.ClassDef) and n.name == 'ImageCore')
         methods = [n.name for n in core.body if isinstance(n, ast.FunctionDef) and n.name.startswith('test_')]
-        self.assertEqual(len(methods), 50)
+        self.assertEqual(len(methods), 53)
+        selected = len(methods) + len(names) - 1
+        count_guards = [ast.unparse(node) for node in ast.walk(loop) if isinstance(node, ast.Compare)
+                        and ast.unparse(node.left) in ('suite.countTestCases()', 'result.testsRun')]
+        self.assertCountEqual(count_guards, [f'suite.countTestCases() == {selected}',
+                                             f'result.testsRun != {selected}'])
         coverage = {(os, python, mode, method) for os, python, _, phase in rows if phase == 'sanitizer'
                     for mode in ast.literal_eval(loop.iter) for method in [*names[:2], *methods]}
-        self.assertEqual(len(coverage), 312)
+        self.assertEqual(len(coverage), 330)
 
     def test_legacy_gate_runs_actual_success_only_command(self):
         _, gate = self.workflow()
@@ -1628,7 +1633,7 @@ class WorkflowTests(unittest.TestCase):
                     return {'check': check}
                 controller = SimpleNamespace(initialize_installed=initialize)
                 spec = SimpleNamespace(loader=Mock())
-                suite = Mock(); suite.countTestCases.return_value = 51 if profile == 'short-suite' else 52
+                suite = Mock(); suite.countTestCases.return_value = 54 if profile == 'short-suite' else 55
                 def run(actual):
                     self.assertIs(actual, suite)
                     flags = os.environ['CFLAGS']
@@ -1637,7 +1642,7 @@ class WorkflowTests(unittest.TestCase):
                     modes.append(mode); order.append(mode)
                     return SimpleNamespace(wasSuccessful=lambda: profile != 'failure',
                                            skipped=[('required', 'unavailable')] if profile == 'skip' else [],
-                                           testsRun=51 if profile == 'short-result' else 52)
+                                           testsRun=54 if profile == 'short-result' else 55)
                 with patch.dict(os.environ, GITHUB_WORKSPACE=str(checkout), RUNNER_TEMP=str(base), GITHUB_ENV=str(environment)), \
                         patch.object(sys, 'path', list(sys.path)), \
                         patch.object(stallionfs, '__file__', str((checkout if profile == 'checkout-import' else base) / 'site/stallionfs/__init__.py')), \

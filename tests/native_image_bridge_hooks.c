@@ -3,9 +3,9 @@
 #include <assert.h>
 #include <signal.h>
 #include "fskit_write_hooks.c"
-static int bridge_flags, deadline_tick, ticks, preparing, import_closes;
+static int bridge_flags, deadline_tick, ticks, preparing, import_closes, import_hit;
 void sfs_bridge_test_configure(int fault_kind, int ordinal, int flags, int deadline) {
-    sfs_diag_fault(fault_kind,ordinal); bridge_flags = flags; deadline_tick = deadline; ticks = preparing = import_closes = 0;
+    sfs_diag_fault(fault_kind,ordinal); bridge_flags = flags; deadline_tick = deadline; ticks = preparing = import_closes = import_hit = 0;
 }
 int sfs_bridge_test_clock(clockid_t clock, struct timespec *out) {
     int status = clock_gettime(clock,out);
@@ -83,22 +83,37 @@ PyObject *sfs_bridge_test_text(const char *text, Py_ssize_t length) {
     return PyUnicode_FromStringAndSize(text, length);
 }
 
-enum sfs_status sfs_bridge_test_import_write(sfs_image *h, sfs_inode inode, uint64_t offset, const void *bytes, size_t size, sfs_result *result) {
-    enum sfs_status status = sfs_image_write(h, inode, offset, bytes, size, result);
-    if (status == SFS_OK && (bridge_flags & 8192)) { bridge_flags &= ~8192; raise(SIGINT); }
-    if (status == SFS_OK && (bridge_flags & 16384)) {
-        bridge_flags &= ~16384;
+/* Intervene between a real ordered source read and its final stat. */
+static _Thread_local int (*read_source)(void *, uint64_t *, uint8_t *, size_t, size_t *);
+int sfs_bridge_test_import_hit(void) { return import_hit; }
+static int after_import_data(void *context, uint64_t *offset, uint8_t *bytes, size_t capacity, size_t *length) {
+    int status = read_source(context, offset, bytes, capacity, length);
+    if (status || !*length) return status;
+    if (bridge_flags & 8192) { import_hit++; bridge_flags &= ~8192; raise(SIGINT); }
+    if (bridge_flags & 16384) {
+        import_hit++; bridge_flags &= ~16384;
         int fd = open(getenv("SFS_TEST_MUTATE_PATH"), O_WRONLY|O_APPEND);
         assert(fd >= 0); assert(write(fd, "mutation", 8) == 8); assert(!close(fd));
     }
     return status;
 }
+enum sfs_status sfs_bridge_test_import_load(sfs_image *h, uint64_t count, const sfs_load_source *source, sfs_result *r) {
+    sfs_load_source wrapped = *source;
+    assert(!read_source);
+    read_source = source->data;
+    wrapped.data = after_import_data;
+    enum sfs_status status = sfs_image_load_sorted(h, count, &wrapped, r);
+    read_source = NULL;
+    return status;
+}
 void *sfs_bridge_test_import_malloc(size_t size) {
-    /* Keep the five-byte xattr fault distinct from identity-table allocation. */
+    /* The importer starts with 16 two-word identities. The fixture has no
+     * other allocations of either table size. */
+    const size_t first_table = 16 * 2 * sizeof(uint64_t);
     if ((bridge_flags & 65536) && size==5) { bridge_flags &= ~65536; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 2097152) && size==512) { bridge_flags &= ~2097152; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 4194304) && size==1024) { bridge_flags &= ~4194304; errno = ENOMEM; return NULL; }
-    if ((bridge_flags & 8388608) && size==1024) { bridge_flags &= ~8388608; raise(SIGINT); }
+    if ((bridge_flags & 2097152) && size==first_table) { bridge_flags &= ~2097152; errno = ENOMEM; return NULL; }
+    if ((bridge_flags & 4194304) && size==2*first_table) { bridge_flags &= ~4194304; errno = ENOMEM; return NULL; }
+    if ((bridge_flags & 8388608) && size==2*first_table) { bridge_flags &= ~8388608; raise(SIGINT); }
     return malloc(size);
 }
 ssize_t sfs_bridge_test_import_pwrite(int fd, const void *bytes, size_t size, off_t offset) {

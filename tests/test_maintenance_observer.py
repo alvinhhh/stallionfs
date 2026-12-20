@@ -173,6 +173,92 @@ class Inert(unittest.TestCase):
         self.assertEqual(result['status'],'no-known-blockers-at-observation')
         self.assertEqual(set(result['roots'][0]['coverage']),set(o.COLLECTIONS)|{'store.json','.lock','cleanup.json:absent'})
 
+    def test_historical_creation_budget_remains_readable_by_pending_observer(self):
+        fields, record, journal, stage = self.creation()
+        fields['budget'] = {
+            'policy': 'finite-traversal-v2-derived',
+            'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+            'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+        }
+        for protocol in (3, 2):
+            with self.subTest(protocol=protocol):
+                contract = o.GIT_CONTRACT if protocol == 3 else o.LEGACY_GIT_CONTRACT
+                fields.update(protocol=protocol, method=o.METHOD if protocol == 3 else o.LEGACY_METHOD,
+                              runtime={**{key: fields['runtime'][key] for key in (
+                                  'input_inventory_sha256', 'payload_entries', 'payload_sha256', 'descriptor_sha256',
+                                  'executable_sha256', 'source_build_id', 'publisher')}, **contract})
+                o.schema(fields)
+                record.update(protocol=protocol, spec_digest=o.digest(fields))
+                save(stage / 'create-spec.json', fields)
+                save(stage / 'native-create', o.marker(record)); save(journal, record)
+                self.request['runtime'] = fields['runtime']
+                result = self.check()
+                self.assertTrue(result['complete'], result)
+                entry = next(row for row in result['roots'][0]['entries'] if row.get('operation') == 'native-create')
+                self.assertEqual(entry['status'], 'pending')
+                self.assertEqual(entry['request_digest'], record['spec_digest'])
+                self.assertTrue(entry['blocking'])
+
+    def test_pending_observer_refuses_unknown_and_malformed_creation_budget(self):
+        fields, record, journal, stage = self.creation()
+        current = fields['budget'].copy()
+        for budget in (None, [], {}, dict(current, policy='unknown'),
+                       dict(current, implementation_sha256='0' * 64),
+                       dict(current, header_sha256='0' * 64), dict(current, header_sha256=True),
+                       dict(current, extra=1), {'explicit': {'checks': 1}}):
+            with self.subTest(budget=budget):
+                fields['budget'] = budget
+                record['spec_digest'] = o.digest(fields)
+                save(stage / 'create-spec.json', fields)
+                save(stage / 'native-create', o.marker(record)); save(journal, record)
+                result = self.check()
+                self.assertIn('request-budget', self.codes(result))
+                self.assertEqual(result['exit_code'], 1)
+
+    def test_observer_reads_old_proofs_and_checks_recorded_budget_mode(self):
+        path = self.root / 'native-create.json'
+        def read(value):
+            save(path, value)
+            access = o.Existing(str(self.root), o.LIMITS)
+            try:
+                access.admit()
+                return access.read(path)
+            finally:
+                self.assertFalse(access.finish())
+        result = dict(import_committed=True, candidate_complete=True, budget_explicit=False,
+                      resources=dict(policy='finite-traversal-v2', budget=dict.fromkeys(o.BUDGET_KEYS, 7)))
+        self.assertEqual(read(dict(result=result)), dict(result=result))
+        writer = dict(spec=dict(budget=o.HISTORICAL_BUDGET))
+        proof = dict(writer=writer, result=result)
+        self.assertEqual(read(proof), proof)
+        for mode in (True, 0, None):
+            with self.subTest(mode=mode), self.assertRaises(o.Refusal) as caught:
+                read(dict(proof, result=dict(result, budget_explicit=mode)))
+            self.assertEqual(caught.exception.code, 'result-budget-disagreement')
+
+    def test_pending_observer_checks_import_budget_mode_and_limits(self):
+        fields, record, journal, stage = self.creation()
+        limits = dict.fromkeys(o.BUDGET_KEYS, 7)
+        fields['budget'] = {'explicit': limits}
+        record.update(spec_digest=o.digest(fields), phase='import', creation_attempted=True,
+                      outcome='retained-incomplete')
+        save(stage / 'create-spec.json', fields)
+        save(stage / 'native-create', o.marker(record))
+        save(journal, record)
+        self.assertIn('invalid-result-state', self.codes(self.check()))
+        save(journal, dict(record, result=None))
+        self.assertIn('invalid-result-resources', self.codes(self.check()))
+        result = dict(ok=False, creation_attempted=True, outcome=record['outcome'], verified=False,
+                      import_committed=True, candidate_complete=False, budget_explicit=True,
+                      resources=dict(policy='finite-traversal-v2', budget=limits))
+        save(journal, dict(record, result=result))
+        self.assertTrue(self.check()['complete'])
+        for bad in (dict(result, budget_explicit=1), dict(result, budget_explicit=False),
+                    dict(result, resources=dict(result['resources'], budget=dict(limits, checks=8)))):
+            with self.subTest(result=bad):
+                save(journal, dict(record, result=bad))
+                self.assertIn('result-budget-disagreement', self.codes(self.check()))
+
     def test_O2_absence_and_unavailable_parent(self):
         self.request['roots']=[dict(literal=str(self.base/'absent'),reason='default')]
         self.request['root_contract']['default']=str(self.base/'absent')

@@ -934,6 +934,16 @@ def validate_creation_stage(access, path, entries, runtime, version, minimum_os)
                                  final=str(final), spec_digest=writer['spec_digest']))
     control(path / 'native-create')
     require(_same_evidence(access.read(path / 'native-create'), marker), 'creation-stage-marker', path)
+    if spec['budget'] != request.DEFAULT_BUDGET and 'explicit' not in spec['budget']:
+        # Only the authenticated prepare baseline can identify inherited controls.
+        # The installed predecessor checked its own default when collecting it.
+        expected = getattr(access, 'predecessor_stage', None)
+        controls = (final / 'meta.json', final / 'native-create.json', final / 'native-install.json',
+                    path / 'native-create', path / 'create-spec.json')
+        require(expected is not None and expected['path'] == str(path)
+                and expected['control_hashes'] == {
+                    str(member.relative_to(access.root)): access.raw_hashes[member] for member in controls},
+                'creation-stage-budget', path)
     preflight = writer['preflight']
     inventory = preflight['discovery']
     profile = _native.PROFILES[spec['profile']]

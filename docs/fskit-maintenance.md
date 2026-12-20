@@ -641,6 +641,9 @@ mean an active mount. Unknown entries, pending operations, orphan lifecycle
 records, moved/device-translated identities and unrecognized layouts block the
 handoff. Cooperative downtime and the fresh native activity snapshot remain
 mandatory; schema recognition is not a reservation against other writers.
+The observer recognizes both the current and previous default import policies.
+It checks the recorded budget mode and any explicit limits against the import
+receipt when present. A pending creation still blocks handoff.
 Open or closed native lifecycle records may retain a `native_idle` baseline.
 Its generation, held target, timestamp, anchor and consumed guard must agree;
 the baseline may be historically stale and never replaces the independent

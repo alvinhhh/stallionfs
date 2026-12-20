@@ -257,6 +257,8 @@ def disposal_state(a, record, workspace, transaction=None):
     disposal = record.get('disposal')
     require(type(disposal) is dict and set(disposal) == {'spec', 'entries'}, 'invalid-disposal')
     spec = disposal['spec']; request.schema(spec)
+    require(type(record['protocol']) is int and record['protocol'] == spec['protocol'], 'request-protocol')
+    request.journal_result(spec, record)
     require(request.digest(spec) == record.get('spec_digest')
             and all(spec[key] == record[key] for key in ('workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'object'))
             and stage == a.root / 'staging' / ('native-create-' + spec['transaction']), 'request-digest')
@@ -297,8 +299,8 @@ def disposal_state(a, record, workspace, transaction=None):
 
 
 def execute(a, record):
-    from ._native_create_authority import current
-    current(record['disposal']['spec'])
+    from ._native_create_authority import recorded
+    recorded(record['disposal']['spec'])
     journal = a.root / 'journals' / (record['workspace'] + '.json')
     disposal = record['disposal']
     stage = Path(record['stage'])
@@ -418,9 +420,10 @@ def purge_creation(root, workspace, transaction, *, confirm=False):
                 observed = disposal_state(a, record, workspace, transaction)
                 response.update(observed['inspection'])
                 observed_disposal = True
-            from ._native_create_authority import current
-            current(spec)
+            from ._native_create_authority import recorded
+            recorded(spec)
             _locked_spec(a, spec)
+            require(type(record.get('result', {})) is dict, 'invalid-result-resources')
             require(record.get('phase') in request.PREINSTALL and 'installation' not in record
                     and record.get('result', {}).get('candidate_complete') is not True
                     and not a.exists(a.root / 'workspaces' / workspace), 'installation-entered')

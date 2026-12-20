@@ -1,4 +1,4 @@
-"""Read-only existing-store observation and structural resource consistency."""
+"""STORE observer."""
 import ctypes
 import contextlib
 import copy
@@ -75,7 +75,6 @@ def fd_identity(fd):
 
 
 def empty_acl(fd, *, ancestor=False):
-    """Read Darwin ACLs. Deny-only ancestors are accepted; controls require no ACL."""
     require(sys.platform == 'darwin', 'unsupported-acl-platform')
     c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
     for name, arguments, result in (
@@ -119,7 +118,6 @@ def merge_cleanup(*histories):
 
 
 def close_owned(owned, primary=None, *, failures=None, code='close-failed'):
-    """Consume ownership before close; a failed close may have consumed the fd."""
     failures = failures if failures is not None else []
     added = []; unexpected = None
     for path in reversed(list(owned)):
@@ -235,7 +233,13 @@ class Existing:
         value = strict_json(data)
         require(type(value) is dict and type(value.get('format')) is int and value['format'] == 1,
                 'unknown-format', path)
-        return {key: item for key, item in value.items() if key != 'format'}
+        if path.name == 'native-create.json' and 'writer' in value:
+            writer = value['writer']
+            spec = writer.get('spec') if type(writer) is dict else None
+            require(type(spec) is dict and 'budget' in spec, 'request-budget', path)
+            check_budget(spec['budget'], value)
+        del value['format']
+        return value
 
     def exists(self, path):
         return path.name in self.names(path.parent)
@@ -248,14 +252,12 @@ class Existing:
         except BlockingIOError:
             raise Refusal('busy-lock', path) from None
         finally:
-            # Never hold a lock as a maintenance reservation.
             fcntl.flock(fd, fcntl.LOCK_UN)
         self.check_one(path)
 
     def check_one(self, path):
         parent = None if path == Path('/') else self.fds[path.parent]
         info = os.stat('/' if parent is None else path.name, dir_fd=parent, follow_symlinks=False)
-        # Ancestor directory size/times can change due to unrelated siblings.
         current, saved = stamp(info), self.stamps[path]
         held = stamp(os.fstat(self.fds[path]))
         indexes = range(5) if self.paths.get(path, False) else range(9)
@@ -310,17 +312,15 @@ def pending(a, path, record, runtime):
     workspace = path.stem
     stage = ownership(a, record, workspace)
     require(set(record) <= PRODUCER | PROTOCOL2 | {'installation'}, 'unknown-journal-schema', path)
-    row = dict(path=str(path), operation='native-create', status='pending', blocking=True,
-               workspace=workspace, transaction=record['transaction'], backend='native-image',
-               ownership='store-created', next_action='exact-original-runtime-recovery')
+    row = dict(path=str(path), operation='native-create', status='pending', blocking=True, workspace=workspace,
+               transaction=record['transaction'], backend='native-image', ownership='store-created')
     if record.get('protocol') in (2, 3):
         spec = a.read(stage / 'create-spec.json')
-        schema(spec)
+        schema(spec, record)
         require(digest(spec) == record.get('spec_digest') and spec['protocol'] == record['protocol'],
                 'request-digest', path)
         require(a.read(stage / 'native-create') == marker(record), 'marker-journal-disagreement', stage)
-        require(all(spec[k] == record[k] for k in ('workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'object')),
-                'request-owner', path)
+        require(same_context(spec, record, KEYS - {'operation','candidate','final'}), 'request-owner', path)
         require(fd_identity(a.directory(stage)) == spec['stage_identity'], 'stage-substitution', stage)
         for child, expected in (('input', spec['input_identity']), ('owned', spec['object'])):
             require(fd_identity(a.directory(stage / child)) == expected, 'directory-substitution', stage / child)
@@ -331,15 +331,14 @@ def pending(a, path, record, runtime):
             require(fd_identity(a.fds[a.root / relative]) == expected, 'lock-substitution', relative)
         require(os.pread(a.fds[a.root / ('locks/use-'+workspace)], 66, 0)
                 == (spec['lease']['generation']+'\n').encode(), 'lease-generation')
-        row.update(protocol=spec['protocol'], phase=record.get('phase'), request_digest=digest(spec),
-                   runtime=spec['runtime'], profile=spec['profile'], host=spec['host'],
+        row.update({k: spec[k] for k in ('protocol', 'runtime', 'profile', 'host')})
+        row.update(phase=record.get('phase'), request_digest=record['spec_digest'],
                    runtime_matches=spec['runtime'] == runtime,
-                   configuration_matches=spec['profile'] == 'production'
-                       and spec['host'] == str(HOST))
+                   configuration_matches=spec['profile'] == 'production' and spec['host'] == str(HOST))
         row['next_action'] = 'exact-original-runtime-recovery' if row['runtime_matches'] and row['configuration_matches'] else 'retain-original-runtime-binding'
     else:
         row.update(protocol=record.get('protocol'), next_action='unsupported-legacy-retain')
-    if 'helpers' in record or 'child_pending' in record:
+    if {'helpers','child_pending'} & record.keys():
         try:
             check_helpers(record, {'verify-package', 'discover'})
             row['helper_activity'] = 'terminal-retained'
@@ -485,8 +484,7 @@ def observed_object(a, path, collection, validators, *, require_locks=False):
         require(collection == 'workspaces', 'native-object-kind', path)
         return observed_native(a, path, metadata, validators)
     backend = metadata.get('backend', 'folder')
-    require(backend in ('folder', 'image') and type(metadata.get('commit')) is str
-            and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', metadata['commit'])
+    require(backend in ('folder', 'image') and valid_commit(metadata.get('commit'))
             and type(metadata.get('created')) in (int, float) and metadata['created'] > 0, 'object-schema', path)
     if collection == 'seeds':
         keys = {'source', 'commit', 'origin', 'key', 'command', 'system', 'release', 'machine'}
@@ -541,6 +539,7 @@ def observe_entry(a, path, entries, runtime, validators, load_validators, stage_
         policy = getattr(validators, 'stage_policy', None)
         if policy:
             runtime, versions, check = policy(a, path)
+        a.predecessor_stage = getattr(validators, 'inherited', {}).get(str(path))
         workspace = validators.binding.validate_creation_stage(
             a, path, entries, runtime, *versions())
         stage = dict(path=str(path), status='recognized-completed-create', blocking=False,
@@ -557,7 +556,6 @@ def observe_entry(a, path, entries, runtime, validators, load_validators, stage_
     if validators is not None and collection == 'lifecycle':
         require(re.fullmatch('[0-9a-f]{32}\\.json', name)
                 and a.exists(a.root/'workspaces'/path.stem), 'orphan-lifecycle', path)
-        # The workspace branch validates the complete state against its held payload.
         a.read(path)
         row = dict(path=str(path), status='workspace-lifecycle', blocking=False)
         if getattr(validators, 'stage_policy', None):
@@ -630,7 +628,6 @@ def observe_root(item, limits, runtime, validators=None, load_validators=None, s
                 omit(error, parent, '/*')
     except FileNotFoundError as error:
         if handled is None: handled = error
-        # Missing final default only: all physical parents have already been admitted.
         if item['reason'] == 'default' and a.root not in a.fds and a.root.parent in a.fds:
             row.update(status='absent-default', complete=True)
         else:
@@ -809,22 +806,23 @@ def runtime_contract(actual, expected):
             'runtime-path')
     return True
 
-KEYS = {'operation', 'workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'candidate', 'object', 'final'}
+KEYS = set('operation workspace transaction seed stage stage_identity candidate object final'.split())
 
-PRODUCER = KEYS | {'creation_attempted', 'outcome', 'native_image', 'result', 'helpers', 'child_pending', 'discovery'}
+PRODUCER = KEYS | set('creation_attempted outcome native_image result helpers child_pending discovery'.split())
 
-PROTOCOL2 = {'protocol', 'spec_digest', 'phase', 'actors', 'replacement', 'disposal', 'completion_file'}
+PROTOCOL2 = set('protocol spec_digest phase actors replacement disposal completion_file'.split())
 
-BUDGET_KEYS = {'raw_cells', 'metadata_read_bytes', 'metadata_hash_bytes', 'checks', 'auxiliary_bytes', 'auxiliary_io_bytes'}
+BUDGET_KEYS = set('raw_cells metadata_read_bytes metadata_hash_bytes checks auxiliary_bytes auxiliary_io_bytes'.split())
 
 def ownership(a, record, workspace):
-    require(type(record) is dict and KEYS <= record.keys() and (record['operation'] == 'native-create'), 'invalid-owner')
+    require(type(record) is dict and KEYS <= record.keys() and record['operation'] == 'native-create', 'invalid-owner')
     identifier(workspace, 32)
     identifier(record['transaction'], 32)
     identifier(record['seed'], 64)
     require(record['workspace'] == workspace, 'workspace-mismatch')
     stage = Path(record['stage'])
-    require(stage.parent == a.root / 'staging' and stage.name not in ('', '.', '..') and (str(stage) == record['stage']) and (record['candidate'] == str(stage / 'owned')) and (record['final'] == str(a.root / 'workspaces' / workspace)), 'invalid-location')
+    require(stage.parent == a.root/'staging' and stage.name not in ('', '.', '..') and str(stage) == record['stage']
+            and record['candidate'] == str(stage/'owned') and record['final'] == str(a.root/'workspaces'/workspace), 'invalid-location')
     for key in ('stage_identity', 'object'):
         require(valid_identity(record[key]), 'invalid-identity')
     return stage
@@ -832,8 +830,9 @@ def ownership(a, record, workspace):
 def settings(profile, host):
     host = str(host or HOST)
     path = Path(host)
-    require(profile in PROFILES and '\x00' not in host and path.is_absolute() and (path.name == 'StallionFS') and (path.parent.name == 'MacOS') and ('..' not in path.parts), 'invalid-settings')
-    return (profile, host)
+    require(profile in PROFILES and '\0' not in host and path.is_absolute() and '..' not in path.parts
+            and path.parts[-2:] == ('MacOS','StallionFS'), 'invalid-settings')
+    return profile, host
 
 PROTOCOL = 3
 
@@ -841,9 +840,10 @@ METHOD = 'git-exact-checkout-v3'
 
 LEGACY_METHOD = 'git-exact-checkout-v2'
 
-DEFAULT_BUDGET = {'policy': 'finite-traversal-v2-derived', 'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c', 'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1'}
+DEFAULT_BUDGET = {'policy': 'finite-traversal-v2-derived', 'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c', 'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841'}
 
-FIELDS = {'protocol', 'workspace', 'transaction', 'seed', 'seed_identity', 'commit', 'name', 'branch', 'capacity_gib', 'jobs', 'budget', 'install', 'profile', 'host', 'stage', 'stage_identity', 'input_identity', 'object', 'store_lock', 'seed_lock', 'lease', 'workspace_lock', 'method', 'runtime', 'parent'}
+HISTORICAL_BUDGET = dict(DEFAULT_BUDGET, implementation_sha256='a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1')
+FIELDS = set('protocol workspace transaction seed seed_identity commit name branch capacity_gib jobs budget install profile host stage stage_identity input_identity object store_lock seed_lock lease workspace_lock method runtime parent'.split())
 
 def sha256(data):
     return hashlib.sha256(data).hexdigest()
@@ -863,73 +863,98 @@ def branch_name(name, workspace):
     return f"stallionfs/{(name + '-' if name else '')}{workspace}"
 
 def generation(parent, workspace, transaction):
-    parent_digest = parent['spec_digest'] if parent else None
-    return sha256(b'sfs replacement lease v1\x00' + canonical_json([parent_digest, workspace, transaction]))
+    return sha256(b'sfs replacement lease v1\x00' + canonical_json([parent and parent['spec_digest'], workspace, transaction]))
 
 def marker(record):
-    return {**{key: record[key] for key in KEYS}, 'protocol': record['protocol'], 'spec_digest': record['spec_digest']}
+    return {k: record[k] for k in KEYS | {'protocol', 'spec_digest'}}
 
-def schema(spec):
-    require(has_fields(spec, FIELDS) and (type(spec['protocol']) is int) and (spec['protocol'] in (2, PROTOCOL)) and (spec['method'] == (LEGACY_METHOD if spec['protocol'] == 2 else METHOD)), 'request-schema')
-    for key, length in (('workspace', 32), ('transaction', 32), ('seed', 64)):
-        identifier(spec[key], length)
-    require(type(spec['commit']) is str and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', spec['commit']) and (spec['branch'] == branch_name(spec['name'], spec['workspace'])) and (type(spec['capacity_gib']) is int) and (1 <= spec['capacity_gib'] <= 65536) and (type(spec['jobs']) is int) and (1 <= spec['jobs'] <= 4) and (type(spec['install']) is bool), 'request-values')
+def valid_commit(value):
+    return type(value) is str and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', value)
+
+def schema(spec, record=None):
+    require(has_fields(spec, FIELDS) and type(spec['protocol']) is int
+            and (spec['protocol'], spec['method']) in ((2, LEGACY_METHOD), (PROTOCOL, METHOD)), 'request-schema')
+    identifier(spec['transaction'], 32)
+    identifier(spec['seed'], 64)
+    require(valid_commit(spec['commit'])
+            and spec['branch'] == branch_name(spec['name'], spec['workspace']) and type(spec['install']) is bool
+            and all(type(spec[k]) is int and 1 <= spec[k] <= n for k,n in (('capacity_gib',65536),('jobs',4))), 'request-values')
     settings(spec['profile'], spec['host'])
-    for key in ('seed_identity', 'stage_identity', 'input_identity', 'object', 'store_lock', 'seed_lock', 'workspace_lock'):
+    for key in 'seed_identity stage_identity input_identity object store_lock seed_lock workspace_lock'.split():
         require(valid_identity(spec[key]), 'request-identity')
     lease = spec['lease']
-    require(has_fields(lease, {'file', 'generation'}) and valid_identity(lease['file']) and (type(lease['generation']) is str) and re.fullmatch('[0-9a-f]{64}', lease['generation']), 'request-lease')
+    require(has_fields(lease, {'file', 'generation'}) and valid_identity(lease['file']), 'request-lease')
     parent = spec['parent']
     if parent is not None:
         require(has_fields(parent, {'workspace', 'transaction', 'spec_digest'}), 'request-parent')
-        identifier(parent['workspace'], 32)
-        identifier(parent['transaction'], 32)
-        identifier(parent['spec_digest'], 64)
+        for k in parent: identifier(parent[k], 64 if k == 'spec_digest' else 32)
     require(lease['generation'] == generation(parent, spec['workspace'], spec['transaction']), 'request-generation')
-    budget = spec['budget']
-    if budget != DEFAULT_BUDGET:
-        require(has_fields(budget, {'explicit'}) and (type(budget['explicit']) is dict) and (set(budget['explicit']) == BUDGET_KEYS) and all((type(n) is int and 0 < n < 1 << 64 for n in budget['explicit'].values())), 'request-budget')
+    check_budget(spec['budget'], record)
     contract = LEGACY_GIT_CONTRACT if spec['protocol'] == 2 else GIT_CONTRACT
     validate_store_runtime(spec['runtime'], contract, 'request-runtime')
 
 
+def check_budget(budget, record):
+    explicit = budget not in (DEFAULT_BUDGET, HISTORICAL_BUDGET)
+    if explicit:
+        require(type(budget) is dict and set(budget) == {'explicit'}
+                and type(budget['explicit']) is dict and set(budget['explicit']) == BUDGET_KEYS
+                and all(type(n) is int and 0 < n < 1 << 64 for n in budget['explicit'].values()), 'request-budget')
+    if record is None:
+        return
+    if 'result' not in record:
+        require('writer' not in record and record.get('outcome') in ('preparing', 'creation-attempted'),
+                'invalid-result-state')
+        return
+    result = record['result']
+    resources = result.get('resources') if type(result) is dict else None
+    actual = resources.get('budget') if type(resources) is dict else None
+    require(type(actual) is dict and set(actual) == BUDGET_KEYS
+            and resources.get('policy') == 'finite-traversal-v2'
+            and all(type(n) is int and 0 <= n < 1 << 64 for n in actual.values()), 'invalid-result-resources')
+    if result.get('import_committed') is False and result.get('candidate_complete') is False:
+        require(result.get('budget_explicit') is False and not any(actual.values()), 'result-budget-disagreement')
+    else:
+        require(result.get('import_committed') is True and type(result.get('candidate_complete')) is bool
+                and result.get('budget_explicit') is explicit and all(actual.values())
+                and (not explicit or actual == budget['explicit']), 'result-budget-disagreement')
+
+
 def validate_store_runtime(runtime, contract, error):
-    hashes = {'input_inventory_sha256', 'payload_sha256', 'descriptor_sha256',
-              'executable_sha256', 'source_build_id'}
-    require(type(runtime) is dict and set(runtime) == set(contract) | hashes | {'publisher', 'payload_entries'}
-            and all(runtime[key] == value for key, value in contract.items())
+    hashes = set('input_inventory_sha256 payload_sha256 descriptor_sha256 executable_sha256 source_build_id'.split())
+    require(has_fields(runtime, set(contract) | hashes | {'publisher', 'payload_entries'})
+            and same_context(runtime, contract, contract)
             and runtime['publisher'] == PUBLISHER_TEAM and type(runtime['payload_entries']) is int
             and 0 < runtime['payload_entries'] <= 4096, error)
-    for key in hashes:
-        identifier(runtime[key], 64)
+    for key in hashes: identifier(runtime[key], 64)
 
 
-PROFILES = {'production': {'type': 'stallionfs', 'bundle': 'com.alvinhhh.stallionfs.module'}, 'private-sfsro27': {'type': 'sfsro27', 'bundle': 'com.alvinhhh.stallionfs.module'}}
+PROFILES = {name: dict(type=kind, bundle='com.alvinhhh.stallionfs.module')
+            for name, kind in (('production','stallionfs'), ('private-sfsro27','sfsro27'))}
 
 def check_helpers(record, allowed):
-
     error = 'unresolved-helper-lifetime'
-    require(record.get('child_pending') is False and isinstance(record.get('helpers'), list), error)
-    for item in record['helpers']:
-        require(isinstance(item, dict) and isinstance(item.get('label'), str) and item['label'] in allowed
-                and item.get('child_pending') is False and {'pid', 'returncode', 'reaped'} <= item.keys()
-                and type(item['reaped']) is bool and isinstance(item.get('argv'), list) and item['argv']
-                and all(isinstance(arg, str) for arg in item['argv'])
-                and all(isinstance(item.get(k), str) for k in ('stdout', 'stderr')), error)
-        outcome, pid, status = item.get('outcome'), item['pid'], item['returncode']
-        if outcome == 'not-launched':
-            require(pid is None and status is None and not item['reaped'], error)
+    require(record.get('child_pending') is False and type(record.get('helpers')) is list, error)
+    for row in record['helpers']:
+        require(type(row) is dict and type(row.get('label')) is str and row['label'] in allowed
+                and row.get('child_pending') is False and {'pid','returncode'} <= row.keys()
+                and type(row.get('argv')) is list and row['argv']
+                and all(type(arg) is str for arg in row['argv'])
+                and all(type(row.get(k)) is str for k in ('stdout','stderr')), error)
+        outcome, pid, code = row.get('outcome'), row['pid'], row['returncode']
+        launched = outcome != 'not-launched'
+        require(row.get('reaped') is launched, error)
+        if launched:
+            require(type(pid) is int and pid > 0 and type(code) is int
+                    and outcome in ('unknown', 'error' if code else 'success'), error)
         else:
-            require(outcome in ('success', 'error', 'unknown') and item['reaped']
-                    and type(pid) is int and pid > 0 and type(status) is int
-                    and (outcome != 'success' or status == 0) and (outcome != 'error' or status != 0), error)
+            require(pid is code is None, error)
         if record.get('protocol') in (2, 3):
-            require(not {'collector_error', 'stream_close_errors', 'receipt_error'}.intersection(item), error)
-            if outcome != 'not-launched':
-                require(outcome in ('success', 'error') and item.get('streams_eof') is True
-                        and item.get('streams_durable') is True and type(item.get('output_bytes')) is int
-                        and 0 <= item['output_bytes'] <= 2 * 1024 * 1024
-                        and not {'interrupted', 'stop_errors'}.intersection(item), error)
+            require({'collector_error','stream_close_errors','receipt_error'}.isdisjoint(row), error)
+            if launched:
+                require(outcome != 'unknown' and row.get('streams_eof') is row.get('streams_durable') is True
+                        and type(row.get('output_bytes')) is int and 0 <= row['output_bytes'] <= 2*1024*1024
+                        and {'interrupted','stop_errors'}.isdisjoint(row), error)
 
 LEGACY_GIT_CONTRACT = {'schema': 1, 'contract': 'native-create-git-v2', 'source_sha256': '26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3', 'build_config_sha256': 'f33556ec8016cf7a0340e01e732f4e13c50cf2df97b561d952734275f0996f5d', 'input_inventory_sha256': '4e2ee05194ed0e8779e1123452647ceaee43ae2382ef96fa1bf2d3343f0cfd37', 'payload_format': 'git-tree-v1'}
 
@@ -995,7 +1020,6 @@ def compatibility_tuple(value, schema=1):
 
 
 def validate_compatibility(data, observer, expected_build):
-    """Compare separately retained bytes and build fields; authenticate nothing."""
     require(type(data) is bytes and 0 < len(data) <= RESOURCE_LIMIT, 'compatibility-size')
     require(type(observer) is bytes and 0 < len(observer) <= OBSERVER_LIMIT, 'compatibility-observer-size')
     compatibility_build(expected_build)
@@ -1082,7 +1106,6 @@ def open_chain(path, held, *, regular_file, app_member):
 
 
 def retained_read(path, limit=1024*1024, *, private=False, expected_stamp=None, app_member=False):
-    """Open every component without following links; bind bytes to the fd."""
     path = Path(path)
     require(path.is_absolute() and '..' not in path.parts, 'invalid-retained-path', path)
     with owned_descriptors({}) as held:
@@ -1261,7 +1284,6 @@ def predecessor_versions(old, data, expected, path):
 
 @contextlib.contextmanager
 def installed_validators(release):
-    """Load the fixed app closure from inventoried source bytes and extension origins."""
     import importlib.util
     import importlib.machinery
     root = Path(RUNTIME_CONTRACT['site_packages'])/'stallionfs'
@@ -1762,7 +1784,6 @@ def upgrade_request(explicit, session):
 
 
 def output_scope(retention, request, candidate=None, *, paired=None):
-    """Only path metadata is read before the original denominator is retained."""
     import unicodedata
     def normalized(path):
         path = os.fspath(path)
@@ -1909,7 +1930,6 @@ def upgrade_installed_state(session, errors=None):
     try:
         rows = app_inventory(APP)
     except FileNotFoundError:
-        # A missing descendant is a partial app, not an absent target.
         return 'partial' if os.path.lexists(APP) else 'absent'
     except (OSError, Refusal) as error:
         if errors is not None: errors.append(diagnostic(error, APP))
@@ -2123,6 +2143,8 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
         observed = copy.deepcopy(request); observed['activity'] = activity
         with collection_validators(release, attempt, fresh) as validators:
             predecessor = None
+            if installed == 'candidate' and validators is not None:
+                validators.inherited = {e['path']: e for r in baseline['roots'] for e in completed_stages(r)}
             def stage_versions():
                 nonlocal predecessor
                 if predecessor is None:
@@ -2190,7 +2212,6 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
             previous_sha256=retained_digest(steps[-1]) if steps else binding, phase=phase,
             candidate_access=exposure, installed_state=installed, attempt=attempt_name, next_action=action,
             baseline_sha256=retained_digest(report if phase == 'prepare' else baseline))
-        # Commit exposure before handoff.
         attempt.close()
         retention.write_json('step-%04d.json' % len(steps), step)
         return dict(status='manual-step-ready', exit_code=0, request_sha256=binding, step_sha256=retained_digest(step),

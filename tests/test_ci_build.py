@@ -83,14 +83,14 @@ def sanitizer_nodes(block):
     loaded = [node for node in loop.body if isinstance(node, ast.Assert) and 'countTestCases' in ast.unparse(node.test)]
     require(len(loaded) == 1, 'loaded-count-assertion')
     require(loaded[0].msg is None, 'loaded-count-message')
-    require(ast.dump(loaded[0].test) == ast.dump(ast.parse('suite.countTestCases() == 52', mode='eval').body), 'loaded-count-exact52')
+    require(ast.dump(loaded[0].test) == ast.dump(ast.parse('suite.countTestCases() == 55', mode='eval').body), 'loaded-count-exact55')
     guards = [node for node in loop.body if isinstance(node, ast.If) and 'result.' in ast.unparse(node.test)]
     require(len(guards) == 1, 'sanitizer-result-guard')
     guard = guards[0]
     terms = [ast.unparse(node) for node in guard.test.values] if isinstance(guard.test, ast.BoolOp) and isinstance(guard.test.op, ast.Or) else []
     require('result.skipped' in terms, 'sanitizer-skip-guard')
-    require('result.testsRun != 52' in terms, 'sanitizer-completed-count-guard')
-    require(terms == ['not result.wasSuccessful()', 'result.skipped', 'result.testsRun != 52'], 'sanitizer-result-logic')
+    require('result.testsRun != 55' in terms, 'sanitizer-completed-count-guard')
+    require(terms == ['not result.wasSuccessful()', 'result.skipped', 'result.testsRun != 55'], 'sanitizer-result-logic')
     require(len(guard.body) == 1 and ast.unparse(guard.body[0]) == 'sys.exit(1)' and not guard.orelse, 'sanitizer-refusal')
     parent = next(node for node in tree.body if isinstance(node, ast.Try) and loop in node.body)
     require([ast.unparse(node) for node in parent.finalbody] == ["admitted['check']()"], 'sanitizer-final-admission')
@@ -1609,7 +1609,7 @@ class FetchPhases(unittest.TestCase):
 class WorkflowContractRegression(unittest.TestCase):
     def test_sanitizer_assertion_messages_are_rejected_before_execution(self):
         text = (Path(__file__).resolve().parents[1] / '.github/workflows/checks.yml').read_text()
-        assertion = 'assert suite.countTestCases() == 52\n'
+        assertion = 'assert suite.countTestCases() == 55\n'
         for message in ('None', "__import__('builtins').print('ASSERT_MESSAGE_EXECUTED')"):
             changed = text.replace(assertion, assertion.rstrip() + ', ' + message + '\n', 1)
             with self.subTest(message=message):
@@ -1676,9 +1676,9 @@ class WorkflowContractRegression(unittest.TestCase):
             ("              'test_image.ImageCore',", "              'test_image.ImageCoreMissing',", fetch_check, 'sanitizer-selectors'),
             (convergence_cell, convergence_cell * 2, matrix_check, 'convergence-cell-identities'),
             ('run: test "${EXECUTION_RESULT:-}" = success\n', 'run: test "${EXECUTION_RESULT:-}" = success || true\n', matrix_check, 'convergence-success-gate'),
-            ('or result.skipped or result.testsRun != 52:', 'or result.testsRun != 52:', fetch_check, 'sanitizer-skip-guard'),
-            (' or result.testsRun != 52:', ':', fetch_check, 'sanitizer-completed-count-guard'),
-            ('                  assert suite.countTestCases() == 52\n', '', fetch_check, 'loaded-count-assertion'),
+            ('or result.skipped or result.testsRun != 55:', 'or result.testsRun != 55:', fetch_check, 'sanitizer-skip-guard'),
+            (' or result.testsRun != 55:', ':', fetch_check, 'sanitizer-completed-count-guard'),
+            ('                  assert suite.countTestCases() == 55\n', '', fetch_check, 'loaded-count-assertion'),
             ('run: test "${EXECUTION_RESULT:-}" = success', 'run: test "${EXECUTION_RESULT:-}" != failure', matrix_check, 'convergence-success-gate'),
         )
         for old, new, check, message in cases:
@@ -1695,7 +1695,7 @@ class WorkflowContractRegression(unittest.TestCase):
         loaded, guard = sanitizer_nodes(step(job(text, 'test-execution'), 'Check native code with sanitizers'))
         # Execute only these two existing statements, never imports or workloads.
         code = compile(ast.Module(body=[loaded, guard], type_ignores=[]), '<sanitizer-count-and-exit>', 'exec')
-        def run(success=True, skipped=False, completed=52, count=52):
+        def run(success=True, skipped=False, completed=55, count=55):
             scope = {'suite': SimpleNamespace(countTestCases=lambda: count),
                      'result': SimpleNamespace(wasSuccessful=lambda: success,
                                                skipped=[('inert', 'skip')] if skipped else [], testsRun=completed),
@@ -1703,17 +1703,17 @@ class WorkflowContractRegression(unittest.TestCase):
             exec(code, scope)
         for success in (True, False):
             for skipped in (False, True):
-                for completed in (52, 51):
+                for completed in (55, 54):
                     with self.subTest(success=success, skipped=skipped, completed=completed):
-                        if success and not skipped and completed == 52:
+                        if success and not skipped and completed == 55:
                             run(success, skipped, completed)
                         else:
                             with self.assertRaises(SystemExit) as error: run(success, skipped, completed)
                             self.assertEqual(error.exception.code, 1)
-        for completed in (0, 53):
+        for completed in (0, 56):
             with self.subTest(completed=completed), self.assertRaises(SystemExit) as error: run(completed=completed)
             self.assertEqual(error.exception.code, 1)
-        for count in (51, 53):
+        for count in (54, 56):
             with self.subTest(loaded=count), self.assertRaises(AssertionError): run(count=count)
 
 

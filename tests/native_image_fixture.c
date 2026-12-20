@@ -94,6 +94,15 @@ int main(int argc, char **argv) {
         }
         return 0;
     }
+    if (!strcmp(argv[1],"empty-created")) {
+        assert(argc==3); OK(sfs_image_open_readonly(argv[2],"image.sfs",&image,&receipt));
+        assert(receipt.generation==1 && !receipt.transaction_active && !receipt.poisoned);
+        sfs_cookie cookie={0}; sfs_entry entry; int found;
+        OK(sfs_image_next(image,0,1,&cookie,&entry,&found,&receipt));
+        assert(!found);
+        OK(sfs_image_close(image,&receipt));
+        return 0;
+    }
     if (!strcmp(argv[1],"describe")) {
         assert(argc>=4); OK(sfs_image_open_readonly(argv[2],"image.sfs",&image,&receipt));
         for (int i=3;i<argc;i++) describe(argv[i]);

@@ -773,19 +773,32 @@ class DirectoryProbe(unittest.TestCase):
         text = (Path(__file__).parents[1] / '.github/workflows/checks.yml').read_text()
         self.assertNotIn("inputs.mode != 'thread-cpu'", text)
         options = next(line.strip() for line in text.splitlines() if line.strip().startswith('options: '))
-        self.assertEqual(options, 'options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan, source-install]')
+        self.assertEqual(options, 'options: [compare, thread-cpu, directory-feasibility, directory-docs-feasibility, delete-thread-cpu, unsigned-app-artifact, native-git-qualification, registered-git-recheck, image-space-repeat, image-space-repeat-intel, native-scan, source-install, image-workloads]')
         for mode in ('compare', 'thread-cpu', 'directory-feasibility', 'delete-thread-cpu'):
             self.assertIn(f"if: inputs.mode == '{mode}'", text)
         docs_job, artifact_job = text.split('  hosted-docs-screen:\n')[1].split('  unsigned-app-artifact:\n')
         self.assertIn("if: github.event_name == 'workflow_dispatch' && contains(fromJSON('[\"compare\",\"thread-cpu\",\"directory-feasibility\",\"directory-docs-feasibility\",\"delete-thread-cpu\"]'), inputs.mode)", docs_job)
         docs_gate = docs_job.split('    runs-on:', 1)[0]
-        for mode in ('unsigned-app-artifact', 'native-git-qualification', 'registered-git-recheck', 'image-space-repeat', 'image-space-repeat-intel', 'native-scan', 'source-install'):
+        for mode in ('unsigned-app-artifact', 'native-git-qualification', 'registered-git-recheck', 'image-space-repeat', 'image-space-repeat-intel', 'native-scan', 'source-install', 'image-workloads'):
             self.assertNotIn(mode, docs_gate)
         for mode in ('native-git-qualification', 'registered-git-recheck'):
             native_gate = text.split('  ' + mode + ':\n', 1)[1].split('    runs-on:', 1)[0]
             self.assertIn(f"if: github.event_name == 'workflow_dispatch' && inputs.mode == '{mode}'", native_gate)
         image_gate = text.split('  image-space-repeat:\n', 1)[1].split('    runs-on:', 1)[0]
         self.assertIn("if: github.event_name == 'workflow_dispatch' && (inputs.mode == 'image-space-repeat' || inputs.mode == 'image-space-repeat-intel')", image_gate)
+        workloads = text.split('  image-workloads:\n', 1)[1].split('  test-execution:\n', 1)[0]
+        self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.mode == 'image-workloads'", workloads)
+        self.assertIn('test "$EXPECTED" = "$GITHUB_SHA"', workloads)
+        self.assertEqual(workloads.count('persist-credentials: false'), 2)
+        self.assertIn("runs-on: ${{ inputs.workload-platform == 'macos-26-intel' && 'macos-26-intel' "
+                      "|| inputs.workload-platform == 'xcode-27' && 'xcode-27' || 'macos-15' }}", workloads)
+        callbacks = workloads.split('      - name: Check Swift callbacks', 1)[1].split('      - name:', 1)[0]
+        self.assertIn("if: always() && !cancelled() && inputs.workload-platform == 'xcode-27'", callbacks)
+        self.assertIn('python -I -B tests/perf/image_checks.py fskit', callbacks)
+        for group in ('reports', 'routing', 'image', 'diagnostics', 'workflow', 'import', 'sanitized', 'fskit'):
+            self.assertEqual(workloads.count(f' -I -B tests/perf/image_checks.py {group}\n'), 1)
+        self.assertIn('candidate/tests/perf/image_workloads.py', workloads)
+        self.assertIn('path: ${{ runner.temp }}/image-workloads.json', workloads)
         scan_gate = text.split('  hosted-native-scan:\n', 1)[1].split('    runs-on:', 1)[0]
         self.assertIn("if: github.event_name == 'workflow_dispatch' && inputs.mode == 'native-scan'", scan_gate)
         source_gate = text.split('  hosted-source-install:\n', 1)[1].split('    runs-on:', 1)[0]

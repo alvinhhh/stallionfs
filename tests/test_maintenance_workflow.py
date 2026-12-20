@@ -2,6 +2,7 @@
 import copy
 from contextlib import ExitStack, contextmanager, redirect_stdout
 import hashlib
+import importlib
 import importlib.util
 import io
 import json
@@ -26,6 +27,43 @@ package_spec = importlib.util.spec_from_file_location(
     'maintenance_workflow_packager', SOURCE/'tools/package_fskit.py')
 package = importlib.util.module_from_spec(package_spec)
 package_spec.loader.exec_module(package)
+
+
+PREDECESSOR_CREATE_BUDGET = {
+    'policy': 'finite-traversal-v2-derived',
+    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+    'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+}
+CANDIDATE_CREATE_BUDGET = {
+    'policy': 'finite-traversal-v2-derived',
+    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+    'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841',
+}
+# Exact fd655b9609296329978356582ce0404fa1e86363 Python validator closure.
+# Only changed modules need frozen data files; shared checkout sources are pinned too.
+PREDECESSOR_VALIDATOR_SHA256 = {
+    '__init__': '38d09b41655bb9e0c7dfe74e49e10b00f518d626f7d4d92e047341c094b61dbd',
+    'core': 'c765f636d387d3abb0e16eef3de5797d3b5a3249d5f9833dbb01c627cfca5cef',
+    'lifecycle': '69d84df8ac9cc31a09780870fee7dca98cc4bd952405cbfca6092084bf366719',
+    '_native': 'c031aea8f384570a98819caa5e8dca57414ffe0498ec168d17687aa14dd2ca9e',
+    '_native_create_recovery': 'a03a4cab12609e984c93901d59b1ddfde41f7cfbe568268f5e8ed4116685cce8',
+    '_native_binding': '2511ed28822526adc78afbae8a5f2940d4bb2b866f57f81e0431c7374e98b5a5',
+    '_native_interval': 'f841dbb1a37193c84e9b32f122cea19c95305bd36d465ff0fdd7dfc4e6531d69',
+    '_native_reconcile': 'b156fa3264ab37d9552a41a5c7b6543b53b6ea73703ea39eb71a14df2a329d56',
+    '_native_recovery': 'effb15a8c534ae99568b2595649028731fcbbdcd024008eec29b14f60b86f057',
+    '_bundle': 'bfc3689082c9564bd052438c747bbf4c641fe6b094ecce5695499f1122a6ff46',
+    '_native_activation': 'df6f50bb586279f920707798b340fee256d918327d2e113307f490d11aa378b2',
+    '_native_create_authority': '32747e78b7962bf503203239c99507cf91be894e26af650dae09076bb3f4dd28',
+    '_native_create_request': '1feb7ada6745f06d3c91c910333259f0a4536540da7fb03bcb386bf6736656a5',
+    '_native_create_retry': '0130796faf9693dca0689f69235d0fe6aa3b4f59cbad5d36f343c49a8e6b3884',
+    '_native_create_git': '7c55bdcff4f53cd6e0cc2ec2a58e7b8cced1c3a6b64e8279a6d5020ce4f97dbf',
+}
+PREDECESSOR_FROZEN_SOURCES = (
+    '_native_binding', '_native_create_request', '_native_create_authority',
+    '_native_create_recovery', '_native_create_retry',
+)
+PREDECESSOR_FIXTURES = SOURCE/'tests/fixtures/native_validator_fd655b9'
+VALIDATOR_PACKAGE = Path('Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs')
 
 
 @contextmanager
@@ -1043,10 +1081,22 @@ class PopulatedUpgrade(Upgrade):
     def release(self, app, source, observer, predecessors=None, **fixture):
         import importlib.machinery
         result = super().release(app, source, observer, predecessors, **fixture)
-        package = app/'Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs'
+        package = app/VALIDATOR_PACKAGE
         package.mkdir(parents=True)
+        sources = {}
+        if source == 'a':
+            self.assertEqual(set(o.VALIDATOR_SOURCES), set(PREDECESSOR_VALIDATOR_SHA256))
         for name in o.VALIDATOR_SOURCES:
-            (package/(name+'.py')).write_bytes((SOURCE/'stallionfs'/(name+'.py')).read_bytes())
+            path = (PREDECESSOR_FIXTURES/(name+'.py.txt')
+                    if source == 'a' and name in PREDECESSOR_FROZEN_SOURCES
+                    else SOURCE/'stallionfs'/(name+'.py'))
+            sources[name] = path.read_bytes()
+            if source == 'a':
+                self.assertEqual(hashlib.sha256(sources[name]).hexdigest(),
+                                 PREDECESSOR_VALIDATOR_SHA256[name], name)
+        # Check every historical source before copying or loading any of the closure.
+        for name, data in sources.items():
+            (package/(name+'.py')).write_bytes(data)
         if source == 'b':
             history = SOURCE/'stallionfs/_maintenance_history.py'
             if history.is_file():
@@ -1125,7 +1175,7 @@ class PopulatedUpgrade(Upgrade):
         return path, seed
 
     def native_object(self, seed, *, workspace=native_workspace, transaction='2'*32, modern=True,
-                      stage=None, stage_authority=None, discovery_fault=None):
+                      stage=None, stage_authority=None, discovery_fault=None, budget=None):
         path = self.store/'workspaces'/workspace; path.mkdir(mode=0o700)
         (path/'volume').mkdir(mode=0o700)
         image = path/'image.sfs'; image.write_bytes(b'opaque native contents\x00preserved'); image.chmod(0o600)
@@ -1157,7 +1207,14 @@ class PopulatedUpgrade(Upgrade):
             from stallionfs import _native_create_recovery as recovery, _native, _native_interval as interval
             if stage is not None:
                 created['writer'] = self.completed_create_writer(
-                    origin, stage, release['store_runtime'], discovery_fault=discovery_fault)
+                    origin, stage, release['store_runtime'], discovery_fault=discovery_fault,
+                    budget=(budget if budget is not None else
+                            PREDECESSOR_CREATE_BUDGET if release['artifact']['id'] == self.session['old']['artifact']['id']
+                            else CANDIDATE_CREATE_BUDGET))
+                declared = created['writer']['spec']['budget']
+                result['budget_explicit'] = 'explicit' in declared
+                if result['budget_explicit']:
+                    result['resources']['budget'] = copy.deepcopy(declared['explicit'])
             metadata = dict(recovery.installed_metadata(origin,self.ident(path.parent),'production',str(_native.HOST)),state='installed')
             live = validators.binding.historical_target(path,metadata)
             guard = dict(receipt,core_consumed=True,parent_close_errno=0)
@@ -1255,13 +1312,13 @@ class PopulatedUpgrade(Upgrade):
         self.create_workspace_locks(self.native_workspace)
         return folder, self.native_object(seed)
 
-    def completed_create_writer(self, origin, stage, runtime, *, discovery_fault=None):
+    def completed_create_writer(self, origin, stage, runtime, *, discovery_fault=None, budget=None):
         from runpy import run_path
         from stallionfs import _bundle, _native, _native_create_git as git
         from stallionfs import _native_create_authority as authority, _native_create_request as request
 
         # Load the existing inert builder against this test's exact package namespace.
-        packet = run_path(str(SOURCE/'tests/native_writer_fixture.py'))['writer'](origin, stage)
+        packet = run_path(str(SOURCE/'tests/native_writer_fixture.py'))['writer'](origin, stage, budget=budget)
         spec = packet['spec']
         locks = self.store/'locks'
         workspace, seed = origin['id'], origin['seed']
@@ -1359,7 +1416,7 @@ class PopulatedUpgrade(Upgrade):
                                   LSMinimumSystemVersion=minimum_os, EXAppExtensionAttributes=dict(FSShortName='stallionfs'),
                                   StallionFSAccessPolicy='contextual-writes'))
 
-    def completed_create_store(self, *, stage_authority=None, discovery_fault=None):
+    def completed_create_store(self, *, stage_authority=None, discovery_fault=None, budget=None):
         if stage_authority is None:
             self.candidate_path = self.base/'Create.app'
             self.session['candidate'] = self.release(
@@ -1368,16 +1425,16 @@ class PopulatedUpgrade(Upgrade):
             self.install_candidate()
             stage_authority = self.same_artifact_authority()
         _, seed = self.folder_with_locks()
-        native, stage = self.add_completed_create(seed, stage_authority, discovery_fault=discovery_fault)
+        native, stage = self.add_completed_create(seed, stage_authority, discovery_fault=discovery_fault, budget=budget)
         return native, stage, stage_authority
 
     def add_completed_create(self, seed, stage_authority, *, workspace=native_workspace,
-                             transaction='2'*32, discovery_fault=None):
+                             transaction='2'*32, discovery_fault=None, budget=None):
         stage = self.store/'staging'/('native-create-'+transaction)
         stage.mkdir(mode=0o700)
         self.create_workspace_locks(workspace)
         native = self.native_object(seed, workspace=workspace, transaction=transaction, stage=stage,
-                                    stage_authority=stage_authority, discovery_fault=discovery_fault)
+                                    stage_authority=stage_authority, discovery_fault=discovery_fault, budget=budget)
         return native, stage
 
     def observe_same_artifact(self, operation, authorized, *, explicit=True, activity=None):
@@ -1881,7 +1938,88 @@ class PopulatedUpgrade(Upgrade):
                 else:self.volume_uuid=type(self).volume_uuid
                 self.controls=self.base/('controls-'+fault);self.controls.mkdir(mode=0o700)
 
-    def staged_upgrade(self, *, discovery_fault=None, missing_old_module=None):
+    def assert_completed_create_policy(self, workspace, stage, budget):
+        created = json.loads((workspace/'native-create.json').read_bytes())
+        writer = created['writer']
+        spec = writer['spec']
+        self.assertEqual(spec['budget'], budget)
+        self.assertIsNot(spec['budget'], budget)
+        self.assertIs(created['result']['budget_explicit'], 'explicit' in budget)
+        if 'explicit' in budget:
+            self.assertEqual(created['result']['resources']['budget'], budget['explicit'])
+        digest = hashlib.sha256(json.dumps(spec, sort_keys=True, separators=(',', ':'),
+                                          allow_nan=False).encode()).hexdigest()
+        self.assertEqual(writer['spec_digest'], digest)
+        encoded = lambda value: json.dumps(dict(format=1, **value), sort_keys=True,
+                                           allow_nan=False).encode()+b'\n'
+        self.assertEqual((stage/'create-spec.json').read_bytes(), encoded(spec))
+        marker = dict(operation='native-create', workspace=spec['workspace'], transaction=spec['transaction'],
+            seed=spec['seed'], stage=spec['stage'], stage_identity=spec['stage_identity'],
+            candidate=str(stage/'owned'), object=spec['object'], final=str(workspace),
+            protocol=spec['protocol'], spec_digest=digest)
+        self.assertEqual((stage/'native-create').read_bytes(), encoded(marker))
+        archived = json.loads((stage/'discovery/record.json').read_bytes())
+        for key, value in {**marker, **writer['preflight']}.items():
+            self.assertEqual(archived[key], value, key)
+        for row in [*writer['actors'], *writer['preflight']['helpers']]:
+            self.assertEqual(row['output_bytes'], sum(Path(row[key]).stat().st_size for key in ('stdout', 'stderr')))
+        discovery = writer['preflight']['helpers'][1]
+        self.assertEqual(json.loads(Path(discovery['stdout']).read_bytes()), writer['preflight']['discovery'])
+        metadata = json.loads((workspace/'meta.json').read_bytes())
+        installation = json.loads((workspace/'native-install.json').read_bytes())
+        created.pop('format')
+        evidence = dict(origin=metadata['origin'], creation=created,
+            installation={key: installation[key] for key in
+                          ('operation', 'id', 'transaction', 'target', 'complete', 'guard', 'previous_installation')})
+        historical = hashlib.sha256(json.dumps(evidence, sort_keys=True, allow_nan=False).encode()).hexdigest()
+        self.assertEqual(json.loads((workspace/'native-binding.json').read_bytes())['historical'], historical)
+        return writer
+
+    def test_staged_predecessor_validator_is_inventoried_strict_and_isolated(self):
+        import inspect
+        workspace, stage = self.staged_upgrade()
+        self.assert_completed_create_policy(workspace, stage, PREDECESSOR_CREATE_BUDGET)
+        digests = {}
+        for role in ('old', 'candidate'):
+            if role == 'candidate':
+                self.install_candidate()
+            release = self.session[role]
+            self.assertEqual(o.app_inventory(self.installed), release['inventory'])
+            self.assertFalse(any(name == 'stallionfs' or name.startswith('stallionfs.') for name in sys.modules))
+            with self.loaded(release) as validators:
+                validators.admit_writer()
+                from stallionfs import _native_create_request as request
+                self.assertEqual(request.DEFAULT_BUDGET,
+                                 PREDECESSOR_CREATE_BUDGET if role == 'old' else CANDIDATE_CREATE_BUDGET)
+                for name in PREDECESSOR_VALIDATOR_SHA256:
+                    module = importlib.import_module(
+                        'stallionfs' if name == '__init__' else 'stallionfs.'+name)
+                    location = self.installed/VALIDATOR_PACKAGE/(name+'.py')
+                    self.assertEqual(Path(module.__file__), location)
+                    digest = self.file_digest(location)
+                    inventoried, = [row for row in release['inventory']
+                                   if row['path'] == str(VALIDATOR_PACKAGE/(name+'.py'))]
+                    self.assertEqual(inventoried['sha256'], digest)
+                    self.assertEqual(location.read_bytes(), ((self.old_path if role == 'old' else self.candidate_path)
+                                                            /VALIDATOR_PACKAGE/(name+'.py')).read_bytes())
+                    if role == 'old':
+                        self.assertEqual(digest, PREDECESSOR_VALIDATOR_SHA256[name], name)
+                    else:
+                        self.assertEqual(location.read_bytes(), (SOURCE/'stallionfs'/(name+'.py')).read_bytes())
+                    digests[role, name] = digest
+                if role == 'old':
+                    validate = validators.binding.validate_creation_stage
+                    self.assertEqual(tuple(inspect.signature(validate).parameters),
+                                     ('access', 'path', 'entries', 'runtime', 'version', 'minimum_os'))
+                    self.assertEqual(Path(validate.__code__.co_filename), self.installed/VALIDATOR_PACKAGE/'_native_binding.py')
+            self.assertFalse(any(name == 'stallionfs' or name.startswith('stallionfs.') for name in sys.modules))
+        for name in PREDECESSOR_VALIDATOR_SHA256:
+            if name in PREDECESSOR_FROZEN_SOURCES:
+                self.assertNotEqual(digests['old', name], digests['candidate', name], name)
+            else:
+                self.assertEqual(digests['old', name], digests['candidate', name], name)
+
+    def staged_upgrade(self, *, discovery_fault=None, missing_old_module=None, budget=None):
         self.old_path = self.base/'StagedOld.app'
         self.candidate_path = self.base/'StagedCandidate.app'
         controller = self.controller.read_bytes()
@@ -1892,7 +2030,7 @@ class PopulatedUpgrade(Upgrade):
         shutil.rmtree(self.installed)
         shutil.copytree(self.old_path, self.installed)
         native, stage, _ = self.completed_create_store(
-            stage_authority=o.upgrade_authority(self.session, 'old'), discovery_fault=discovery_fault)
+            stage_authority=o.upgrade_authority(self.session, 'old'), discovery_fault=discovery_fault, budget=budget)
         if missing_old_module is not None:
             member = (Path('Contents/Resources/Runtime/CLI/lib/python3.13/site-packages/stallionfs')
                       / (missing_old_module+'.py'))
@@ -1988,7 +2126,7 @@ class PopulatedUpgrade(Upgrade):
         self.assertEqual(old_runtime['input_inventory_sha256'], candidate_runtime['input_inventory_sha256'])
         self.assertNotEqual(old_runtime['executable_sha256'], candidate_runtime['executable_sha256'])
         self.assertNotEqual(old_runtime['descriptor_sha256'], candidate_runtime['descriptor_sha256'])
-        writer = json.loads((native/'native-create.json').read_bytes())['writer']
+        writer = self.assert_completed_create_policy(native, stage, PREDECESSOR_CREATE_BUDGET)
         self.assertEqual(writer['spec']['runtime'], old_runtime)
         extension = self.installed/self.extension_member
         old_plist = extension.read_bytes()
@@ -2055,6 +2193,7 @@ class PopulatedUpgrade(Upgrade):
             self.assertEqual(o.app_inventory(self.old_path), old['inventory'])
             self.assertEqual(o.app_inventory(self.candidate_path), candidate['inventory'])
             self.assertEqual(o.app_inventory(self.installed), self.session[role]['inventory'])
+            self.assert_completed_create_policy(native, stage, PREDECESSOR_CREATE_BUDGET)
         self.assertEqual(sorted(path.name for path in self.controls.glob('step-*.json')),
                          ['step-0000.json', 'step-0001.json', 'step-0002.json'])
 
@@ -2108,7 +2247,7 @@ class PopulatedUpgrade(Upgrade):
                     observation_sha256=self.file_digest(controls/'observation.json'),
                     result_sha256=self.file_digest(controls/'result.json'))
 
-    def observe_paired_success(self, operation, stages, *, removal=None, roots=None):
+    def observe_paired_success(self, operation, stages, *, removal=None, roots=None, budgets=None):
         authorized = self.post_upgrade_authority(operation, removal=removal)
         upgrade_before = self.snapshot(self.controls)
         removal_before = self.snapshot(Path(removal['path'])) if removal else None
@@ -2165,6 +2304,9 @@ class PopulatedUpgrade(Upgrade):
 
         expected = {}
         for workspace, stage, provenance in stages:
+            budget = (budgets[str(stage)] if budgets is not None else
+                      PREDECESSOR_CREATE_BUDGET if provenance == 'predecessor' else CANDIDATE_CREATE_BUDGET)
+            self.assert_completed_create_policy(workspace, stage, budget)
             members = (workspace/'meta.json', workspace/'native-create.json', workspace/'native-install.json',
                        stage/'native-create', stage/'create-spec.json')
             expected[str(stage)] = dict(path=str(stage), status='recognized-completed-create',
@@ -2200,9 +2342,11 @@ class PopulatedUpgrade(Upgrade):
                 self.assertEqual(after[path], stamp, path)
 
         runtimes = []
-        for workspace, role, version in ((old_workspace, 'old', ('1', '26.0')),
-                                         (new_workspace, 'candidate', ('2', '27.1'))):
-            writer = json.loads((workspace/'native-create.json').read_bytes())['writer']
+        self.assertNotEqual(PREDECESSOR_CREATE_BUDGET, CANDIDATE_CREATE_BUDGET)
+        for workspace, stage, role, version, budget in (
+                (old_workspace, old_stage, 'old', ('1', '26.0'), PREDECESSOR_CREATE_BUDGET),
+                (new_workspace, new_stage, 'candidate', ('2', '27.1'), CANDIDATE_CREATE_BUDGET)):
+            writer = self.assert_completed_create_policy(workspace, stage, budget)
             runtime = self.session[role]['store_runtime']
             self.assertEqual(writer['spec']['runtime'], runtime)
             runtimes.append(runtime)
@@ -2219,6 +2363,71 @@ class PopulatedUpgrade(Upgrade):
                 self.assertFalse(self.installed.exists())
                 shutil.copytree(self.candidate_path, self.installed)
                 self.observe_paired_success(operation, stages, removal=removal)
+
+    def test_post_upgrade_remove_and_exact_restore_preserve_explicit_create_limits(self):
+        keys = ('raw_cells', 'metadata_read_bytes', 'metadata_hash_bytes', 'checks',
+                'auxiliary_bytes', 'auxiliary_io_bytes')
+        old_budget = {'explicit': {key: (index+1)*4096 for index, key in enumerate(keys)}}
+        new_budget = {'explicit': {key: (index+1)*8192 for index, key in enumerate(keys)}}
+        old_workspace, old_stage = self.staged_upgrade(budget=old_budget)
+        self.assert_completed_create_policy(old_workspace, old_stage, old_budget)
+        self.finish_upgrade_cli()
+        seed, = (self.store/'seeds').iterdir()
+        candidate = o.upgrade_authority(self.session, 'candidate')
+        new_workspace, new_stage = self.add_completed_create(seed.name, candidate,
+            workspace='3'*32, transaction='4'*32, budget=new_budget)
+        self.assert_completed_create_policy(new_workspace, new_stage, new_budget)
+        stages = ((old_workspace, old_stage, 'predecessor'), (new_workspace, new_stage, 'candidate'))
+        budgets = {str(old_stage): old_budget, str(new_stage): new_budget}
+        removal = self.post_upgrade_removal(self.observe_paired_success('remove', stages, budgets=budgets))
+        for operation in ('reinstall', 'restore'):
+            with self.subTest(operation=operation):
+                self.installed.rename(self.base/(operation+'-preserved.app'))
+                shutil.copytree(self.candidate_path, self.installed)
+                self.observe_paired_success(operation, stages, removal=removal, budgets=budgets)
+
+    def test_staged_old_installed_refuses_coherent_current_create_budget(self):
+        native, stage = self.staged_upgrade(budget=CANDIDATE_CREATE_BUDGET)
+        self.assert_completed_create_policy(native, stage, CANDIDATE_CREATE_BUDGET)
+        self.assertEqual(o.app_inventory(self.installed), self.session['old']['inventory'])
+        controls = self.snapshot(stage)
+        store = self.assert_staged_observer_refusal('prepare', 'request-budget', stage)
+        self.assertEqual(store['omitted'], [str(stage)])
+        self.assertEqual(self.snapshot(stage), controls)
+        self.assertFalse(list(self.controls.glob('step-*.json')))
+
+    def test_post_upgrade_remove_refuses_coherent_old_budget_on_candidate_create(self):
+        old_workspace, old_stage = self.staged_upgrade()
+        self.finish_upgrade_cli()
+        seed, = (self.store/'seeds').iterdir()
+        candidate = o.upgrade_authority(self.session, 'candidate')
+        workspace, stage = self.add_completed_create(seed.name, candidate, workspace='3'*32,
+            transaction='4'*32, budget=PREDECESSOR_CREATE_BUDGET)
+        writer = self.assert_completed_create_policy(workspace, stage, PREDECESSOR_CREATE_BUDGET)
+        self.assertEqual(writer['spec']['runtime'], self.session['candidate']['store_runtime'])
+        self.assert_completed_create_policy(old_workspace, old_stage, PREDECESSOR_CREATE_BUDGET)
+        baseline = json.loads((self.controls/'baseline.json').read_bytes())
+        inherited = o.completed_stages(baseline['roots'][-1])
+        self.assertEqual([row['path'] for row in inherited], [str(old_stage)])
+        self.assertNotIn(str(stage), [row['path'] for row in inherited])
+        upgrade_before = self.snapshot(self.controls)
+        controls_before = self.snapshot(stage)
+        result, report, controls = self.observe_maintenance('remove', self.post_upgrade_authority('remove'))
+        self.assertEqual((result['status'], result['exit_code']), ('blocked', 1), (result, report))
+        self.assertIs(result['cleanup_complete'], True)
+        self.assertIsNotNone(report, result)
+        self.assertIs(report['maintenance_clearance'], False)
+        self.assertIs(report.get('store_access_eligible', False), False)
+        store = report['roots'][-1]
+        blocker, = store['blockers']
+        self.assertEqual((blocker['code'], blocker['path']), ('creation-stage-budget', str(stage)))
+        self.assertIn(str(stage), store['omitted'])
+        recognized = o.completed_stages(store)
+        self.assertEqual([row['path'] for row in recognized], [str(old_stage)])
+        self.assertEqual(recognized[0]['provenance'], 'predecessor')
+        self.assertEqual(self.snapshot(self.controls), upgrade_before)
+        self.assertEqual(self.snapshot(stage), controls_before)
+        self.assertFalse((controls/'result.json').exists())
 
     def test_post_upgrade_remove_recognizes_empty_stage_baseline(self):
         self.finish_upgrade_cli()
