@@ -46,21 +46,30 @@ For direct distribution, submit a separate ZIP for notarization and staple the
 accepted ticket to the sealed app. Create a fresh final ZIP after stapling.
 Set `FINAL_APP` to the source-matched, admitted physical `StallionFS.app`,
 `RELEASE_PARENT` to a caller-exclusive 0700 output directory outside the app,
-and `PUBLISHER_TEAM` to the independently selected publisher. Run the command
-from the reviewed checkout with a trusted Xcode selected. Keep the input and
+and `PUBLISHER_TEAM` to the independently selected publisher. Use the
+[approved distribution record](fskit-package.md#sign-and-stage-the-distribution)
+for the lowercase SHA-256 digests of the complete extension profile
+(`MODULE_PROFILE_SHA256`) and DER leaf certificate (`MODULE_SIGNER_SHA256`).
+Set `MODULE_APP_ID` to the approved full application identifier, including
+its independent prefix. Run from the reviewed checkout on the qualified
+macOS 27 release builder with a trusted Xcode selected. Keep the input and
 working directories local, outside file sync and exclusive to this staging
 operation.
 
 ```sh
 python3 -I -B tools/build_fskit_distribution.py \
-  --app "$FINAL_APP" --release-parent "$RELEASE_PARENT" --publisher "$PUBLISHER_TEAM"
+  --app "$FINAL_APP" --release-parent "$RELEASE_PARENT" --publisher "$PUBLISHER_TEAM" \
+  --module-profile-sha256 "$MODULE_PROFILE_SHA256" \
+  --module-signer-sha256 "$MODULE_SIGNER_SHA256" \
+  --module-app-id "$MODULE_APP_ID"
 ```
 
 On success, the printed private directory holds `StallionFS.zip` and
 `final-maintenance-bindings.json`. The command checks the exact archive before
 extraction and checks the physical extraction against the same binding. It
-requires Developer ID Application and validates the stapled ticket on that
-extracted app. The ZIP excludes quarantine and provenance transfer metadata.
+requires one fully reported Developer ID Application signature per slice
+on both passes and validates the stapled ticket on the extracted app.
+The ZIP excludes quarantine and provenance transfer metadata.
 Other extended attributes, ACLs, and filesystem flags changed by the archive
 round trip stop staging. A failed attempt can leave a private ZIP and
 verification scratch at the path reported with the error. Use only the

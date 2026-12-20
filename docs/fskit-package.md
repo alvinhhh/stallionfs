@@ -612,15 +612,33 @@ receipt. Use fresh paths after reviewing the failure.
    expected publisher, signing eligibility, FSKit provisioning and role
    entitlements. Keep signing and notarization credentials under owner control
    and outside the release files.
+
+   Obtain independent approval for the exact macOS Developer ID distribution
+   profile, module signing certificate and full module App ID. Verify the Apple
+   issuer and signature, distribution channel, current validity and revocation
+   status, authorized certificate, team, App ID prefix and effective DER
+   entitlement authorization. Include the FSKit capability and sandbox in that
+   review. Record the approved values together in an authenticated release
+   record. A decoded CMS payload or values copied from the candidate alone
+   cannot establish approval.
 2. Under exclusive control, sign and verify the nested Mach-O leaves for Git,
    CPython and the CLI, including loadable extensions and dylibs. Sign the
    standalone maintenance leaf with `sign_maintenance_leaf` from
    `tools/package_fskit.py`. Its `expected_unsigned_sha256` comes from the
    `runtime.inventory` row whose path is `runtime.maintenance_roles.native`.
    The helper also takes the approved `identity` and `expected_publisher`.
-   Sign and verify the FSKit extension after any code it contains, with the
-   approved module entitlements and applicable provisioning. Apply the approved
-   hardened-runtime signing settings to each role.
+   Install the approved profile as a regular file at
+   `Contents/Extensions/StallionFS.appex/Contents/embedded.provisionprofile`
+   inside the app before sealing the extension. Sign the extension after its
+   nested code. Require a trusted timestamp for every signature, including the
+   final app seal, and enable hardened runtime for every process executable.
+
+   Sign the module with exactly four entitlements. Set
+   `com.apple.developer.fskit.fsmodule` and `com.apple.security.app-sandbox`
+   to Boolean true. Set `com.apple.application-identifier` to the independently
+   approved full App ID and `com.apple.developer.team-identifier` to the approved
+   publisher team. Leave the Host, maintenance executable and other code
+   without entitlements. Debug and library validation exceptions are prohibited.
 3. After verifying the resulting Git signatures and before sealing the outer
    app, run the finalizer below. Prepare `git_signed_leaf_map` as an absolute
    path to a JSON object supplied by the signing controller. The signer must
@@ -672,26 +690,66 @@ checks on the rest of the app remain the signer's responsibility.
    [Apple notarization](https://developer.apple.com/documentation/security/customizing-the-notarization-workflow#Staple-the-ticket-to-your-distribution).
    After acceptance, staple the ticket to the same app and validate it with
    `xcrun stapler validate "$candidate_parent/StallionFS.app"`.
-5. Stage the final ZIP from that sealed and stapled app on macOS. Replace
+5. Stage the final ZIP from that sealed and stapled app on macOS 27. First
+   verify on the selected release builder that a known single Developer ID
+   Application signature passes and that Security reports both
+   `kSecCodeInfoTotalSignatures` and `kSecCodeInfoChosenSignature` as integer
+   one for each slice.
+   Missing, partial or multiple signature slots are unsupported. Replace
    `/absolute/private-release` with an existing owned `0700` directory outside
    the app. The directory must have no ACL. Set `publisher_team` to the
    independently selected Apple Developer team ID for this release. The tool
-   requires the repository's expected publisher.
+   requires the repository's expected publisher. From the approved record,
+   supply the lowercase SHA-256 digests of the complete embedded profile bytes
+   and the DER leaf signing certificate, plus the exact module App ID. Use the
+   approved ten-character App ID prefix independently of the team ID. Keep
+   the app and staging directories under exclusive control throughout.
 
 ```bash
 release_parent=/absolute/private-release
 publisher_team=REPLACE_WITH_APPROVED_TEAM_ID
+module_profile_sha256=REPLACE_WITH_APPROVED_PROFILE_DIGEST
+module_signer_sha256=REPLACE_WITH_APPROVED_CERTIFICATE_DIGEST
+module_app_id=REPLACE_WITH_APPROVED_PREFIX.com.alvinhhh.stallionfs.module
 python3 -I -B tools/build_fskit_distribution.py \
     --app "$candidate_parent/StallionFS.app" \
     --release-parent "$release_parent" \
-    --publisher "$publisher_team"
+    --publisher "$publisher_team" \
+    --module-profile-sha256 "$module_profile_sha256" \
+    --module-signer-sha256 "$module_signer_sha256" \
+    --module-app-id "$module_app_id"
 ```
 
 The command prints a new `stallionfs-distribution-*` directory containing
-`StallionFS.zip` and `final-maintenance-bindings.json`. It verifies the
-Developer ID Application requirements for the app and extension, checks the
-signed inventory and maintenance bindings, and validates the extracted app's
-staple. The ZIP contains one `StallionFS.app`. The archive limit is 128 MiB,
+`StallionFS.zip` and `final-maintenance-bindings.json`. Before creating the
+directory and again on extraction before ticket validation, the tool checks
+the bundle identities, physical main executables, maintenance executable and
+every regular Mach-O file regardless of name or mode. It checks each slice
+for a strict Developer ID Application signature from the selected team,
+the trusted timestamp, runtime policy and signed entitlements. Only the Host,
+extension and maintenance executable have fixed signing identifiers. Supported
+inputs are little-endian 64-bit arm64, arm64e and x86_64 executables, dylibs
+and loadable bundles, thin or in standard big-endian universal containers.
+Unsupported Mach-O encodings or incomplete observations stop staging.
+
+The Host and extension must have matching architecture sets including arm64.
+The maintenance executable and every Mach-O under `Contents/Resources/Runtime`
+also require arm64. The runtime descriptor must match the packaged paths and
+CPython ABI. The tool requires physical CPython and Git executables, the
+`sfs` and `stallionfs` executables and both `_scan` and `_image` loadable
+bundles. The two launchers and two native modules must be arm64 only.
+
+The tool compares the embedded profile digest, actual module signer and
+signed claims to the supplied approval. The per-slice Security framework
+validity check requests offline evaluation. Independently check revocation
+and notarization online. Issuer, profile eligibility, current authorization
+and effective DER review remain external. The tool rechecks
+the inventory, exact ZIP and maintenance bindings and validates the extracted
+app's staple before writing the unchanged binding format. Retain the approval
+separately. A successful check alone cannot establish Gatekeeper acceptance,
+FSKit activation or runtime behavior on target systems.
+
+The ZIP contains one `StallionFS.app`. The archive limit is 128 MiB,
 with at most 5,001 members including the app root, 128 MiB per member and
 512 MiB total uncompressed file and symlink data. The tool rejects ACLs and
 extended attributes other than quarantine and provenance, and checks that

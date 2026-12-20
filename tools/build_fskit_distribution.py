@@ -4,18 +4,22 @@ import argparse
 from contextlib import contextmanager
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import plistlib
+import re
 import shutil
 import stat
 import subprocess
 import sys
 import tempfile
+from typing import NamedTuple
 from xml.parsers.expat import ExpatError
 import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fskit_distribution_code as code
 import package_fskit as package
 
 
@@ -24,6 +28,9 @@ HOST_IDENTIFIER = 'com.alvinhhh.stallionfs'
 MODULE_IDENTIFIER = 'com.alvinhhh.stallionfs.module'
 MODULE_PATH = 'Contents/Extensions/StallionFS.appex'
 MODULE_CONTENTS = MODULE_PATH + '/Contents'
+HOST_MAIN = 'Contents/MacOS/StallionFS'
+MODULE_MAIN = MODULE_CONTENTS + '/MacOS/StallionFS'
+MODULE_PROFILE = MODULE_CONTENTS + '/embedded.provisionprofile'
 ARCHIVE_NAME = 'StallionFS.zip'
 BINDINGS_NAME = 'final-maintenance-bindings.json'
 DITTO_OPTIONS = ('--norsrc', '--noextattr', '--noacl', '--noqtn')
@@ -60,7 +67,7 @@ def private_staging(release_parent):
         raise
 
 
-def verify_bundle_pair(descriptor, rows):
+def verify_bundle_pair(descriptor, rows, contract):
     inventory = {row['path']: row for row in rows}
 
     def metadata(path, decode):
@@ -80,20 +87,29 @@ def verify_bundle_pair(descriptor, rows):
 
     host = metadata('Contents/Info.plist', plistlib.loads)
     module = metadata(MODULE_CONTENTS + '/Info.plist', plistlib.loads)
-    runtime = metadata('Contents/Resources/Runtime/runtime.json', json.loads)
+    bundle = package._runtime_bundle()
+    runtime = metadata(bundle.DESCRIPTOR, lambda data: json.loads(data, object_pairs_hook=package._unique_json_object))
+    if (type(runtime.get('schema')) is not int or runtime['schema'] != 2
+            or runtime.get('paths') != bundle.RELATIVE_PATHS
+            or runtime.get('python_version') != contract['python_version']
+            or runtime.get('soabi') != contract['soabi']):
+        raise ValueError('Unexpected bundled runtime metadata')
     if (host.get('CFBundleIdentifier') != HOST_IDENTIFIER
+            or host.get('CFBundleExecutable') != 'StallionFS'
             or module.get('CFBundleIdentifier') != MODULE_IDENTIFIER
             or module.get('CFBundleExecutable') != 'StallionFS'):
         raise ValueError('Unexpected app or FSKit extension identity')
-    executable = inventory.get(MODULE_CONTENTS + '/MacOS/StallionFS')
-    if (executable is None or executable['type'] != 'file'
-            or not int(executable['mode'], 8) & stat.S_IXUSR):
-        raise ValueError('FSKit extension executable is missing or unusable')
+    for path in (HOST_MAIN, MODULE_MAIN):
+        executable = inventory.get(path)
+        if (executable is None or executable['type'] != 'file'
+                or not int(executable['mode'], 8) & stat.S_IXUSR):
+            raise ValueError(f'Missing or unusable bundle executable: {path}')
     versions = (runtime.get('package_version'), runtime.get('bundle_version'))
     if (not all(isinstance(value, str) and value.strip() for value in versions)
             or (host.get('CFBundleShortVersionString'), host.get('CFBundleVersion')) != versions
             or (module.get('CFBundleShortVersionString'), module.get('CFBundleVersion')) != versions):
         raise ValueError('App and FSKit extension product versions and build numbers must match the runtime')
+    return bundle.RELATIVE_PATHS
 
 
 def inspect_metadata(app, rows, staging):
@@ -120,18 +136,113 @@ def inspect_metadata(app, rows, staging):
     return flags
 
 
-def developer_id_requirements(publisher):
-    _, _, maintenance = package._maintenance_source()
-    if publisher != maintenance['PUBLISHER_TEAM']:
-        raise ValueError('Unexpected maintenance publisher')
-    return tuple((path, role, '=' + maintenance['publisher_requirement'](identifier, publisher)
-                  + ' and ' + DEVELOPER_ID_APPLICATION)
-                 for path, role, identifier in (('.', 'app', HOST_IDENTIFIER),
-                                                (MODULE_PATH, 'FSKit extension', MODULE_IDENTIFIER)))
+class ModuleApproval(NamedTuple):
+    profile_sha256: str
+    signer_sha256: str
+    app_id: str
+
+    def validate(self, rows):
+        if (not all(re.fullmatch('[a-f0-9]{64}', digest) for digest in (self.profile_sha256, self.signer_sha256))
+                or not re.fullmatch(r'[A-Z0-9]{10}\.' + re.escape(MODULE_IDENTIFIER), self.app_id)):
+            raise ValueError('Invalid extension distribution approval')
+        profile = next((row for row in rows if row['path'] == MODULE_PROFILE), None)
+        if (not profile or profile['type'] != 'file' or not profile['size']
+                or profile['sha256'] != self.profile_sha256):
+            raise ValueError('Missing or unapproved embedded extension profile')
 
 
-def verify_developer_id(app, descriptor, requirements, scratch, scratch_fd, stage):
-    for relative, role, requirement in requirements:
+def check_signature(signature, path, item, publisher, identifier, approval):
+    if (not isinstance(signature, code.Signature) or signature.main != os.fsencode(path)
+            or signature.team != publisher or type(signature.identifier) is not str or not signature.identifier
+            or type(signature.signer) is not str or not re.fullmatch('[a-f0-9]{64}', signature.signer)
+            or identifier is not None and signature.identifier != identifier
+            or type(signature.timestamp) is not float or not math.isfinite(signature.timestamp)
+            or type(signature.flags) is not int or not 0 <= signature.flags <= 0xffffffff
+            or signature.flags & 0x20002  # ad hoc or linker signed
+            or item.kind == code.MH_EXECUTE and not signature.flags & 0x10000
+            or type(signature.cdhash) is not bytes or len(signature.cdhash) != 20):
+        raise ValueError('Unexpected executable identity, timestamp or runtime flags')
+    expected = {}
+    if identifier == MODULE_IDENTIFIER:
+        if signature.signer != approval.signer_sha256:
+            raise ValueError('Unapproved extension signing certificate')
+        expected = {'com.apple.developer.fskit.fsmodule': True,
+                    'com.apple.security.app-sandbox': True,
+                    'com.apple.application-identifier': approval.app_id,
+                    'com.apple.developer.team-identifier': publisher}
+    actual = signature.entitlements
+    if (type(actual) is not dict or actual.keys() != expected.keys()
+            or any(type(actual[key]) is not type(value) or actual[key] != value
+                   for key, value in expected.items())):
+        raise ValueError('Unexpected signed entitlements')
+
+
+def verify_roles(app, descriptor, rows, maintenance, paths, approval, stage):
+    publisher = maintenance['PUBLISHER_TEAM']
+    fixed = maintenance['FIXED_SIGNERS']
+    native = maintenance['RESOURCE_ROLES']['native']
+    mains = {HOST_MAIN: '.', MODULE_MAIN: MODULE_PATH, native: native}
+    contract = maintenance['RUNTIME_CONTRACT']
+    architecture = contract['architecture']
+    wheel = {str(Path(paths['helper']).with_name(name)): code.MH_EXECUTE for name in ('sfs', 'stallionfs')}
+    for name in ('_scan', '_image'):
+        wheel[f"{paths['site_packages']}/stallionfs/{name}.{contract['soabi']}.so"] = code.MH_BUNDLE
+    required = dict.fromkeys((*mains, paths['python'], paths['git']), code.MH_EXECUTE)
+    required.update(wheel)
+    bundle_arches = {}
+    security = code.Security()
+    for row in rows:
+        if row['type'] != 'file':
+            continue
+        name = row['path']
+        data = package._runtime_read_at(descriptor, name)
+        if len(data) != row['size'] or package._runtime_sha(data) != row['sha256']:
+            raise ValueError(f'{stage} file changed during admission: {name}')
+        try:
+            items = code.slices(data)
+            if name in required:
+                kind = required.pop(name)
+                if (not items or any(item.kind != kind for item in items)
+                        or kind == code.MH_EXECUTE and not int(row['mode'], 8) & stat.S_IXUSR):
+                    raise ValueError('Missing or incorrect Mach-O role')
+            if not items:
+                continue
+            arches = {code.ARCHITECTURES[item.cpu, item.subtype] for item in items}
+            if (name in mains or name.startswith('Contents/Resources/Runtime/')) and architecture not in arches:
+                raise ValueError(f'Missing {architecture} slice')
+            if name in wheel and arches != {architecture}:
+                raise ValueError('Unexpected wheel architecture')
+            if name in (HOST_MAIN, MODULE_MAIN):
+                bundle_arches[name] = arches
+            target = mains.get(name, name)
+            identifier = fixed[target] if name in mains else None
+            base = (maintenance['publisher_requirement'](identifier, publisher) if identifier
+                    else maintenance['team_requirement'](publisher))
+            requirement = base + ' and ' + DEVELOPER_ID_APPLICATION
+            observed = set()
+            require_named(app, descriptor)
+            for item in items:
+                signature = security.inspect(app / target, target != name, item, requirement)
+                check_signature(signature, app / name, item, publisher, identifier, approval)
+                if signature.cdhash in observed:
+                    raise ValueError('Repeated architecture observation')
+                observed.add(signature.cdhash)
+            require_named(app, descriptor)
+        except ValueError as error:
+            raise ValueError(f'{stage} code verification failed for {name}: {error}') from error
+    if required:
+        raise ValueError(f'{stage} missing required Mach-O file: {min(required)}')
+    if bundle_arches[HOST_MAIN] != bundle_arches[MODULE_MAIN]:
+        raise ValueError(f'{stage} host and extension architectures differ')
+
+
+def verify_developer_id(app, descriptor, rows, maintenance, approval, scratch, scratch_fd, stage):
+    paths = verify_bundle_pair(descriptor, rows, maintenance['RUNTIME_CONTRACT'])
+    approval.validate(rows)
+    for relative, role in (('.', 'app'), (MODULE_PATH, 'FSKit extension')):
+        identifier = maintenance['FIXED_SIGNERS'][relative]
+        base = maintenance['publisher_requirement'](identifier, maintenance['PUBLISHER_TEAM'])
+        requirement = '=' + base + ' and ' + DEVELOPER_ID_APPLICATION
         target = app / relative
         require_named(app, descriptor)
         with held_directory(target) as target_fd:
@@ -145,10 +256,14 @@ def verify_developer_id(app, descriptor, requirements, scratch, scratch_fd, stag
             require_named(target, target_fd)
             require_named(app, descriptor)
             require_named(scratch, scratch_fd)
+    verify_roles(app, descriptor, rows, maintenance, paths, approval, stage)
+    if package._runtime_inventory(app, descriptor) != rows:
+        raise ValueError(f'{stage} app changed during code verification')
+    require_named(app, descriptor)
+    require_named(scratch, scratch_fd)
 
 
-def verify_distribution(app, descriptor, requirements, staging, staging_fd):
-    verify_developer_id(app, descriptor, requirements, staging, staging_fd, 'Extracted')
+def verify_ticket(app, descriptor, staging):
     require_named(app, descriptor)
     try:
         package._tool_output(['/usr/bin/xcrun', 'stapler', 'validate', str(app)], staging)
@@ -156,7 +271,7 @@ def verify_distribution(app, descriptor, requirements, staging, staging_fd):
         raise ValueError('Extracted app failed stapled notarization ticket validation') from error
 
 
-def build_distribution(app, release_parent, publisher):
+def build_distribution(app, release_parent, publisher, approval):
     if app.name != APP_NAME:
         raise ValueError(f'App must be named {APP_NAME}')
     with held_directory(app) as source_fd, held_directory(release_parent) as parent_fd:
@@ -172,15 +287,18 @@ def build_distribution(app, release_parent, publisher):
             raise ValueError('Release parent must have no ACL')
         require_named(release_parent, parent_fd)
         source_rows = package._runtime_inventory(app, source_fd)
-        verify_bundle_pair(source_fd, source_rows)
-        requirements = developer_id_requirements(publisher)
-        verify_developer_id(app, source_fd, requirements, release_parent, parent_fd, 'Source')
+        _, _, maintenance = package._maintenance_source()
+        if publisher != maintenance['PUBLISHER_TEAM']:
+            raise ValueError('Unexpected maintenance publisher')
+        verify_developer_id(app, source_fd, source_rows, maintenance, approval, release_parent, parent_fd, 'Source')
         with private_staging(release_parent) as staging, held_directory(staging) as staging_fd:
             def require_staging():
                 require_named(release_parent, parent_fd)
                 require_named(staging, staging_fd)
 
             source_flags = inspect_metadata(app, source_rows, staging)
+            if package._runtime_inventory(app, source_fd) != source_rows:
+                raise ValueError('Source app changed before archive creation')
             require_named(app, source_fd)
             require_staging()
             archive = staging / ARCHIVE_NAME
@@ -219,7 +337,9 @@ def build_distribution(app, release_parent, publisher):
                     if package.final_maintenance_bindings(restored, archive, expected_publisher=publisher) != source_bindings:
                         raise ValueError('Extracted app does not match source bindings')
                     require_named(restored, restored_fd)
-                    verify_distribution(restored, restored_fd, requirements, staging, staging_fd)
+                    verify_developer_id(restored, restored_fd, source_rows, maintenance, approval,
+                                        staging, staging_fd, 'Extracted')
+                    verify_ticket(restored, restored_fd, staging)
                     require_named(restored, restored_fd)
                     if package._runtime_inventory(restored, restored_fd) != source_rows:
                         raise ValueError('Extracted app changed during distribution checks')
@@ -252,11 +372,15 @@ def main():
     parser.add_argument('--app', required=True, type=Path, help='Admitted sealed and stapled StallionFS.app')
     parser.add_argument('--release-parent', required=True, type=Path, help='Owned private output parent (0700)')
     parser.add_argument('--publisher', required=True, help='Independently selected Apple Developer team ID')
+    parser.add_argument('--module-profile-sha256', required=True, help='Approved embedded profile SHA-256')
+    parser.add_argument('--module-signer-sha256', required=True, help='Approved module leaf certificate DER SHA-256')
+    parser.add_argument('--module-app-id', required=True, help='Approved full application identifier with prefix')
     args = parser.parse_args()
     if sys.platform != 'darwin':
         parser.error('macOS is required')
     try:
-        staging = build_distribution(args.app, args.release_parent, args.publisher)
+        approval = ModuleApproval(args.module_profile_sha256, args.module_signer_sha256, args.module_app_id)
+        staging = build_distribution(args.app, args.release_parent, args.publisher, approval)
     except (OSError, ValueError, subprocess.TimeoutExpired, zipfile.BadZipFile) as error:
         lines = [f'Distribution ZIP staging failed: {error}', *getattr(error, '__notes__', [])]
         parser.exit(1, '\n'.join(lines) + '\n')
