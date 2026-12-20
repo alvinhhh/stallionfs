@@ -460,7 +460,7 @@ def verify_tracked_tree(repo, commit):
                 raise changed(name)
 
 
-from .lifecycle import Lifecycle
+from .lifecycle import Lifecycle, entry_exists
 
 
 class Store(Lifecycle):
@@ -1095,7 +1095,20 @@ class Store(Lifecycle):
         try:
             with lock(self.root / ".lock"), self._workspace_lock(workspace, reconcile=False, native_result=native_result):
                 journal = self.root / "journals" / (workspace + ".json")
-                if journal.exists() and read_json(journal).get("operation") in ("native-retire", "native-return"):
+                pending = read_json(journal) if entry_exists(journal) else None
+                native_move = pending is not None and pending.get("operation") in ("native-retire", "native-return")
+                if restore and pending is None:
+                    # A legacy move could leave an archive before its first journal.
+                    # Check the active location too if the rename already happened.
+                    path = self.root / source / workspace
+                    if not entry_exists(path):
+                        path = self.root / destination / workspace
+                    if entry_exists(path):
+                        private_directory(path)
+                        meta = read_json(path / "meta.json")
+                        native_move = meta.get('backend') == 'native-image' and meta.get('ownership') == 'store-created'
+                if native_move:
+                    self._no_pending_restore(workspace)
                     from ._native_recovery import move_locked
                     native_result[0] = move_locked(self, workspace, restore=restore)
                     return native_result[0]

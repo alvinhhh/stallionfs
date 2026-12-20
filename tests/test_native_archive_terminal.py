@@ -69,7 +69,11 @@ class SyntheticStore:
         self.store._no_mounts=lambda p:None
         self.calls=[];self.guard_error=None
         self.state=self.store._open(self.workspace,self.path,self.meta,enrolled=True)
-        self.state.update(status='closed',closed_at=1,native_idle={'anchor':self.anchor()})
+        target = self.target(self.path)
+        receipt = self.receipt(target)
+        self.state.update(status='closed', closed_at=1, native_idle={
+            'generation': self.state['generation'], 'target': target,
+            'anchor': self.recovery.anchor(receipt), 'observed_at': 1, 'guard': receipt})
         self.life.replace_json(self.store._state(self.workspace),self.state)
         self.state=self.core.read_json(self.store._state(self.workspace))
     def anchor(self):return dict(generation=7,committed_end=8192,root_digest='a'*64)
@@ -358,6 +362,164 @@ class NativeArchiveTerminal(unittest.TestCase):
         del stale['current_location']
         stale['operation'] = 'native-return'
         self.consumers({stale['id']: stale}, accepted=False)
+
+    def resolved_move(self, record, outcome, side, *, attempted=True, published=False):
+        # Reconstruct the saved disposition before recover_move adds its own
+        # location. A source resolution also belongs to the new operation.
+        row = copy.deepcopy(record)
+        row.update(outcome=outcome, rename_attempted=attempted)
+        if not published:
+            row.pop('current_location', None)
+        if outcome == 'incomplete':
+            row['error'] = {'type': 'OSError', 'message': 'interrupted move'}
+        saved = copy.deepcopy(row[side + '_location'])
+        saved.pop('format', None)
+        current = dict(saved, operation=row['id'], complete=True, guard=self.fixture.receipt(row['target']))
+        row['resolution'] = {'prior_outcome': outcome, 'current_location': current}
+        return row
+
+    def check_move(self, row, *, accepted):
+        self.consumers({row['id']: row}, accepted=accepted)
+
+    def test_resolved_moves_preserve_original_disposition_and_location(self):
+        for record in self.round_trip().values():
+            for outcome, side, attempted, published in (
+                ('prepared', 'source', False, False),
+                ('prepared', 'source', True, False),
+                ('prepared', 'destination', True, False),
+                ('prepared', 'destination', True, True),
+                ('incomplete', 'source', False, False),
+                ('incomplete', 'source', True, False),
+                ('incomplete', 'destination', True, False),
+                ('incomplete', 'destination', True, True),
+                ('complete', 'destination', True, True),
+            ):
+                with self.subTest(action=record['operation'], outcome=outcome, side=side,
+                                  attempted=attempted, published=published):
+                    row = self.resolved_move(record, outcome, side, attempted=attempted, published=published)
+                    self.check_move(row, accepted=True)
+                    prior = 'prepared' if outcome != 'prepared' else 'complete'
+                    self.check_move(dict(row, resolution=dict(row['resolution'], prior_outcome=prior)), accepted=False)
+                    del row['resolution']
+                    self.check_move(row, accepted=outcome == 'complete')
+
+    def test_resolution_cannot_reverse_a_published_move_or_invent_a_rename(self):
+        for record in self.round_trip().values():
+            for outcome in ('prepared', 'incomplete', 'complete'):
+                with self.subTest(action=record['operation'], outcome=outcome):
+                    self.check_move(self.resolved_move(record, outcome, 'source', published=True), accepted=False)
+                    self.check_move(self.resolved_move(record, outcome, 'destination', attempted=False), accepted=False)
+            self.check_move(self.resolved_move(record, 'complete', 'destination'), accepted=False)
+            row = self.resolved_move(record, 'incomplete', 'destination', published=True)
+            del row['error']
+            self.check_move(row, accepted=False)
+
+    def test_resolved_moves_bind_historical_identity_and_fresh_close(self):
+        for record in self.round_trip().values():
+            for side in ('source', 'destination'):
+                row = self.resolved_move(record, 'prepared', side)
+                self.check_move(row, accepted=True)
+                current = row['resolution']['current_location']
+                for key, value in (
+                    ('operation', row['source_location']['operation']), ('workspace', 'f' * 32),
+                    ('transaction', 'b' * 32), ('origin_target', dict(current['origin_target'], uuid='4' * 32)),
+                    ('parent', row['destination_location' if side == 'source' else 'source_location']['parent']),
+                    ('object', current['file']), ('file', current['object']), ('uuid', '4' * 32),
+                    ('schema', True), ('complete', 1), ('format', True), ('target', row['target']),
+                ):
+                    with self.subTest(action=row['operation'], side=side, field=key):
+                        changed = copy.deepcopy(row)
+                        changed['resolution']['current_location'][key] = value
+                        self.check_move(changed, accepted=False)
+                for key, value in (('phase', 5), ('core_consumed', 1), ('parent_close_errno', errno.EIO),
+                                   ('status', False), ('device', float(current['guard']['device'])),
+                                   ('inode', current['guard']['inode'] + 1), ('uuid', '4' * 32),
+                                   ('poisoned', True), ('transaction_active', True)):
+                    with self.subTest(action=row['operation'], side=side, guard=key):
+                        changed = copy.deepcopy(row)
+                        changed['resolution']['current_location']['guard'][key] = value
+                        self.check_move(changed, accepted=False)
+                for section, key in (('target', 'file'), ('source_location', 'object'),
+                                     ('destination_location', 'parent'), ('metadata', 'native_image'),
+                                     ('source_location', 'origin_target'), ('destination_location', 'origin_target')):
+                    with self.subTest(action=row['operation'], side=side, section=section, field=key):
+                        changed = copy.deepcopy(row)
+                        value = changed[section][key]
+                        pair = value['file'] if isinstance(value, dict) else value
+                        pair[0] = float(pair[0])
+                        self.check_move(changed, accepted=False)
+
+    def test_resolution_does_not_replace_original_evidence(self):
+        for record in self.round_trip().values():
+            row = self.resolved_move(record, 'complete', 'destination', published=True)
+            self.check_move(row, accepted=True)
+            for section in ('source_location', 'current_location'):
+                changed = copy.deepcopy(row)
+                changed[section]['guard']['core_consumed'] = False
+                self.check_move(changed, accepted=False)
+            for changes in (
+                {'resolution': {'current_location': row['current_location']}},
+                {'resolution': {'prior_outcome': 'complete'}},
+                {'resolution': dict(row['resolution'], rename_attempted=True)},
+                {'current_guard': row['current_location']['guard']}, {'previous_unresolved': {}},
+                {'child_pending': True}, {'helpers': [{}]}, {'rename_attempted': 1},
+                {'failed_current_guard': row['current_location']['guard']}, {'stale_reset': True},
+            ):
+                with self.subTest(action=row['operation'], extra=list(changes)):
+                    self.check_move(dict(row, **changes), accepted=False)
+
+    def test_move_resolution_does_not_supply_an_ordinary_close(self):
+        f = self.fixture
+        record = next(iter(self.round_trip().values()))
+        row = self.resolved_move(record, 'complete', 'destination', published=True)
+        row['resolution']['current_location']['guard'].update(generation=8, root_digest='b' * 64)
+        records = {row['id']: row}
+        self.check_move(row, accepted=True)
+        marker = self.marker()
+        self.assertEqual(f.binding.archive_anchor(records, f.path, f.meta, marker), marker['current_guard'])
+        with self.assertRaises(f.core.StallionError):
+            f.binding.archive_anchor(records, f.path, f.meta, None, {'first_mount_attempted': True})
+
+    def test_recovered_stale_reset_stays_at_source(self):
+        row = self.resolved_move(self.stale_reset(), 'complete', 'source', attempted=False)
+        self.check_move(row, accepted=True)
+        self.check_move(self.resolved_move(row, 'complete', 'destination', attempted=False), accepted=False)
+        row.update(outcome='incomplete', reset_error='OSError', failed_current_guard=copy.deepcopy(row['current_guard']),
+                   error={'type': 'OSError', 'message': 'anchor changed'})
+        row['resolution']['prior_outcome'] = 'incomplete'
+        self.check_move(row, accepted=True)
+        for key in ('reset_error', 'failed_current_guard', 'current_guard'):
+            changed = copy.deepcopy(row)
+            del changed[key]
+            self.check_move(changed, accepted=False)
+        row['failed_current_guard']['generation'] += 1
+        self.check_move(row, accepted=False)
+
+    def test_recovered_failure_needs_a_separate_consumed_close(self):
+        row = self.resolved_move(self.stale_reset(bad_close=True), 'incomplete', 'source', attempted=False)
+        self.check_move(row, accepted=True)
+        failed = row['failed_current_guard']
+        retry = {'type': 'OSError', 'message': 'close failed', 'guard': copy.deepcopy(failed)}
+        self.check_move(dict(row, recovery_failures=1), accepted=False)
+        self.check_move(dict(row, last_recovery_error=retry), accepted=False)
+        row.update(recovery_failures=1, last_recovery_error=retry)
+        self.check_move(row, accepted=True)
+        for changes in ({'recovery_failures': True}, {'recovery_failures': 0}, {'last_recovery_error': {}},
+                        {'failed_current_guard': dict(failed, core_consumed=1)}):
+            self.check_move(dict(row, **changes), accepted=False)
+        row['resolution']['current_location']['guard'] = failed
+        self.check_move(row, accepted=False)
+
+    def test_incomplete_move_cannot_publish_and_fail_the_same_guard(self):
+        for record in self.round_trip().values():
+            row = self.resolved_move(record, 'incomplete', 'destination', published=True)
+            self.check_move(row, accepted=True)
+            # move_locked only publishes current_location after guarded returns
+            # successfully. A failed recovery guard belongs in last_recovery_error.
+            failed = dict(row['current_location']['guard'], parent_close_errno=errno.EIO)
+            for extra in ({'failed_current_guard': failed}, {'native_image_result': {'current_guard': failed}}):
+                with self.subTest(action=row['operation'], extra=list(extra)):
+                    self.check_move(dict(row, **extra), accepted=False)
 
 
 if __name__ == '__main__':

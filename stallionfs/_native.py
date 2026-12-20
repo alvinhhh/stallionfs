@@ -389,7 +389,7 @@ def observe(path, profile):
     return row
 
 
-def installed_target(store, path, metadata, *, confirmed=True, _location=None):
+def installed_target(store, path, metadata, *, confirmed=True, _location=None, _initial_move=None):
     from .core import private_directory, read_json, validate_native_creation_proof, native_target
     from .lifecycle import identity
     path = Path(path)
@@ -412,7 +412,7 @@ def installed_target(store, path, metadata, *, confirmed=True, _location=None):
                    ('id', 'seed', 'commit', 'branch', 'name', 'created', 'capacity_gib'))):
         raise failure('Installed native lineage or location changed', {'workspace': path.name})
     from ._native_binding import resolve
-    current = resolve(store, path, metadata)
+    current = resolve(store, path, metadata, _initial_move=_initial_move)
     if current is None and (target['parent'] != identity(store.root / 'workspaces')
                             or target['object'] != identity(path)):
         raise failure('Legacy hosting device changed; use creations --adopt-current with the original transaction', {'workspace': path.name})
@@ -588,7 +588,7 @@ def recover_install(store, path, metadata):
 
 
 class Operation:
-    def __init__(self, store, path, action, target, *, details=None, operation_id=None):
+    def __init__(self, store, path, action, target, *, details=None, operation_id=None, move_custody=None):
         from .core import read_json, sync_directory
         self.path = Path(path)
         self.journal = store.root / 'journals' / (path.name + '.json')
@@ -602,7 +602,9 @@ class Operation:
         from .core import private_directory
         private_directory(parent)
         self.directory = parent / (operation_id or uuid.uuid4().hex)
-        self.directory.mkdir(mode=0o700)
+        from ._native_recovery import MOVES
+        if action not in MOVES:
+            self.directory.mkdir(mode=0o700)
         if details is not None and details.get('lifecycle_version') == 1 and action == 'native-mount':
             from ._native_interval import seed
             details = dict(details, interval_seed=seed(self.directory.name, path, target))
@@ -611,8 +613,20 @@ class Operation:
                        'helpers': [], 'previous_unresolved': self.previous_reference(previous)}
         if details is not None:
             self.record.update(details)
-        self.persist()
-        sync_directory(parent)
+        if action in MOVES:
+            # A crash before the first archive (even before mkdir) must
+            # leave an owner that explicit restore can dispatch.
+            if os.path.lexists(self.journal) or os.path.lexists(self.directory):
+                raise failure('Native move owner already exists', self.record)
+            self.move_custody = move_custody
+            self.move_custody.write(self.journal, dict(self.record, initializing=True))
+            self.directory.mkdir(mode=0o700)
+            self.move_custody.write(self.directory / 'record.json', self.record)
+            sync_directory(parent)
+            self.move_custody.write(self.journal, self.record)
+        else:
+            self.persist()
+            sync_directory(parent)
 
     def previous_reference(self, previous):
         if previous is None:
@@ -637,7 +651,9 @@ class Operation:
     def persist(self):
         self.record['child_pending'] = any(item.get('child_pending') is True for item in self.record['helpers'])
         from ._native_recovery import COMPOUND
-        if self.record.get('operation') in COMPOUND:
+        if hasattr(self, 'move_custody'):
+            self.move_custody.publish(self.record)
+        elif self.record.get('operation') in COMPOUND:
             from .core import read_json
             if self.journal.exists():
                 current = read_json(self.journal)
@@ -670,6 +686,8 @@ class Operation:
             raise failure('Native operation owner changed; completion retained', self.record)
         self.record['outcome'] = 'complete'
         self.persist()
+        if hasattr(self, 'move_custody'):
+            self.releasing_journal = True
         self.journal.unlink()
         sync_directory(self.journal.parent)
 

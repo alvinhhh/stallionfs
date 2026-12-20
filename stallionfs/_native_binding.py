@@ -186,15 +186,60 @@ def _move_guard(receipt, target):
                      status=0, phase={15}, coverage=0)
 
 
-def _completed_move(record, path, metadata, name):
-    action = record['operation']
+def _move_document(value):
+    require(type(value) is dict and type(value.get('format', 1)) is int
+            and value.get('format', 1) == 1, 'binding-move-location')
+    return semantic(value)
+
+
+def move_location(value, saved, name, target):
+    current = _move_document(value)
+    _move_guard(current.get('guard'), target)
+    require(_same_evidence(current, dict(semantic(saved), operation=name, complete=True,
+                                         guard=current['guard'])), 'binding-move-location')
+    return current
+
+
+def _move_failure_guard(value, *, entered_target=None):
+    # Failure diagnostics can include an unsuccessful close or only a parent
+    # close error. They never establish the location of a resource.
+    require(type(value) is dict and type(value.get('parent_close_errno')) is int
+            and 0 <= value['parent_close_errno'] < 1 << 31, 'binding-move-failure')
+    if value.get('core_consumed') is False:
+        require(entered_target is None and set(value) == {'core_consumed', 'core_receipt', 'parent_close_errno'}
+                and value['core_receipt'] is None and value['parent_close_errno'] > 0,
+                'binding-move-failure')
+        return
+    require(value.get('core_consumed') is True
+            and set(value) == _C_RECEIPT_FIELDS | {'core_consumed', 'parent_close_errno'}
+            and all(type(value[k]) is int and 0 <= value[k] < 1 << 64 for k in _C_RECEIPT_FIELDS -
+                    {'uuid', 'root_digest', 'transaction_active', 'poisoned'})
+            and value['phase'] == 15 and value['status'] <= 15 and value['system_errno'] < 1 << 31
+            and (value['status'] != 0 or value['system_errno'] == 0)
+            and value['coverage'] == value['incomplete_reason'] == value['limit_reason'] == 0
+            and value['fence_attempted'] == value['fence_succeeded'] == 0
+            and value['physical_end'] >= value['committed_end']
+            and all(type(value[k]) is bool for k in ('transaction_active', 'poisoned'))
+            and all(type(value[k]) is str and re.fullmatch('[0-9a-f]{%d}' % length, value[k])
+                    for k, length in (('uuid', 32), ('root_digest', 64))), 'binding-move-failure')
+    # Admission can fail on another file. The rename callback can only run
+    # with the verified target open.
+    if entered_target is not None:
+        require([value['device'], value['inode']] == entered_target['file']
+                and value['uuid'] == entered_target['uuid'], 'binding-move-failure')
+
+
+def move_record(record, path, metadata, name, *, pending=False):
+    """Validate the original disposition independently of a later resolution."""
+    action = record.get('operation')
     source = 'workspaces' if action == 'native-retire' else 'trash'
     destination = 'trash' if source == 'workspaces' else 'workspaces'
     require(path.parent.name in ('workspaces', 'trash'), 'binding-move-location')
     historical = path.parent.parent / source / path.name
     target = _terminal_target(record, path, metadata, name, source=historical)
     _native_recovery.validate_intent(path.name, record, moving=True)
-    require(type(record.get('metadata')) is dict and _same_evidence(semantic(record['metadata']), semantic(metadata))
+    require(action in _native_recovery.MOVES and record.get('previous_unresolved') is None
+            and _same_evidence(_move_document(record.get('metadata')), semantic(metadata))
             and metadata.get('ownership') == 'store-created' and metadata.get('backend') == 'native-image'
             and type(metadata.get('transaction')) is str and re.fullmatch('[0-9a-f]{32}', metadata['transaction']),
             'binding-move-owner')
@@ -202,9 +247,7 @@ def _completed_move(record, path, metadata, name):
     keys = {'schema', 'workspace', 'transaction', 'origin_target', 'collection', 'parent',
             'object', 'file', 'uuid', 'operation', 'complete', 'guard'}
     for key, collection in (('source_location', source), ('destination_location', destination)):
-        value = record.get(key)
-        require(type(value) is dict, 'binding-move-location')
-        value = semantic(value)
+        value = _move_document(record.get(key))
         require(set(value) == keys and type(value['schema']) is int and value['schema'] == 1
                 and value['workspace'] == path.name and value['transaction'] == metadata['transaction']
                 and _same_evidence(value['origin_target'], metadata['native_image'])
@@ -222,22 +265,91 @@ def _completed_move(record, path, metadata, name):
             'binding-move-location')
     _move_guard(old['guard'], target)
     workspace_location = old if source == 'workspaces' else new
-    require(workspace_location['parent'][1] == metadata['native_image']['parent'][1]
+    require(_same_evidence(workspace_location['parent'], metadata['native_image']['parent'])
+            and _same_evidence(target, historical_target(historical, metadata))
+            and old['operation'] != name and name != metadata['transaction']
+            and (source == 'workspaces' or old['operation'] != metadata['transaction'])
             and old['parent'][1] != new['parent'][1], 'binding-move-location')
     fields = {'operation', 'workspace', 'id', 'target', 'outcome', 'child_pending', 'helpers',
               'previous_unresolved', 'metadata', 'source_location', 'destination_location', 'rename_attempted'}
-    if record.get('stale_reset') is True:
-        require(set(semantic(record)) == fields | {'stale_reset', 'current_guard'}
-                and action == 'native-retire' and record['rename_attempted'] is False,
-                'binding-move-incomplete')
-        _move_guard(record['current_guard'], target)
+    outcome = record['outcome']
+    attempted = record['rename_attempted']
+    current = None
+    if 'stale_reset' in record:
+        fields.update(('stale_reset', 'current_guard'))
+        require(record['stale_reset'] is True and action == 'native-retire' and not attempted
+                and outcome != 'prepared', 'binding-move-incomplete')
+        _move_guard(record.get('current_guard'), target)
+    elif 'current_location' in record:
+        fields.add('current_location')
+        require(attempted, 'binding-move-incomplete')
+        current = move_location(record['current_location'], new, name, target)
     else:
-        require(set(semantic(record)) == fields | {'current_location'} and record['rename_attempted'] is True
-                and type(record.get('current_location')) is dict, 'binding-move-incomplete')
-        current = semantic(record['current_location'])
-        _move_guard(current.get('guard'), target)
-        require(_same_evidence(current, dict(new, complete=True, guard=current['guard'])),
-                'binding-move-location')
+        require(outcome != 'complete', 'binding-move-incomplete')
+
+    if outcome == 'incomplete':
+        fields.add('error')
+        error = record.get('error')
+        require(type(error) is dict and set(error) == {'type', 'message'}
+                and all(type(v) is str for v in error.values()), 'binding-move-failure')
+        # One original guard either raised, failed its postcondition or
+        # returned successfully before publication. Recovery has its own guard.
+        require(len({'current_location', 'failed_current_guard', 'native_image_result'}.intersection(record)) <= 1,
+                'binding-move-failure')
+        if 'failed_current_guard' in record:
+            fields.add('failed_current_guard')
+            _move_failure_guard(record['failed_current_guard'], entered_target=target if attempted else None)
+        if 'native_image_result' in record:
+            fields.add('native_image_result')
+            result = record['native_image_result']
+            # guarded checks this only after the callback and C close return.
+            require(attempted and error['type'] == 'StallionError'
+                    and type(result) is dict and set(result) == {'current_guard'}, 'binding-move-failure')
+            failed = result['current_guard']
+            _move_failure_guard(failed, entered_target=target)
+            require(failed['status'] == failed['parent_close_errno'] == 0
+                    and not _native._consumed(failed, target), 'binding-move-failure')
+        if 'reset_error' in record:
+            fields.add('reset_error')
+            require(action == 'native-retire' and not attempted and type(record['reset_error']) is str,
+                    'binding-move-failure')
+            _move_guard(record.get('failed_current_guard'), target)
+        if 'stale_reset' in record:
+            require('reset_error' in record and _same_evidence(record['failed_current_guard'],
+                    record['current_guard']), 'binding-move-failure')
+
+    if 'recovery_failures' in record:
+        fields.update(('recovery_failures', 'last_recovery_error'))
+        error = record.get('last_recovery_error')
+        require(type(record['recovery_failures']) is int and record['recovery_failures'] > 0
+                and type(error) is dict and set(error) == {'type', 'message', 'guard'}
+                and type(error['type']) is str and type(error['message']) is str, 'binding-move-failure')
+        if error['guard'] is not None:
+            _move_failure_guard(error['guard'])
+
+    if 'resolution' in record:
+        fields.add('resolution')
+        resolution = record['resolution']
+        require(type(resolution) is dict and set(resolution) == {'prior_outcome', 'current_location'}
+                and resolution['prior_outcome'] == outcome, 'binding-move-resolution')
+        resolved = resolution['current_location']
+        require(type(resolved) is dict, 'binding-move-resolution')
+        at_source = resolved.get('collection') == source
+        require((at_source and current is None and 'native_image_result' not in record)
+                or (not at_source and attempted), 'binding-move-resolution')
+        current = move_location(resolved, old if at_source else new, name, target)
+    else:
+        require(pending or (outcome == 'complete' and 'recovery_failures' not in record),
+                'binding-move-incomplete')
+    require(set(_move_document(record)) == fields, 'binding-move-incomplete')
+    return current
+
+
+def terminal_move(record, path, metadata, name):
+    if record.get('operation') not in _native_recovery.MOVES:
+        return False
+    move_record(record, path, metadata, name)
+    return True
 
 
 def completed_operation(record, path, metadata, name):
@@ -246,8 +358,7 @@ def completed_operation(record, path, metadata, name):
     require(record.get('workspace') == path.name and record.get('id') == name
             and record.get('outcome') == 'complete' and record.get('child_pending') is False,
             'binding-unresolved-resources')
-    if record.get('operation') in recovery.MOVES:
-        _completed_move(record, path, metadata, name)
+    if terminal_move(record, path, metadata, name):
         return
     target = core.native_target({'ownership': 'external-reference', 'native_image': record.get('target')})
     old = metadata['native_image']
@@ -327,7 +438,6 @@ def exclusions(store, a, path, metadata, *, reconciliation=None):
     """No stale ownership or mount evidence can authorize a new epoch/translation."""
     require(path.parent == a.root / 'workspaces', 'binding-moved')
     require(not a.exists(a.root / 'journals' / (path.name + '.json')), 'binding-pending-operation')
-    require(not a.exists(path / 'native-location.json'), 'binding-moved')
     for parent in ('protected', 'trash'):
         require(not os.path.lexists(a.root / parent / (path.name + ('.json' if parent == 'protected' else ''))),
                 'binding-retirement')
@@ -340,6 +450,12 @@ def exclusions(store, a, path, metadata, *, reconciliation=None):
     records = load(a, path)
     mounted = a.read(path / 'native-mount.json') if a.exists(path / 'native-mount.json') else None
     proof = a.read(path / 'native-install.json')
+    if a.exists(path / 'native-location.json') or any(
+            row.get('operation') in _native_recovery.MOVES for row in records.values()):
+        # A returned legacy image can enroll at its original identity only.
+        # The location chain never supplies an ordinary mount close.
+        _native_recovery._exact_move_pairs(store, path, metadata, historical_target(path, metadata))
+        _native_recovery.move_history(store, a, path, metadata, records, proof)
     return archive_anchor(records, path, metadata, mounted, proof, reconciliation=reconciliation)
 
 
@@ -527,6 +643,9 @@ def archive_anchor(records, path, metadata, mounted, proof=None, *, reconciliati
     exceptional = set()
     successor = {}
     for name, record in records.items():
+        if terminal_move(record, path, metadata, name):
+            require(name not in incoming, 'binding-move-owner')
+            continue
         if record.get('outcome') == 'complete':
             completed_operation(record, path, metadata, name)
             if record['operation'] in ('native-snapshot', 'native-restore', 'native-catalog-observe',
@@ -704,22 +823,32 @@ def validate(record, metadata, digest):
             'incomplete-native-binding')
 
 
-def resolve(store, path, metadata, *, admission=None):
+def resolve(store, path, metadata, *, admission=None, _initial_move=None):
     """Return a live target. No binding is written by read-only resolution."""
     a = admission or Admission(store.root)
     try:
         binding = path / NAME
         if not a.exists(binding):
+            # A pre-binding archive can outlive its journal. Preserve the idle
+            # baseline until explicit restore has established the live owner.
+            if not a.exists(path / 'native-operations'):
+                return None
+            journal = a.root / 'journals' / (path.name + '.json')
+            pending = _initial_move
+            if pending is None and a.exists(journal):
+                pending = a.read(journal)
+            initializing = _initial_move['id'] if _initial_move is not None else None
+            for name, row in _native_interval.load(a, path, initializing=initializing).items():
+                if row.get('operation') in _native_recovery.MOVES:
+                    live = (pending is not None and pending.get('id') == name
+                            and pending.get('operation') == row['operation'])
+                    if live:
+                        move_record(pending, path, metadata, name, pending=True)
+                    move_record(row, path, metadata, name, pending=live)
             return None
-        digest, _ = evidence(a, path, metadata)
+        digest, proof = evidence(a, path, metadata)
         record = a.read(binding)
         validate(record, metadata, digest)
-        reconciliation = None
-        if record['schema'] == 2:
-            from ._native_reconcile import read_basis
-            reconciliation = read_basis(a, path, metadata, record['basis'])
-            if not a.exists(a.root / 'journals' / (path.name + '.json')) and _native.observe(path / 'volume', metadata['controller_profile']) is None:
-                exclusions(store, a, path, metadata, reconciliation=reconciliation)
         require(a.files[binding][0][1] == record['publication_file_id'], 'binding-publication-substitution')
         require(record['admitted_target']['directory'] == str(a.root / 'workspaces' / path.name),
                 'binding-store-location-changed')
@@ -727,16 +856,60 @@ def resolve(store, path, metadata, *, admission=None):
             expected = record['stable']
             require(stable == expected, 'hosting-identity-changed')
             mounted_path = path / 'native-mount.json'
-            mounted = a.read(mounted_path) if a.exists(mounted_path) else {}
+            has_marker = a.exists(mounted_path)
+            mounted = a.read(mounted_path) if has_marker else {}
             from ._native_interval import correlate_marker, load, pending_ordinary
             journal = a.root / 'journals' / (path.name + '.json')
             pending = a.read(journal) if a.exists(journal) else None
-            records = load(a, path)
+            initializing = None
+            if _initial_move is not None:
+                require(pending is None or _same_evidence(pending, dict(_initial_move, initializing=True)),
+                        'binding-move-owner')
+                if pending is not None:
+                    initializing = _initial_move['id']
+                pending = _initial_move
+            records = load(a, path, initializing=initializing)
             # Retained receipts keep their original workspace paths after a
             # managed move. Validate that historical identity without changing
             # it into current relocation or destructive authority.
             history_path = a.root / 'workspaces' / path.name
+            # Correlate before excluding the live move. A marker naming that
+            # intent must never fall back to the pre-archive legacy rules.
             correlate_marker(records, mounted, history_path, metadata, pending)
+            reconciliation = None
+            if record['schema'] == 2:
+                reconciliation = _native_reconcile.read_basis(a, path, metadata, record['basis'], records=records)
+                require(_same_evidence(stable, reconciliation['scope']['stable'])
+                        and _same_evidence(record['admitted_target'], reconciliation['scope']['target']),
+                        'reconciliation-host-changed')
+                owner = mounted.get('operation')
+                if owner not in records or any(row['id'] == owner for row in reconciliation['scope']['inventory']):
+                    require(has_marker and _same_evidence(mounted, reconciliation['marker'])
+                            and a.raw_hashes[mounted_path] == reconciliation['marker_hash'],
+                            'binding-resolution-marker')
+            moving = pending is not None and pending.get('operation') in _native_recovery.MOVES
+            if moving:
+                # The live intent is checked by explicit recovery. It cannot
+                # stand in for a terminal row or hide any other pending owner.
+                name = pending.get('id')
+                require(type(name) is str and name != mounted.get('operation')
+                        and (reconciliation is None or all(row['id'] != name for row in reconciliation['scope']['inventory'])),
+                        'binding-move-owner')
+                if name in records:
+                    require(records[name].get('operation') == pending['operation'], 'binding-move-owner')
+                    move_record(records.pop(name), history_path, metadata, name, pending=True)
+                else:
+                    require(name == initializing, 'binding-move-owner')
+            if reconciliation is not None and (moving or pending is None and
+                    _native.observe(path / 'volume', metadata['controller_profile']) is None):
+                store._no_mounts(path)
+                require(not a.names(path / 'volume'), 'occupied-volume')
+                archive_anchor(records, history_path, metadata, mounted if has_marker else None,
+                               proof, reconciliation=reconciliation)
+            if moving or reconciliation is not None or a.exists(path / 'native-location.json') or any(
+                    row.get('operation') in _native_recovery.MOVES for row in records.values()):
+                _native_recovery.move_history(store, a, path, metadata, records, proof,
+                                              pending=pending if moving else None)
             translated = target['file'][0] != record['admitted_target']['file'][0]
             if translated:
                 require(pending is None or _same_evidence(pending.get('target'), target), 'binding-pending-operation')
