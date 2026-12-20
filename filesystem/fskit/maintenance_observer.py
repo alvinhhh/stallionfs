@@ -1,4 +1,4 @@
-"""STORE observer."""
+"""Read-only store observation."""
 import ctypes
 import contextlib
 import copy
@@ -16,12 +16,10 @@ import time
 import types
 
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
-COLLECTIONS = ('seeds', 'workspaces', 'trash', 'staging', 'locks', 'journals',
-               'lifecycle', 'snapshots', 'recovery', 'protected')
-LIMITS = dict(entries=16384, document=8*1024*1024, control_bytes=32*1024*1024,
-              roots=64, output=64*1024*1024)
+COLLECTIONS = ('seeds','workspaces','trash','staging','locks','journals','lifecycle','snapshots','recovery','protected')
+LIMITS = dict(entries=16384,document=8*1024*1024,control_bytes=32*1024*1024,roots=64,output=64*1024*1024)
 
-ACTIVITY_LISTS = ('mounts', 'helpers', 'descendants', 'uncertainties')
+ACTIVITY_LISTS = ('mounts','helpers','descendants','uncertainties')
 
 class Refusal(ValueError):
     def __init__(self, code, path=None):
@@ -60,8 +58,7 @@ def strict_json(data):
 
 
 def stamp(info):
-    return [getattr(info, key) for key in ('st_dev', 'st_ino', 'st_uid', 'st_gid',
-            'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')]
+    return [getattr(info, key) for key in ('st_dev', 'st_ino', 'st_uid', 'st_gid', 'st_mode', 'st_nlink', 'st_size', 'st_mtime_ns', 'st_ctime_ns')]
 
 def valid_identity(value):
     return type(value) is list and len(value) == 2 and all(type(n) is int and n >= 0 for n in value)
@@ -77,11 +74,7 @@ def fd_identity(fd):
 def empty_acl(fd, *, ancestor=False):
     require(sys.platform == 'darwin', 'unsupported-acl-platform')
     c = ctypes.CDLL('/usr/lib/libSystem.B.dylib', use_errno=True)
-    for name, arguments, result in (
-        ('acl_get_fd_np', [ctypes.c_int, ctypes.c_int], ctypes.c_void_p),
-        ('acl_get_entry', [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int),
-        ('acl_get_tag_type', [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int),
-        ('acl_valid', [ctypes.c_void_p], ctypes.c_int),
+    for name, arguments, result in ( ('acl_get_fd_np', [ctypes.c_int, ctypes.c_int], ctypes.c_void_p), ('acl_get_entry', [ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(ctypes.c_void_p)], ctypes.c_int), ('acl_get_tag_type', [ctypes.c_void_p, ctypes.POINTER(ctypes.c_int)], ctypes.c_int), ('acl_valid', [ctypes.c_void_p], ctypes.c_int),
         ('acl_free', [ctypes.c_void_p], ctypes.c_int)):
         function = getattr(c, name); function.argtypes = arguments; function.restype = result
     ctypes.set_errno(0)
@@ -99,8 +92,7 @@ def empty_acl(fd, *, ancestor=False):
                 require(ctypes.get_errno() == errno.EINVAL, 'acl-unreadable')
                 break
             tag = ctypes.c_int()
-            require(ancestor and c.acl_get_tag_type(entry, ctypes.byref(tag)) == 0
-                    and tag.value == 2, 'unsupported-acl')
+            require(ancestor and c.acl_get_tag_type(entry, ctypes.byref(tag)) == 0 and tag.value == 2, 'unsupported-acl')
     finally:
         require(c.acl_free(acl) == 0, 'acl-close-failed')
 
@@ -118,6 +110,7 @@ def merge_cleanup(*histories):
 
 
 def close_owned(owned, primary=None, *, failures=None, code='close-failed'):
+    """Never retry ambiguous closes."""
     failures = failures if failures is not None else []
     added = []; unexpected = None
     for path in reversed(list(owned)):
@@ -125,8 +118,7 @@ def close_owned(owned, primary=None, *, failures=None, code='close-failed'):
         try:
             os.close(fd)
         except BaseException as error:
-            added.append(dict(code='close-failed', path=str(path), fd=fd,
-                              errno=getattr(error, 'errno', None), detail=str(error)))
+            added.append(dict(code='close-failed', path=str(path), fd=fd, errno=getattr(error, 'errno', None), detail=str(error)))
             if not isinstance(error, OSError) and unexpected is None:
                 unexpected = error
     failures.extend(added)
@@ -156,8 +148,7 @@ def owned_descriptors(owned):
 class Existing:
     def __init__(self, literal, limits):
         require(type(literal) is not str or not literal.startswith('//'), 'unsupported-root-spelling', literal)
-        require(type(literal) is str and literal.startswith('/') and '\0' not in literal
-                and '..' not in literal.split('/') and '.' not in literal.split('/'), 'invalid-root', literal)
+        require(type(literal) is str and literal.startswith('/') and '\0' not in literal and '..' not in literal.split('/') and '.' not in literal.split('/'), 'invalid-root', literal)
         self.root = Path(literal)
         self.limits, self.fds, self.stamps, self.paths = limits, {}, {}, {}
         self.entries = self.bytes = 0
@@ -183,14 +174,11 @@ class Existing:
         name = '/' if parent is None else path.name
         before = os.stat(name, dir_fd=parent, follow_symlinks=False)
         mode = before.st_mode
-        require(stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode) and before.st_nlink == 1,
-                'unsafe-type-or-hardlink', path)
-        require(before.st_uid in ((0, os.getuid()) if ancestor else (os.getuid(),))
-                and not mode & (0o022 if ancestor or payload else 0o077), 'unsafe-owner-mode', path)
+        require(stat.S_ISDIR(mode) if directory else stat.S_ISREG(mode) and before.st_nlink == 1, 'unsafe-type-or-hardlink', path)
+        require(before.st_uid in ((0, os.getuid()) if ancestor else (os.getuid(),)) and not mode & (0o022 if ancestor or payload else 0o077), 'unsafe-owner-mode', path)
         if self.device is not None:
             require(before.st_dev == self.device, 'foreign-volume', path)
-        fd = os.open(name, READ_FLAGS
-                     | (os.O_DIRECTORY if directory else 0), dir_fd=parent)
+        fd = os.open(name, READ_FLAGS | (os.O_DIRECTORY if directory else 0), dir_fd=parent)
         self.fds[path] = fd
         self.stamps[path] = stamp(before)
         require(stamp(os.fstat(fd)) == stamp(before), 'binding-changed', path)
@@ -231,8 +219,7 @@ class Existing:
         if not document:
             return bytes(data)
         value = strict_json(data)
-        require(type(value) is dict and type(value.get('format')) is int and value['format'] == 1,
-                'unknown-format', path)
+        require(type(value) is dict and type(value.get('format')) is int and value['format'] == 1, 'unknown-format', path)
         if path.name == 'native-create.json' and 'writer' in value:
             writer = value['writer']
             spec = writer.get('spec') if type(writer) is dict else None
@@ -260,6 +247,7 @@ class Existing:
         info = os.stat('/' if parent is None else path.name, dir_fd=parent, follow_symlinks=False)
         current, saved = stamp(info), self.stamps[path]
         held = stamp(os.fstat(self.fds[path]))
+        # Unrelated siblings may change ancestor timestamps.
         indexes = range(5) if self.paths.get(path, False) else range(9)
         if not all(current[i] == saved[i] == held[i] for i in indexes):
             error = Refusal('binding-changed', path)
@@ -280,8 +268,7 @@ class Existing:
                     self.check_one(path); empty_acl(self.fds[path], ancestor=self.paths.get(path, False))
                 except (OSError, Refusal) as error:
                     if handled is None: handled = error
-                    failures.append(dict(code='exit-recheck-failed', path=str(path), detail=str(error),
-                                         cause=diagnostic(error, path)))
+                    failures.append(dict(code='exit-recheck-failed', path=str(path), detail=str(error), cause=diagnostic(error, path)))
         except BaseException as error:
             primary = error
             raise
@@ -299,8 +286,7 @@ class Existing:
         return [*failures, *self.cleanup_failures]
 
 def diagnostic(error, path):
-    result = dict(code=getattr(error, 'code', type(error).__name__),
-                  path=getattr(error, 'path', None) or str(path), detail=str(error))
+    result = dict(code=getattr(error, 'code', type(error).__name__), path=getattr(error, 'path', None) or str(path), detail=str(error))
     if getattr(error, 'cleanup_failures', None):
         result['cleanup_failures'] = error.cleanup_failures
     for key in ('expected_stamp', 'observed_stamp', 'held_stamp', 'compared_indexes', 'observations'):
@@ -308,45 +294,105 @@ def diagnostic(error, path):
     return result
 
 
-def pending(a, path, record, runtime):
-    workspace = path.stem
-    stage = ownership(a, record, workspace)
-    require(set(record) <= PRODUCER | PROTOCOL2 | {'installation'}, 'unknown-journal-schema', path)
-    row = dict(path=str(path), operation='native-create', status='pending', blocking=True, workspace=workspace,
-               transaction=record['transaction'], backend='native-image', ownership='store-created')
-    if record.get('protocol') in (2, 3):
-        spec = a.read(stage / 'create-spec.json')
-        schema(spec, record)
-        require(digest(spec) == record.get('spec_digest') and spec['protocol'] == record['protocol'],
-                'request-digest', path)
-        require(a.read(stage / 'native-create') == marker(record), 'marker-journal-disagreement', stage)
-        require(same_context(spec, record, KEYS - {'operation','candidate','final'}), 'request-owner', path)
-        require(fd_identity(a.directory(stage)) == spec['stage_identity'], 'stage-substitution', stage)
-        for child, expected in (('input', spec['input_identity']), ('owned', spec['object'])):
-            require(fd_identity(a.directory(stage / child)) == expected, 'directory-substitution', stage / child)
-        bindings = [('.lock', spec['store_lock']), ('locks/seed-'+spec['seed'], spec['seed_lock']),
-                    ('locks/use-'+workspace, spec['lease']['file']), ('locks/workspace-'+workspace, spec['workspace_lock'])]
-        for relative, expected in bindings:
-            a.lock(a.root / relative)
-            require(fd_identity(a.fds[a.root / relative]) == expected, 'lock-substitution', relative)
-        require(os.pread(a.fds[a.root / ('locks/use-'+workspace)], 66, 0)
-                == (spec['lease']['generation']+'\n').encode(), 'lease-generation')
-        row.update({k: spec[k] for k in ('protocol', 'runtime', 'profile', 'host')})
-        row.update(phase=record.get('phase'), request_digest=record['spec_digest'],
-                   runtime_matches=spec['runtime'] == runtime,
-                   configuration_matches=spec['profile'] == 'production' and spec['host'] == str(HOST))
+def pending_input(a,path,spec,r):
+    parent = spec['input_identity']
+    error = 'invalid-scratch'
+    step,phase = r.get('input_cleanup'),r['phase']
+    preparing = r['outcome']=='preparing'
+    complete = r['outcome']=='candidate-created'
+    retired = not a.exists(path) and (step in ('input','complete') or CONTRACT not in spec and phase in ('complete','install') and complete)
+    if not retired:
+        require(fd_identity(a.directory(path)) == parent,'directory-substitution',path)
+    if 'scratch' not in r:
+        require(CONTRACT not in spec or preparing,error)
+        return
+    s = r['scratch']
+    require(CONTRACT in spec and has_fields(s,{'parent','repository','files'}) and type(s['files']) is dict and s['parent'] == parent,error)
+    files = s['files']
+    names = ('native-inventory','native-values','native-ranges','native-xattr-names')
+    require(set(names).isdisjoint(a.names(path.parent)),error)
+    order = (*reversed(names),'repo','input','complete')
+    ids = (s['parent'],s['repository'],*files.values(),spec['object'],spec['stage_identity'])
+    require(all(valid_identity(i) and i[0] == parent[0] and max(i) < 1 << 64 for i in ids) and len({i[1] for i in ids}) == len(ids),error)
+    require(set(files) == set(names[:len(files)]) and (len(files) == len(names) or phase == 'import' and preparing),error)
+    require(phase in ('import','complete','install') and ('input_cleanup' not in r or phase != 'import' and step in order)
+        and (phase != 'install' or step == 'complete'),error)
+    actors = r.get('actors')
+    if complete:
+        require(actors and r['creation_attempted'] and not {'replacement','disposal'} & r.keys(),error)
+    if actors:
+        require(type(actors) is list and len(actors) == 5 and all(digest(row['input']['repository']) == digest(s['repository']) for row in actors),error)
+    if retired: return
+    require(step != 'complete',error)
+    expected = set(order[order.index(step):-2]) if step else {*files,'repo'}
+    actual = set(a.names(path))
+    require(actual in (expected,expected-{step}),error)
+    for name in actual:
+        repo = name == 'repo'
+        fd = a._open(path/name,directory=repo,payload=repo)
+        require(fd_identity(fd) == (s['repository'] if repo else files[name]) and (repo or stat.S_IMODE(os.fstat(fd).st_mode) == 0o600),error)
+
+
+def pending_install(i,present):
+    keys = {'metadata','guard','first_mount_attempted','rename_attempted','outcome'}
+    error = 'missing-rename-authority'
+    require(type(i) is dict and keys <= i.keys() <= keys | {'lifecycle','continuation_receipts'}
+        and type(i['metadata']) is dict and (i['guard'] is None or type(i['guard']) is dict)
+        and i['first_mount_attempted'] is False and type(i.get('lifecycle',{})) is dict
+        and (i['rename_attempted'] is True and i['outcome']=='rename-attempted'
+             or present and i['rename_attempted'] is False and i['outcome']=='prepared'),error)
+    receipts = i.get('continuation_receipts',[])
+    require(type(receipts) is list and len(receipts)<128,error)
+    for item in receipts:
+        require(type(item) is dict and item.keys()<={'attempt','guard','outcome'}
+            and item.get('outcome') in ('guard-pending','failed','consumed')
+            and (type(item.get('guard')) is dict or item['outcome']!='consumed' and item.get('guard') is None),error)
+        identifier(item.get('attempt'),32)
+
+
+def pending(a,path,record,runtime):
+    r,workspace = record,path.stem
+    stage = ownership(a,r,workspace)
+    protocol = r.get('protocol')
+    require('protocol' not in r or type(protocol) is int,'request-protocol',path)
+    extra = {'scratch','input_cleanup'} if 'scratch' in r and protocol==3 else set()
+    require(r.keys() <= PRODUCER | PROTOCOL2 | {'installation'} | extra,'unknown-journal-schema',path)
+    row = dict(path=str(path),operation='native-create',status='pending',blocking=True,workspace=workspace, transaction=r['transaction'],backend='native-image',ownership='store-created')
+    if protocol in (2,3):
+        s = a.read(stage/'create-spec.json')
+        schema(s,r)
+        require(digest(s) == r.get('spec_digest') and s['protocol'] == protocol,'request-digest',path)
+        require(digest(a.read(stage/'native-create')) == digest(marker(r)),'marker-journal-disagreement',stage)
+        require(same_context(s,r,KEYS - {'operation','candidate','final'}),'request-owner',path)
+        require(fd_identity(a.directory(stage)) == s['stage_identity'],'stage-substitution',stage)
+        pending_input(a,stage/'input',s,r)
+        source,final = stage/'owned',Path(r['final'])
+        present = a.exists(source)
+        require(present != a.exists(final),'ambiguous-location')
+        if not present or 'installation' in r:
+            pending_install(r.get('installation'),present)
+        target = source if present else final
+        require(fd_identity(a.directory(target)) == s['object'],'directory-substitution',target)
+        lease = 'locks/use-'+workspace
+        bindings = [('.lock',s['store_lock']),('locks/seed-'+s['seed'],s['seed_lock']), (lease,s['lease']['file']),('locks/workspace-'+workspace,s['workspace_lock'])]
+        for name,identity in bindings:
+            a.lock(a.root/name)
+            require(fd_identity(a.fds[a.root/name]) == identity,'lock-substitution',name)
+        require(os.pread(a.fds[a.root/lease],66,0) == (s['lease']['generation']+'\n').encode(),'lease-generation')
+        row.update({k: s[k] for k in ('protocol','runtime','profile','host')})
+        row.update(phase=r.get('phase'),request_digest=r['spec_digest'],runtime_matches=s['runtime'] == runtime, configuration_matches=s['profile'] == 'production' and s['host'] == str(HOST))
         row['next_action'] = 'exact-original-runtime-recovery' if row['runtime_matches'] and row['configuration_matches'] else 'retain-original-runtime-binding'
     else:
-        row.update(protocol=record.get('protocol'), next_action='unsupported-legacy-retain')
+        row.update(protocol=protocol,next_action='unsupported-legacy-retain')
     if {'helpers','child_pending'} & record.keys():
         try:
-            check_helpers(record, {'verify-package', 'discover'})
+            check_helpers(record,{'verify-package','discover'})
             row['helper_activity'] = 'terminal-retained'
         except Refusal:
             row['helper_activity'] = 'unresolved'
     else:
         row['helper_activity'] = 'unobserved'
-    row['actors'] = record.get('actors', [])
+    row['actors'] = record.get('actors',[])
     if row['actors']:
         row['actor_activity'] = 'requires-exact-actor-and-OS-attribution'
     return row
@@ -354,26 +400,15 @@ def pending(a, path, record, runtime):
 def observed_lifecycle(a, path, metadata, payload, *, validators=None, target=None):
     state = a.read(a.root/'lifecycle'/(path.name+'.json'))
     required = {'id', 'generation', 'status', 'enrolled', 'object', 'payload'}
-    require(set(state) - {'native_idle'} in (required, required | {'closed_at'})
-            and state.get('id') == path.name and type(state.get('enrolled')) is bool
-            and state.get('status') in ('open', 'closed')
-            and state.get('object') == fd_identity(a.directory(path))
-            and state.get('payload') == fd_identity(a.fds[payload]), 'lifecycle-schema', path)
+    require(set(state) - {'native_idle'} in (required, required | {'closed_at'}) and state.get('id') == path.name and type(state.get('enrolled')) is bool and state.get('status') in ('open', 'closed') and state.get('object') == fd_identity(a.directory(path)) and state.get('payload') == fd_identity(a.fds[payload]), 'lifecycle-schema', path)
     identifier(state.get('generation'), 32)
     require(('closed_at' in state) == (state['status'] == 'closed'), 'lifecycle-schema', path)
     if state['status'] == 'closed':
-        require(type(state['closed_at']) in (int, float) and 0 < state['closed_at'] <= time.time(),
-                'lifecycle-schema', path)
+        require(type(state['closed_at']) in (int, float) and 0 < state['closed_at'] <= time.time(), 'lifecycle-schema', path)
     if 'native_idle' in state:
         idle = state['native_idle']
-        require(metadata.get('backend') == 'native-image' and validators is not None and target is not None
-                and has_fields(idle, {'generation', 'target', 'anchor', 'observed_at', 'guard'})
-                and idle['generation'] == state['generation']
-                and validators.binding._same_evidence(idle['target'], target)
-                and type(idle['observed_at']) in (int, float) and 0 < idle['observed_at'] <= time.time()
-                and validators.recovery._valid_anchor(idle['anchor'])
-                and validators.native._consumed(idle['guard'], target, idle['anchor']),
-                'native-idle-schema', path)
+        require(metadata.get('backend') == 'native-image' and validators is not None and target is not None and has_fields(idle, {'generation', 'target', 'anchor', 'observed_at', 'guard'}) and idle['generation'] == state['generation']
+                and validators.binding._same_evidence(idle['target'], target) and type(idle['observed_at']) in (int, float) and 0 < idle['observed_at'] <= time.time() and validators.recovery._valid_anchor(idle['anchor']) and validators.native._consumed(idle['guard'], target, idle['anchor']), 'native-idle-schema', path)
     return state
 
 
@@ -382,8 +417,7 @@ def observed_activation(a, directory, helper, validators):
     encoded = validators.activation.encode(value)
     path = directory/('activation-'+value['nonce'])
     names = set(a.names(path))
-    require({'gate', 'lease', 'request'} <= names and names <= {'gate', 'lease', 'request', 'claim'}
-            and (helper.get('outcome') != 'success' or 'claim' in names), 'activation-layout', path)
+    require({'gate', 'lease', 'request'} <= names and names <= {'gate', 'lease', 'request', 'claim'} and (helper.get('outcome') != 'success' or 'claim' in names), 'activation-layout', path)
     for name in ('gate', 'lease', 'claim'):
         if name in names:
             a._open(path/name, directory=False)
@@ -399,39 +433,25 @@ def observed_native(a, path, metadata, validators):
     binding, reconcile, scan = validators.binding, validators.reconcile, validators.scan
     names = set(a.names(path))
     required = {'meta.json', 'native-create.json', 'native-install.json', 'native-binding.json', 'image.sfs', 'volume'}
-    require(required <= names and names <= required | {'native-operations', 'native-mount.json', 'native-reconciliations'},
-            'native-object-layout', path)
-    require(metadata.get('id') == path.name and metadata.get('state') == 'installed'
-            and metadata.get('ownership') == 'store-created', 'native-object-schema', path)
+    require(required <= names and names <= required | {'native-operations', 'native-mount.json', 'native-reconciliations'}, 'native-object-layout', path)
+    require(metadata.get('id') == path.name and metadata.get('state') == 'installed' and metadata.get('ownership') == 'store-created', 'native-object-schema', path)
     require(a.names(path/'volume') == [], 'native-volume-not-empty', path)
     image = path/'image.sfs'; a._open(image, directory=False)
     fingerprint, proof = binding.evidence(a, path, metadata)
     record = a.read(path/'native-binding.json')
     binding.validate(record, metadata, fingerprint)
     target = binding.historical_target(path, metadata)
-    require(metadata['native_image']['parent'] == fd_identity(a.directory(path.parent))
-            and target['parent'] == fd_identity(a.directory(path))
-            and target['file'] == fd_identity(a.fds[image])
-            and record['admitted_target'] == target
-            and record['publication_file_id'] == os.fstat(a.fds[path/'native-binding.json']).st_ino,
-            'native-physical-binding', path)
+    require(metadata['native_image']['parent'] == fd_identity(a.directory(path.parent)) and target['parent'] == fd_identity(a.directory(path)) and target['file'] == fd_identity(a.fds[image]) and record['admitted_target'] == target and record['publication_file_id'] == os.fstat(a.fds[path/'native-binding.json']).st_ino, 'native-physical-binding', path)
     def hosting():
         rows = []
         for member in (path.parent, path, image):
             a.check_one(member)
             row = scan.hosting_identity(a.fds[member])
             a.check_one(member)
-            require(has_fields(row, {'volume_uuid', 'file_id'})
-                    and type(row['file_id']) is int and row['file_id'] > 0
-                    and row['file_id'] == os.fstat(a.fds[member]).st_ino
-                    and type(row['volume_uuid']) is str
-                    and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', row['volume_uuid'])
+            require(has_fields(row, {'volume_uuid', 'file_id'}) and type(row['file_id']) is int and row['file_id'] > 0 and row['file_id'] == os.fstat(a.fds[member]).st_ino and type(row['volume_uuid']) is str and re.fullmatch('[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}', row['volume_uuid'])
                     and row['volume_uuid'] != '00000000-0000-0000-0000-000000000000', 'native-hosting-identity', member)
             rows.append(row)
-        require(len({row['volume_uuid'] for row in rows}) == 1
-                and record['stable'] == dict(volume_uuid=rows[0]['volume_uuid'], collection=rows[0]['file_id'],
-                                             object=rows[1]['file_id'], file=rows[2]['file_id']),
-                'native-hosting-binding', path)
+        require(len({row['volume_uuid'] for row in rows}) == 1 and record['stable'] == dict(volume_uuid=rows[0]['volume_uuid'], collection=rows[0]['file_id'], object=rows[1]['file_id'], file=rows[2]['file_id']), 'native-hosting-binding', path)
     hosting(); a.final_checks.append(hosting)
     records = {}
     if 'native-operations' in names:
@@ -459,17 +479,13 @@ def observed_native(a, path, metadata, validators):
     reconciliation = None
     if record['schema'] == 2:
         reconciliation = reconcile.read_basis(a, path, metadata, record['basis'])
-        require(set(a.names(path/'native-reconciliations')) == {record['basis']['reconciliation']+'.json'},
-                'native-reconciliation-layout', path)
+        require(set(a.names(path/'native-reconciliations')) == {record['basis']['reconciliation']+'.json'}, 'native-reconciliation-layout', path)
     else:
         require('native-reconciliations' not in names, 'native-unbound-reconciliation', path)
     marker = a.read(path/'native-mount.json') if 'native-mount.json' in names else None
     binding.archive_anchor(records, path, metadata, marker, proof, reconciliation=reconciliation)
     observed_lifecycle(a, path, metadata, image, validators=validators, target=target)
-    return dict(path=str(path), status='recognized-offline-native', blocking=False,
-                identity=fd_identity(a.directory(path)), payload_identity=fd_identity(a.fds[image]),
-                control_hashes={str(p.relative_to(a.root)): value for p, value in a.raw_hashes.items()
-                                if p.is_relative_to(path)})
+    return dict(path=str(path), status='recognized-offline-native', blocking=False, identity=fd_identity(a.directory(path)), payload_identity=fd_identity(a.fds[image]), control_hashes={str(p.relative_to(a.root)): value for p, value in a.raw_hashes.items() if p.is_relative_to(path)})
 
 
 def observed_object(a, path, collection, validators, *, require_locks=False):
@@ -484,20 +500,16 @@ def observed_object(a, path, collection, validators, *, require_locks=False):
         require(collection == 'workspaces', 'native-object-kind', path)
         return observed_native(a, path, metadata, validators)
     backend = metadata.get('backend', 'folder')
-    require(backend in ('folder', 'image') and valid_commit(metadata.get('commit'))
-            and type(metadata.get('created')) in (int, float) and metadata['created'] > 0, 'object-schema', path)
+    require(backend in ('folder', 'image') and valid_commit(metadata.get('commit')) and type(metadata.get('created')) in (int, float) and metadata['created'] > 0, 'object-schema', path)
     if collection == 'seeds':
         keys = {'source', 'commit', 'origin', 'key', 'command', 'system', 'release', 'machine'}
         expected = keys | {'id', 'created'} | ({'backend', 'capacity_gib'} if backend == 'image' else set())
-        require(set(metadata) == expected and all(type(metadata[k]) is str for k in keys - {'command'})
-                and type(metadata['command']) is list and all(type(v) is str for v in metadata['command']), 'seed-schema', path)
+        require(set(metadata) == expected and all(type(metadata[k]) is str for k in keys - {'command'}) and type(metadata['command']) is list and all(type(v) is str for v in metadata['command']), 'seed-schema', path)
         spec = {k: v for k, v in metadata.items() if k not in ('id', 'created')}
-        require(sha256(json.dumps(dict(format=1, **spec), sort_keys=True).encode()) == path.name,
-                'seed-digest', path)
+        require(sha256(json.dumps(dict(format=1, **spec), sort_keys=True).encode()) == path.name, 'seed-digest', path)
     else:
         expected = {'id', 'seed', 'name', 'branch', 'commit', 'created'} | ({'backend', 'capacity_gib'} if backend == 'image' else set())
-        require(set(metadata) == expected and metadata['branch'] == branch_name(metadata['name'], path.name),
-                'workspace-schema', path)
+        require(set(metadata) == expected and metadata['branch'] == branch_name(metadata['name'], path.name), 'workspace-schema', path)
         identifier(metadata['seed'], 64)
     if backend == 'folder':
         require(names == {'meta.json', 'repo'}, 'folder-object-layout', path)
@@ -511,51 +523,39 @@ def observed_object(a, path, collection, validators, *, require_locks=False):
         if collection == 'workspaces':
             require(a.names(path/'volume') == [] and a.read(path/'ready.json') == {'id': path.name}, 'image-not-offline-ready', path)
     if collection == 'workspaces': observed_lifecycle(a, path, metadata, payload)
-    return dict(path=str(path), status='recognized-offline-'+backend, blocking=False,
-                identity=fd_identity(a.directory(path)), payload_identity=fd_identity(a.fds[payload]))
+    return dict(path=str(path), status='recognized-offline-'+backend, blocking=False, identity=fd_identity(a.directory(path)), payload_identity=fd_identity(a.fds[payload]))
 
 
 def observe_entry(a, path, entries, runtime, validators, load_validators, stage_versions):
     collection, name = path.parent.name, path.name
     if collection == 'locks':
-        require(re.fullmatch(r'(seed-[0-9a-f]{64}|(?:use|workspace)-[0-9a-f]{32}|retention)', name),
-                'unknown-lock', path)
+        require(re.fullmatch(r'(seed-[0-9a-f]{64}|(?:use|workspace)-[0-9a-f]{32}|retention)', name), 'unknown-lock', path)
         a.lock(path)
         return dict(path=str(path), status='idle-at-observation', blocking=False)
     if collection == 'journals':
         if re.fullmatch(r'\.[0-9a-f]{32}\.json\.[0-9a-f]{32}', name):
             a.read(path, document=False)
-            return dict(path=str(path), status='retained-publication-remnant',
-                         authoritative=False, blocking=True,
-                         next_action='retain-unclassified-publication-evidence')
+            return dict(path=str(path), status='retained-publication-remnant', authoritative=False, blocking=True, next_action='retain-unclassified-publication-evidence')
         record = a.read(path)
         require(record.get('operation') == 'native-create', 'unsupported-journal-operation', path)
         return pending(a, path, record, runtime)
     if validators is not None and collection in ('seeds', 'workspaces'):
         return observed_object(a, path, collection, validators, require_locks=load_validators is not None)
-    if (collection == 'staging' and validators is not None and (stage_versions or load_validators)
-          and re.fullmatch('native-create-[0-9a-f]{32}', name)):
+    if (collection == 'staging' and validators is not None and (stage_versions or load_validators) and re.fullmatch('native-create-[0-9a-f]{32}', name)):
         versions = stage_versions or validators.creation_versions
         policy = getattr(validators, 'stage_policy', None)
         if policy:
             runtime, versions, check = policy(a, path)
         a.predecessor_stage = getattr(validators, 'inherited', {}).get(str(path))
-        workspace = validators.binding.validate_creation_stage(
-            a, path, entries, runtime, *versions())
-        stage = dict(path=str(path), status='recognized-completed-create', blocking=False,
-                     workspace=workspace, identity=fd_identity(a.directory(path)))
+        workspace = validators.binding.validate_creation_stage(a, path, entries, runtime, *versions())
+        stage = dict(path=str(path), status='recognized-completed-create', blocking=False, workspace=workspace, identity=fd_identity(a.directory(path)))
         if stage_versions or policy:
             owner = a.root/'workspaces'/identifier(workspace, 32)
-            stage.update(owner_identity=fd_identity(a.fds[owner]),
-                         payload_identity=fd_identity(a.fds[owner/'image.sfs']),
-                         control_hashes={str(p.relative_to(a.root)): a.raw_hashes[p] for p in
-                             (owner/'meta.json', owner/'native-create.json', owner/'native-install.json',
-                              path/'native-create', path/'create-spec.json')})
+            stage.update(owner_identity=fd_identity(a.fds[owner]), payload_identity=fd_identity(a.fds[owner/'image.sfs']), control_hashes={str(p.relative_to(a.root)): a.raw_hashes[p] for p in (owner/'meta.json', owner/'native-create.json', owner/'native-install.json', path/'native-create', path/'create-spec.json')})
         if policy: check(stage)
         return stage
     if validators is not None and collection == 'lifecycle':
-        require(re.fullmatch('[0-9a-f]{32}\\.json', name)
-                and a.exists(a.root/'workspaces'/path.stem), 'orphan-lifecycle', path)
+        require(re.fullmatch('[0-9a-f]{32}\\.json', name) and a.exists(a.root/'workspaces'/path.stem), 'orphan-lifecycle', path)
         a.read(path)
         row = dict(path=str(path), status='workspace-lifecycle', blocking=False)
         if getattr(validators, 'stage_policy', None):
@@ -568,8 +568,7 @@ def observe_entry(a, path, entries, runtime, validators, load_validators, stage_
         a.read(path)
     else:
         require(False, 'unsupported-opaque-entry', path)
-    return dict(path=str(path), identity=pair(info), status='retained-unqualified',
-                 blocking=True, next_action='retain-and-qualify-schema')
+    return dict(path=str(path), identity=pair(info), status='retained-unqualified', blocking=True, next_action='retain-and-qualify-schema')
 
 
 def root_input(item):
@@ -604,8 +603,7 @@ def observe_root(item, limits, runtime, validators=None, load_validators=None, s
         row['coverage'].extend(['store.json', '.lock'])
         if 'cleanup.json' in names:
             policy = a.read(a.root/'cleanup.json')
-            require(set(policy) <= {'enabled', 'cursor'} and type(policy.get('enabled')) is bool
-                    and (policy.get('cursor') is None or re.fullmatch('[0-9a-f]{32}', str(policy['cursor']))), 'cleanup-schema')
+            require(set(policy) <= {'enabled', 'cursor'} and type(policy.get('enabled')) is bool and (policy.get('cursor') is None or re.fullmatch('[0-9a-f]{32}', str(policy['cursor']))), 'cleanup-schema')
             row['cleanup'] = policy
         row['coverage'].append('cleanup.json' if 'cleanup.json' in names else 'cleanup.json:absent')
         for collection in COLLECTIONS:
@@ -621,8 +619,7 @@ def observe_root(item, limits, runtime, validators=None, load_validators=None, s
                         row['entries'].append(entry)
                         if entry['blocking']:
                             row['blockers'].append(dict(code='pending-or-unqualified', path=str(path)))
-                    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError,
-                            validators.error if validators is not None else Refusal) as error:
+                    except (OSError, ValueError, KeyError, IndexError, AttributeError, TypeError, RecursionError, validators.error if validators is not None else Refusal) as error:
                         omit(error, path)
             except (OSError, ValueError, TypeError, KeyError, ImportError, RecursionError) as error:
                 omit(error, parent, '/*')
@@ -659,28 +656,17 @@ def observe(request, *, limits=None, validators=None, load_validators=None, stag
     started = time.time_ns()
     roots = request.get('roots')
     root_items = roots if type(roots) is list else []
-    report = dict(schema=1, scope='one-user-declared-roots-cooperative-offline-snapshot',
-                  user=os.getuid(), platform=sys.platform, operation=request['operation'],
-                  **{key: request.get(key) for key in ('old', 'candidate', 'archives', 'runtime', 'root_contract', 'activity')},
-                  declared_roots=roots,
-                  request_binding=digest(request), declaration_complete=True,
-                  observer_sha256=observer_hash or sha256(Path(__file__).read_bytes()),
-                  started_ns=started, roots=[], blockers=[], limits=limits,
-                  public_upgrade_support=[],
-                  maintenance_clearance=False)
+    report = dict(schema=1, scope='one-user-declared-roots-cooperative-offline-snapshot', user=os.getuid(), platform=sys.platform, operation=request['operation'], **{key: request.get(key) for key in ('old', 'candidate', 'archives', 'runtime', 'root_contract', 'activity')}, declared_roots=roots,
+                  request_binding=digest(request), declaration_complete=True, observer_sha256=observer_hash or sha256(Path(__file__).read_bytes()), started_ns=started, roots=[], blockers=[], limits=limits, public_upgrade_support=[], maintenance_clearance=False)
     try:
         require(type(roots) is list and bool(roots), 'empty-or-invalid-root-request')
         contract = request.get('root_contract')
-        require(has_fields(contract, {'default','environment'})
-                and type(contract['default']) is str and bool(contract['default'])
-                and (contract['environment'] is None or type(contract['environment']) is str
-                     and bool(contract['environment'])), 'invalid-root-contract')
+        require(has_fields(contract, {'default','environment'}) and type(contract['default']) is str and bool(contract['default']) and (contract['environment'] is None or type(contract['environment']) is str and bool(contract['environment'])), 'invalid-root-contract')
         require(all(root_input(item) and type(item['literal']) is str for item in roots), 'invalid-root-input')
         defaults = [item['literal'] for item in roots if item['reason'] == 'default']
         environments = [item['literal'] for item in roots if item['reason'] == 'environment']
         require(defaults == [contract['default']], 'default-root-not-accounted')
-        require(environments == ([] if contract['environment'] is None else [contract['environment']]),
-                'environment-root-not-accounted')
+        require(environments == ([] if contract['environment'] is None else [contract['environment']]), 'environment-root-not-accounted')
     except Refusal as error:
         report['declaration_complete'] = False
         report['blockers'].append(diagnostic(error, 'declared-root-request'))
@@ -708,9 +694,7 @@ def observe(request, *, limits=None, validators=None, load_validators=None, stag
     blocked = not report['complete'] or report['blockers'] or any(row['blockers'] for row in report['roots'])
     report['status'] = 'blocked' if blocked else 'no-known-blockers-at-observation'
     report['exit_code'] = 1 if blocked else 0
-    report['cleanup_failures'] = [failure for row in report['roots'] for blocker in row['blockers']
-                                  for failure in ([blocker] if blocker.get('code') == 'close-failed'
-                                                  else blocker.get('cleanup_failures', []))]
+    report['cleanup_failures'] = [failure for row in report['roots'] for blocker in row['blockers'] for failure in ([blocker] if blocker.get('code') == 'close-failed' else blocker.get('cleanup_failures', []))]
     report['cleanup_complete'] = not bool(report['cleanup_failures'])
     record_tool_cleanup(report)
     report['finished_ns'] = time.time_ns()
@@ -725,21 +709,18 @@ def serialize(report):
     require(len(data) <= report['limits']['output'], 'output-budget')
     return data
 
-REPORT_CONTEXT = ('operation', 'root_contract', 'runtime', 'old', 'candidate', 'archives')
+REPORT_CONTEXT = ('operation','root_contract','runtime','old','candidate','archives')
 
 
 def same_context(report, request, keys):
     return all(report.get(key) == request.get(key) for key in keys)
 
 def complete_roots(report, required):
-    return (report.get('declared_roots') == required and report.get('declaration_complete') is True
-            and report.get('complete') is True and report.get('exit_code') == 0 and report.get('blockers') == [])
+    return (report.get('declared_roots') == required and report.get('declaration_complete') is True and report.get('complete') is True and report.get('exit_code') == 0 and report.get('blockers') == [])
 
 
 def complete_root(row, item):
-    return (type(row) is dict and row.get('input') == item and row.get('complete') is True
-            and row.get('blockers') == [] and row.get('omitted') == []
-            and (row.get('physical_identity') or row.get('status') == 'absent-default'))
+    return (type(row) is dict and row.get('input') == item and row.get('complete') is True and row.get('blockers') == [] and row.get('omitted') == [] and (row.get('physical_identity') or row.get('status') == 'absent-default'))
 
 
 def restore_coverage(state, retained_request):
@@ -753,13 +734,8 @@ def restore_coverage(state, retained_request):
     required = retained_request.get('roots')
     runtime, old = retained_request.get('runtime'), retained_request.get('old')
     evidence = state.get('root_access')
-    if (type(report) is not dict or type(required) is not list or not required
-            or state.get('required_roots') != required
-            or type(evidence) is not list or len(evidence) != len(required)
-            or not complete_roots(report, required) or report.get('status') != 'no-known-blockers-at-observation'
-            or state.get('request_binding') != binding or report.get('request_binding') != binding
-            or not runtime or not old
-            or state.get('old_runtime') != runtime or state.get('old_identity') != old):
+    if (type(report) is not dict or type(required) is not list or not required or state.get('required_roots') != required or type(evidence) is not list or len(evidence) != len(required) or not complete_roots(report, required) or report.get('status') != 'no-known-blockers-at-observation'
+            or state.get('request_binding') != binding or report.get('request_binding') != binding or not runtime or not old or state.get('old_runtime') != runtime or state.get('old_identity') != old):
         return False
     if not same_context(report, retained_request, (*REPORT_CONTEXT, 'activity')):
         return False
@@ -767,12 +743,8 @@ def restore_coverage(state, retained_request):
     if type(rows) is not list or len(rows) != len(required):
         return False
     for item, row, access in zip(required, rows, evidence):
-        if (not complete_root(row, item) or type(access) is not dict
-                or access.get('input') != item or access.get('candidate_access') != 'provably-none'
-                or access.get('request_binding') != binding
-                or access.get('old_runtime') != runtime or access.get('old_identity') != old
-                or 'physical_identity' not in access
-                or access.get('physical_identity') != row.get('physical_identity')):
+        if (not complete_root(row, item) or type(access) is not dict or access.get('input') != item or access.get('candidate_access') != 'provably-none' or access.get('request_binding') != binding or access.get('old_runtime') != runtime or access.get('old_identity') != old
+                or 'physical_identity' not in access or access.get('physical_identity') != row.get('physical_identity')):
             return False
     return True
 
@@ -784,8 +756,7 @@ def recovery_policy(state, retained_request):
     if not restore_coverage(state, retained_request):
         return 'stop-incomplete-required-root-evidence'
     if state.get('missing_or_broken'):
-        if not (state.get('missing_app_route_qualified') is True and state.get('downtime') is True
-                and state.get('last_exact_version_known') is True):
+        if not (state.get('missing_app_route_qualified') is True and state.get('downtime') is True and state.get('last_exact_version_known') is True):
             return 'stop-missing-app-uncertainty'
         return 'restore-exact-same-version-then-observe'
     return 'old-samepath-restore-eligible-for-qualified-manual-procedure' if state.get('downtime') is True else 'stop-activity'
@@ -802,8 +773,7 @@ def inspect_link(path, expected):
 def runtime_contract(actual, expected):
     require(actual == expected, 'runtime-contract-mismatch')
     require(actual['flags'] == ['-I', '-B', '-S'], 'runtime-flags')
-    require(actual['executable'] == PYTHON_RUNTIME+'/bin/python3.13',
-            'runtime-path')
+    require(actual['executable'] == PYTHON_RUNTIME+'/bin/python3.13', 'runtime-path')
     return True
 
 KEYS = set('operation workspace transaction seed stage stage_identity candidate object final'.split())
@@ -821,8 +791,7 @@ def ownership(a, record, workspace):
     identifier(record['seed'], 64)
     require(record['workspace'] == workspace, 'workspace-mismatch')
     stage = Path(record['stage'])
-    require(stage.parent == a.root/'staging' and stage.name not in ('', '.', '..') and str(stage) == record['stage']
-            and record['candidate'] == str(stage/'owned') and record['final'] == str(a.root/'workspaces'/workspace), 'invalid-location')
+    require(stage.parent == a.root/'staging' and stage.name not in ('', '.', '..') and str(stage) == record['stage'] and record['candidate'] == str(stage/'owned') and record['final'] == str(a.root/'workspaces'/workspace), 'invalid-location')
     for key in ('stage_identity', 'object'):
         require(valid_identity(record[key]), 'invalid-identity')
     return stage
@@ -830,8 +799,7 @@ def ownership(a, record, workspace):
 def settings(profile, host):
     host = str(host or HOST)
     path = Path(host)
-    require(profile in PROFILES and '\0' not in host and path.is_absolute() and '..' not in path.parts
-            and path.parts[-2:] == ('MacOS','StallionFS'), 'invalid-settings')
+    require(profile in PROFILES and '\0' not in host and path.is_absolute() and '..' not in path.parts and path.parts[-2:] == ('MacOS','StallionFS'), 'invalid-settings')
     return profile, host
 
 PROTOCOL = 3
@@ -840,9 +808,9 @@ METHOD = 'git-exact-checkout-v3'
 
 LEGACY_METHOD = 'git-exact-checkout-v2'
 
-DEFAULT_BUDGET = {'policy': 'finite-traversal-v2-derived', 'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c', 'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841'}
-
-HISTORICAL_BUDGET = dict(DEFAULT_BUDGET, implementation_sha256='a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1')
+DEFAULT_BUDGET = { 'policy': 'finite-traversal-v2-derived', 'header_sha256': 'fdc0e99ed384381bd60ef0058e1bcab2b7c33e7a50a2cc18aaede9cf01f8c30b', 'implementation_sha256': 'eda139bb114542b03d9736a182b4144368ebe649988e3b9836f0a5a1f792df05', }
+HISTORICAL_BUDGET = { 'policy': 'finite-traversal-v2-derived', 'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c', 'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1', }
+PREVIOUS_BUDGET = dict(HISTORICAL_BUDGET, implementation_sha256='bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841')
 FIELDS = set('protocol workspace transaction seed seed_identity commit name branch capacity_gib jobs budget install profile host stage stage_identity input_identity object store_lock seed_lock lease workspace_lock method runtime parent'.split())
 
 def sha256(data):
@@ -871,94 +839,95 @@ def marker(record):
 def valid_commit(value):
     return type(value) is str and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', value)
 
+CONTRACT,VERSION = 'input_contract','scratch-v1'
+
 def schema(spec, record=None):
-    require(has_fields(spec, FIELDS) and type(spec['protocol']) is int
-            and (spec['protocol'], spec['method']) in ((2, LEGACY_METHOD), (PROTOCOL, METHOD)), 'request-schema')
-    identifier(spec['transaction'], 32)
-    identifier(spec['seed'], 64)
-    require(valid_commit(spec['commit'])
-            and spec['branch'] == branch_name(spec['name'], spec['workspace']) and type(spec['install']) is bool
-            and all(type(spec[k]) is int and 1 <= spec[k] <= n for k,n in (('capacity_gib',65536),('jobs',4))), 'request-values')
-    settings(spec['profile'], spec['host'])
+    s = spec
+    require(type(s) is dict, 'request-schema')
+    current = CONTRACT in s
+    require(s.keys()-{CONTRACT} == FIELDS and type(s['protocol']) is int and (not current or s['protocol'] == 3 and s[CONTRACT] == VERSION) and (s['protocol'],s['method']) in ((2,LEGACY_METHOD),(3,METHOD)), 'request-schema')
+    identifier(s['transaction'], 32)
+    identifier(s['seed'], 64)
+    require(valid_commit(s['commit']) and s['branch'] == branch_name(s['name'], s['workspace']) and type(s['install']) is bool and all(type(s[k]) is int and 1 <= s[k] <= n for k,n in (('capacity_gib',65536),('jobs',4))), 'request-values')
+    settings(s['profile'], s['host'])
     for key in 'seed_identity stage_identity input_identity object store_lock seed_lock workspace_lock'.split():
-        require(valid_identity(spec[key]), 'request-identity')
-    lease = spec['lease']
+        require(valid_identity(s[key]), 'request-identity')
+    lease = s['lease']
     require(has_fields(lease, {'file', 'generation'}) and valid_identity(lease['file']), 'request-lease')
-    parent = spec['parent']
+    parent = s['parent']
     if parent is not None:
-        require(has_fields(parent, {'workspace', 'transaction', 'spec_digest'}), 'request-parent')
-        for k in parent: identifier(parent[k], 64 if k == 'spec_digest' else 32)
-    require(lease['generation'] == generation(parent, spec['workspace'], spec['transaction']), 'request-generation')
-    check_budget(spec['budget'], record)
-    contract = LEGACY_GIT_CONTRACT if spec['protocol'] == 2 else GIT_CONTRACT
-    validate_store_runtime(spec['runtime'], contract, 'request-runtime')
+        keys = {'workspace','transaction','spec_digest'}
+        require(has_fields(parent,keys) or current and has_fields(parent,keys|{CONTRACT}) and parent[CONTRACT] == VERSION, 'request-parent')
+        for k in keys: identifier(parent[k], 64 if k == 'spec_digest' else 32)
+    require(lease['generation'] == generation(parent, s['workspace'], s['transaction']), 'request-generation')
+    budget = s['budget']
+    check_budget(budget,record,current)
+    require('explicit' in budget or current == (budget == DEFAULT_BUDGET), 'request-budget')
+    contract = LEGACY_GIT_CONTRACT if s['protocol'] == 2 else GIT_CONTRACT
+    validate_store_runtime(s['runtime'], contract, 'request-runtime')
 
 
-def check_budget(budget, record):
-    explicit = budget not in (DEFAULT_BUDGET, HISTORICAL_BUDGET)
-    if explicit:
-        require(type(budget) is dict and set(budget) == {'explicit'}
-                and type(budget['explicit']) is dict and set(budget['explicit']) == BUDGET_KEYS
-                and all(type(n) is int and 0 < n < 1 << 64 for n in budget['explicit'].values()), 'request-budget')
-    if record is None:
-        return
+def check_budget(budget,record,marked=None):
+    explicit = budget not in (DEFAULT_BUDGET,HISTORICAL_BUDGET,PREVIOUS_BUDGET)
+    def valid(b,low):
+        return has_fields(b,BUDGET_KEYS) and all(type(n) is int and low <= n < 1 << 64 for n in b.values())
+    require(not explicit or has_fields(budget,{'explicit'}) and valid(budget['explicit'],1),'request-budget')
+    if record is None: return
+    phase,intent = record.get('phase'),record.get('creation_attempted')
+    outcome = record.get('outcome')
+    error = 'invalid-result-state'
     if 'result' not in record:
-        require('writer' not in record and record.get('outcome') in ('preparing', 'creation-attempted'),
-                'invalid-result-state')
+        require(not {'writer','installation'} & record.keys() and type(intent) is bool
+            and phase in ('specified','preflight','clone','branch','import')
+            and (outcome,intent) in (('preparing',False),('creation-attempted',True))
+            and (not intent or phase=='import'),error)
         return
-    result = record['result']
-    resources = result.get('resources') if type(result) is dict else None
-    actual = resources.get('budget') if type(resources) is dict else None
-    require(type(actual) is dict and set(actual) == BUDGET_KEYS
-            and resources.get('policy') == 'finite-traversal-v2'
-            and all(type(n) is int and 0 <= n < 1 << 64 for n in actual.values()), 'invalid-result-resources')
-    if result.get('import_committed') is False and result.get('candidate_complete') is False:
-        require(result.get('budget_explicit') is False and not any(actual.values()), 'result-budget-disagreement')
-    else:
-        require(result.get('import_committed') is True and type(result.get('candidate_complete')) is bool
-                and result.get('budget_explicit') is explicit and all(actual.values())
-                and (not explicit or actual == budget['explicit']), 'result-budget-disagreement')
+    r = record['result']
+    resources = r.get('resources') if type(r) is dict else None
+    require(type(resources) is dict and resources.get('policy')=='finite-traversal-v2' and valid(resources.get('budget'),0),'invalid-result-resources')
+    flags = ('ok','candidate_complete','creation_attempted','import_committed','verified')
+    values = list(map(r.get,flags))
+    require(all(type(v) is bool for v in values),error)
+    ok,complete,attempted,committed,verified = values
+    expected = 'candidate-created' if complete else 'retained-incomplete' if attempted else 'not-created'
+    require(ok is complete and r.get('outcome')==expected and (not complete or verified)
+        and (not verified or committed) and (not committed or attempted),error)
+    if marked is not None or {'phase','outcome','creation_attempted'} & record.keys():
+        require(type(intent) is bool and (not attempted or intent) and outcome==expected
+            and phase in ('import','complete','install') and (complete or phase=='import')
+            and ('installation' not in record or complete and (not marked or phase=='install')),error)
+    actual = resources['budget']
+    require(r.get('budget_explicit') is explicit and all(actual.values()) and (not explicit or actual == budget['explicit']) if committed else r.get('budget_explicit') is False and not any(actual.values()),'result-budget-disagreement')
 
 
 def validate_store_runtime(runtime, contract, error):
     hashes = set('input_inventory_sha256 payload_sha256 descriptor_sha256 executable_sha256 source_build_id'.split())
-    require(has_fields(runtime, set(contract) | hashes | {'publisher', 'payload_entries'})
-            and same_context(runtime, contract, contract)
-            and runtime['publisher'] == PUBLISHER_TEAM and type(runtime['payload_entries']) is int
-            and 0 < runtime['payload_entries'] <= 4096, error)
+    require(has_fields(runtime, set(contract) | hashes | {'publisher', 'payload_entries'}) and same_context(runtime, contract, contract) and runtime['publisher'] == PUBLISHER_TEAM and type(runtime['payload_entries']) is int and 0 < runtime['payload_entries'] <= 4096, error)
     for key in hashes: identifier(runtime[key], 64)
 
 
-PROFILES = {name: dict(type=kind, bundle='com.alvinhhh.stallionfs.module')
-            for name, kind in (('production','stallionfs'), ('private-sfsro27','sfsro27'))}
+PROFILES = {name: dict(type=kind,bundle='com.alvinhhh.stallionfs.module') for name,kind in (('production','stallionfs'),('private-sfsro27','sfsro27'))}
 
 def check_helpers(record, allowed):
     error = 'unresolved-helper-lifetime'
     require(record.get('child_pending') is False and type(record.get('helpers')) is list, error)
     for row in record['helpers']:
-        require(type(row) is dict and type(row.get('label')) is str and row['label'] in allowed
-                and row.get('child_pending') is False and {'pid','returncode'} <= row.keys()
-                and type(row.get('argv')) is list and row['argv']
-                and all(type(arg) is str for arg in row['argv'])
-                and all(type(row.get(k)) is str for k in ('stdout','stderr')), error)
+        require(type(row) is dict and type(row.get('label')) is str and row['label'] in allowed and row.get('child_pending') is False and {'pid','returncode'} <= row.keys() and type(row.get('argv')) is list and row['argv'] and all(type(arg) is str for arg in row['argv']) and all(type(row.get(k)) is str for k in ('stdout','stderr')), error)
         outcome, pid, code = row.get('outcome'), row['pid'], row['returncode']
         launched = outcome != 'not-launched'
         require(row.get('reaped') is launched, error)
         if launched:
-            require(type(pid) is int and pid > 0 and type(code) is int
-                    and outcome in ('unknown', 'error' if code else 'success'), error)
+            require(type(pid) is int and pid > 0 and type(code) is int and outcome in ('unknown', 'error' if code else 'success'), error)
         else:
             require(pid is code is None, error)
         if record.get('protocol') in (2, 3):
             require({'collector_error','stream_close_errors','receipt_error'}.isdisjoint(row), error)
             if launched:
-                require(outcome != 'unknown' and row.get('streams_eof') is row.get('streams_durable') is True
-                        and type(row.get('output_bytes')) is int and 0 <= row['output_bytes'] <= 2*1024*1024
-                        and {'interrupted','stop_errors'}.isdisjoint(row), error)
+                require(outcome != 'unknown' and row.get('streams_eof') is row.get('streams_durable') is True and type(row.get('output_bytes')) is int and 0 <= row['output_bytes'] <= 2*1024*1024 and {'interrupted','stop_errors'}.isdisjoint(row), error)
 
-LEGACY_GIT_CONTRACT = {'schema': 1, 'contract': 'native-create-git-v2', 'source_sha256': '26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3', 'build_config_sha256': 'f33556ec8016cf7a0340e01e732f4e13c50cf2df97b561d952734275f0996f5d', 'input_inventory_sha256': '4e2ee05194ed0e8779e1123452647ceaee43ae2382ef96fa1bf2d3343f0cfd37', 'payload_format': 'git-tree-v1'}
+LEGACY_GIT_CONTRACT = {'schema': 1,'contract': 'native-create-git-v2','source_sha256': '26c56c296b38c0695b26fa95f475f1d01704d2d38e73465ca30b0b2f5dc789d3','build_config_sha256': 'f33556ec8016cf7a0340e01e732f4e13c50cf2df97b561d952734275f0996f5d','input_inventory_sha256': '4e2ee05194ed0e8779e1123452647ceaee43ae2382ef96fa1bf2d3343f0cfd37','payload_format': 'git-tree-v1'}
 
-GIT_CONTRACT = {'schema': 1, 'contract': 'native-create-git-v3', 'source_sha256': LEGACY_GIT_CONTRACT['source_sha256'], 'source_distribution_sha256': 'ed174876799b682ab7f21f02559407f76f04f3ef073a9bea9d72ec800aa3fd46', 'build_config_sha256': LEGACY_GIT_CONTRACT['build_config_sha256'], 'combined_patch_sha256': '951f39fdd898ebaf3b075e148d4a7685c9f81069d17068d07adaf6aa8f9568ef', 'notice_patch_sha256': '13867c0f3bd16a38b022664d0bfb5c2dd2458a97417d363b121bbefe55afec0f', 'curl_archive_sha256': '4d1709a3c7338cf99feee139ebf73321c6a9e2225a0a2f2f5843e7a401d6c8cb', 'curl_header_manifest_sha256': 'f6aba83faccf2554b40308815bc2f1359cdf9f7ebe8dec87cae90f19fbac9228', 'alias_source_sha256': '2f277d0e5d8e525f725cf6dc3542b369274f5880f18d1b1ea06ab316a4aa4527', 'payload_format': 'git-tree-v1'}
+GIT_CONTRACT = {'schema': 1,'contract': 'native-create-git-v3','source_sha256': LEGACY_GIT_CONTRACT['source_sha256'],'source_distribution_sha256': 'ed174876799b682ab7f21f02559407f76f04f3ef073a9bea9d72ec800aa3fd46','build_config_sha256': LEGACY_GIT_CONTRACT['build_config_sha256'],'combined_patch_sha256': '951f39fdd898ebaf3b075e148d4a7685c9f81069d17068d07adaf6aa8f9568ef','notice_patch_sha256': '13867c0f3bd16a38b022664d0bfb5c2dd2458a97417d363b121bbefe55afec0f','curl_archive_sha256': '4d1709a3c7338cf99feee139ebf73321c6a9e2225a0a2f2f5843e7a401d6c8cb','curl_header_manifest_sha256': 'f6aba83faccf2554b40308815bc2f1359cdf9f7ebe8dec87cae90f19fbac9228','alias_source_sha256': '2f277d0e5d8e525f725cf6dc3542b369274f5880f18d1b1ea06ab316a4aa4527','payload_format': 'git-tree-v1'}
 
 PUBLISHER_TEAM = '4CQS5J4848'
 APP = '/Applications/StallionFS.app'
@@ -966,23 +935,11 @@ HOST = Path(APP)/'Contents/MacOS/StallionFS'
 
 RESOURCE_LIMIT = 32768
 OBSERVER_LIMIT = 128 * 1024
-RESOURCE_ROLES = {'observer': 'Contents/Resources/Maintenance/observer.py',
-                  'native': 'Contents/Resources/Maintenance/stallionfs-maintenance',
-                  'compatibility': 'Contents/Resources/Maintenance/compatibility.json'}
+RESOURCE_ROLES = {'observer': 'Contents/Resources/Maintenance/observer.py','native': 'Contents/Resources/Maintenance/stallionfs-maintenance', 'compatibility': 'Contents/Resources/Maintenance/compatibility.json'}
 PYTHON_RUNTIME = APP+'/Contents/Resources/Runtime/CPython'
-RUNTIME_CONTRACT = {'implementation': 'cpython', 'python_version': '3.13.18',
-                    'soabi': 'cpython-313-darwin', 'architecture': 'arm64',
-                    'cache_tag': 'cpython-313', 'abiflags': '', 'gil': True,
-                    'flags': ['-I', '-B', '-S'],
-                    'executable': PYTHON_RUNTIME+'/bin/python3.13',
-                    'initial_paths': [
-                        PYTHON_RUNTIME+'/lib/python313.zip',
-                        PYTHON_RUNTIME+'/lib/python3.13',
-                        PYTHON_RUNTIME+'/lib/python3.13/lib-dynload'],
-                    'site_packages': APP+'/Contents/Resources/Runtime/CLI/lib/python3.13/site-packages'}
-PARSER_CONTRACT = {'store_format': 1, 'request_protocols': [2, 3],
-                   'request_methods': [LEGACY_METHOD, METHOD],
-                   'git_contracts': ['native-create-git-v2', 'native-create-git-v3']}
+RUNTIME_CONTRACT = {'implementation': 'cpython','python_version': '3.13.18','soabi': 'cpython-313-darwin','architecture': 'arm64', 'cache_tag': 'cpython-313','abiflags': '','gil': True,'flags': ['-I','-B','-S'],'executable': PYTHON_RUNTIME+'/bin/python3.13',
+                    'initial_paths': [PYTHON_RUNTIME+'/lib/python313.zip',PYTHON_RUNTIME+'/lib/python3.13',PYTHON_RUNTIME+'/lib/python3.13/lib-dynload'], 'site_packages': APP+'/Contents/Resources/Runtime/CLI/lib/python3.13/site-packages'}
+PARSER_CONTRACT = {'store_format': 1,'request_protocols': [2,3],'request_methods': [LEGACY_METHOD,METHOD], 'git_contracts': ['native-create-git-v2','native-create-git-v3']}
 
 
 def valid_version(value):
@@ -990,10 +947,8 @@ def valid_version(value):
 
 
 def compatibility_build(value):
-    require(has_fields(value, {
-        'bundle_id', 'bundle_version', 'package_version', 'source_build_id'}), 'compatibility-build')
-    require(type(value['bundle_id']) is str and re.fullmatch(r'[A-Za-z0-9]+(?:\.[A-Za-z0-9-]+)+', value['bundle_id'])
-            and len(value['bundle_id']) <= 255, 'compatibility-bundle-id')
+    require(has_fields(value, { 'bundle_id', 'bundle_version', 'package_version', 'source_build_id'}), 'compatibility-build')
+    require(type(value['bundle_id']) is str and re.fullmatch(r'[A-Za-z0-9]+(?:\.[A-Za-z0-9-]+)+', value['bundle_id']) and len(value['bundle_id']) <= 255, 'compatibility-bundle-id')
     require(all(valid_version(value[key]) for key in ('bundle_version', 'package_version')), 'compatibility-version')
     identifier(value['source_build_id'], 64)
     return value
@@ -1005,8 +960,7 @@ def compatibility_contract(value):
 
 
 def compatibility_tuple(value, schema=1):
-    keys = {'predecessor_descriptor_sha256', 'candidate_build', 'runtime_contract',
-            'parser_contract', 'observer_sha256'}
+    keys = {'predecessor_descriptor_sha256', 'candidate_build', 'runtime_contract', 'parser_contract', 'observer_sha256'}
     if schema == 2:
         keys.add('predecessor_artifact_id')
     require(has_fields(value, keys), 'compatibility-tuple')
@@ -1027,24 +981,19 @@ def validate_compatibility(data, observer, expected_build):
         value = strict_json(data)
     except (UnicodeError, ValueError, RecursionError) as error:
         raise Refusal('compatibility-json') from error
-    require(has_fields(value, {'schema', 'roles', 'build', 'observer',
-        'runtime_contract', 'parser_contract', 'public_upgrade_support'})
-        and type(value['schema']) is int and value['schema'] in (1, 2), 'compatibility-schema')
+    require(has_fields(value, {'schema', 'roles', 'build', 'observer', 'runtime_contract', 'parser_contract', 'public_upgrade_support'}) and type(value['schema']) is int and value['schema'] in (1, 2), 'compatibility-schema')
     require(value['roles'] == RESOURCE_ROLES, 'compatibility-roles')
     compatibility_build(value['build'])
     require(value['build'] == expected_build, 'compatibility-build-mismatch')
     row = value['observer']
-    require(has_fields(row, {'sha256', 'size'}) and type(row['size']) is int
-            and row['size'] == len(observer) and row['sha256'] == sha256(observer),
-            'compatibility-observer-mismatch')
+    require(has_fields(row, {'sha256', 'size'}) and type(row['size']) is int and row['size'] == len(observer) and row['sha256'] == sha256(observer), 'compatibility-observer-mismatch')
     compatibility_contract(value)
     support = value['public_upgrade_support']
     require(type(support) is list and len(support) <= 16, 'compatibility-support-limit')
     seen = set()
     for item in support:
         compatibility_tuple(item, value['schema'])
-        require(item['candidate_build'] == expected_build and item['observer_sha256'] == row['sha256'],
-                'compatibility-tuple-binding')
+        require(item['candidate_build'] == expected_build and item['observer_sha256'] == row['sha256'], 'compatibility-tuple-binding')
         binding = digest(item)
         require(binding not in seen, 'compatibility-duplicate-tuple')
         seen.add(binding)
@@ -1064,13 +1013,11 @@ _UNRESOLVED_TOOLS = []
 
 def record_tool_cleanup(report):
     if _UNRESOLVED_TOOLS:
-        report.update(status='blocked', exit_code=1, cleanup_complete=False,
-                      owned_helpers_unresolved=[process.pid for process in _UNRESOLVED_TOOLS])
+        report.update(status='blocked', exit_code=1, cleanup_complete=False, owned_helpers_unresolved=[process.pid for process in _UNRESOLVED_TOOLS])
 
 
 def record_cleanup(result, primary, retention):
-    failures = merge_cleanup(result.get('cleanup_failures', []),
-                             cleanup_log(primary), cleanup_log(retention))
+    failures = merge_cleanup(result.get('cleanup_failures', []), cleanup_log(primary), cleanup_log(retention))
     if failures:
         result.update(status='blocked', exit_code=1, cleanup_complete=False, cleanup_failures=failures)
     record_tool_cleanup(result)
@@ -1096,10 +1043,8 @@ def open_chain(path, held, *, regular_file, app_member):
         if app_member and installed_anchor(path, current):
             _applications_anchor(info)
         else:
-            require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022,
-                    'unsafe-retained-owner-mode' if regular_file else 'physical-directory-owner-mode', current)
-        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 if file else stat.S_ISDIR(info.st_mode),
-                'unsafe-retained-type', current)
+            require(info.st_uid in (0, os.getuid()) and not info.st_mode & 0o022, 'unsafe-retained-owner-mode' if regular_file else 'physical-directory-owner-mode', current)
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 if file else stat.S_ISDIR(info.st_mode), 'unsafe-retained-type', current)
         empty_acl(fd, ancestor=not final)
         parent = fd
     return bindings
@@ -1113,14 +1058,11 @@ def retained_read(path, limit=1024*1024, *, private=False, expected_stamp=None, 
         target = next(reversed(held))
         fd = held[target]
         before = os.fstat(fd)
-        require(expected_stamp is None or stamp(before) == expected_stamp,
-                'retained-created-binding', path)
-        require(not private or before.st_uid == os.getuid() and not before.st_mode & 0o077,
-                'unsafe-private-control', path)
+        require(expected_stamp is None or stamp(before) == expected_stamp, 'retained-created-binding', path)
+        require(not private or before.st_uid == os.getuid() and not before.st_mode & 0o077, 'unsafe-private-control', path)
         require(before.st_size <= limit, 'retained-byte-limit', path)
         data = os.pread(fd, limit+1, 0)
-        require(len(data) == before.st_size and len(data) <= limit and stamp(os.fstat(fd)) == stamp(before),
-                'retained-binding-changed', path)
+        require(len(data) == before.st_size and len(data) <= limit and stamp(os.fstat(fd)) == stamp(before), 'retained-binding-changed', path)
         require(stamp(os.stat(path, follow_symlinks=False)) == stamp(before), 'retained-path-changed', path)
         check_directories(held, bindings, target, 'retained-ancestor-changed', regular_file=True)
         return data
@@ -1157,15 +1099,13 @@ class Retention:
     def check(self):
         check_directories(self.access.fds, self.access.stamps, self.path, 'retention-directory-changed')
         info = os.fstat(self.fd)
-        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700,
-                'retention-directory-mode')
+        require(info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, 'retention-directory-mode')
 
     def write(self, name, data, mode=0o600):
         require(re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9.-]{0,63}', name), 'retention-name')
         require(type(data) is bytes and len(data) <= LIMITS['output'], 'retention-byte-limit')
         self.check()
-        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
-                     mode, dir_fd=self.fd)
+        fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, mode, dir_fd=self.fd)
         owned = {self.path/name: fd}; primary = None
         try:
             os.fchmod(fd, mode); empty_acl(fd)
@@ -1174,20 +1114,16 @@ class Retention:
                 count = os.write(fd, data[offset:]); require(count > 0, 'retention-short-write'); offset += count
             os.fsync(fd)
             info = os.fstat(fd)
-            require(info.st_uid == os.getuid() and info.st_nlink == 1
-                    and stat.S_IMODE(info.st_mode) == mode and info.st_size == len(data), 'retention-write-binding')
+            require(info.st_uid == os.getuid() and info.st_nlink == 1 and stat.S_IMODE(info.st_mode) == mode and info.st_size == len(data), 'retention-write-binding')
             saved = stamp(info)
             os.fsync(self.fd)
-            require(retained_read(self.path/name, len(data), private=True, expected_stamp=saved) == data,
-                    'retention-readback')
-            require(stamp(os.fstat(fd)) == saved == stamp(os.stat(name, dir_fd=self.fd, follow_symlinks=False)),
-                    'retention-write-binding', self.path/name)
+            require(retained_read(self.path/name, len(data), private=True, expected_stamp=saved) == data, 'retention-readback')
+            require(stamp(os.fstat(fd)) == saved == stamp(os.stat(name, dir_fd=self.fd, follow_symlinks=False)), 'retention-write-binding', self.path/name)
             self.check()
             return sha256(data)
         except BaseException as error:
             primary = error
-            self.cleanup_failures = merge_cleanup(self.cleanup_failures,
-                                                  cleanup_log(error))
+            self.cleanup_failures = merge_cleanup(self.cleanup_failures, cleanup_log(error))
             raise
         finally:
             close_owned(owned, primary, failures=self.cleanup_failures)
@@ -1204,8 +1140,7 @@ class Retention:
             raise
         finally:
             try:
-                close_owned(self.access.fds, primary, failures=self.cleanup_failures,
-                            code='retention-close-uncertainty')
+                close_owned(self.access.fds, primary, failures=self.cleanup_failures, code='retention-close-uncertainty')
             except BaseException as error:
                 error.cleanup_failures = list(self.cleanup_failures)
                 raise
@@ -1228,35 +1163,24 @@ def original_request(operation, explicit, authorization):
     if ambient is not None: roots.append(dict(literal=ambient, reason='environment'))
     require(type(explicit) is list and all(type(p) is str for p in explicit), 'explicit-root-list')
     roots.extend(dict(literal=p, reason='explicit') for p in explicit)
-    return dict(operation=operation, roots=roots, root_contract=dict(default=default, environment=ambient),
-                old=authorization['artifact'], candidate=None, archives=authorization['archive'],
-                runtime=authorization['store_runtime'], environment=dict(STALLIONFS_HOME=ambient),
-                cooperation=authorization['cooperation'],
+    return dict(operation=operation, roots=roots, root_contract=dict(default=default, environment=ambient), old=authorization['artifact'], candidate=None, archives=authorization['archive'], runtime=authorization['store_runtime'], environment=dict(STALLIONFS_HOME=ambient), cooperation=authorization['cooperation'],
                 acquisition=dict(uid=os.getuid(), home=home, pid=os.getpid(), acquired_ns=time.time_ns()))
 
 
 def actual_runtime(expected):
     require(expected == RUNTIME_CONTRACT, 'unsupported-runtime-expectation')
     require(list(sys.path) == expected['initial_paths'], 'runtime-search-path')
-    require(sys.flags.isolated == 1 and sys.flags.ignore_environment == 1
-            and sys.flags.no_user_site == 1 and sys.flags.no_site == 1
-            and sys.flags.dont_write_bytecode == 1 and sys.flags.safe_path, 'runtime-isolation')
+    require(sys.flags.isolated == 1 and sys.flags.ignore_environment == 1 and sys.flags.no_user_site == 1 and sys.flags.no_site == 1 and sys.flags.dont_write_bytecode == 1 and sys.flags.safe_path, 'runtime-isolation')
     import sysconfig
-    actual = dict(implementation=sys.implementation.name,
-        python_version='.'.join(map(str, sys.version_info[:3])), soabi=sysconfig.get_config_var('SOABI'),
-        architecture=os.uname().machine, cache_tag=sys.implementation.cache_tag,
-        abiflags=sys.abiflags, gil=sysconfig.get_config_var('Py_GIL_DISABLED') in (None,0,'0',''),
-        flags=['-I','-B','-S'], executable=sys.executable, initial_paths=list(sys.path),
-        site_packages=expected['site_packages'])
+    actual = dict(implementation=sys.implementation.name, python_version='.'.join(map(str, sys.version_info[:3])), soabi=sysconfig.get_config_var('SOABI'), architecture=os.uname().machine, cache_tag=sys.implementation.cache_tag, abiflags=sys.abiflags, gil=sysconfig.get_config_var('Py_GIL_DISABLED') in (None,0,'0',''),
+        flags=['-I','-B','-S'], executable=sys.executable, initial_paths=list(sys.path), site_packages=expected['site_packages'])
     require(actual == expected, 'runtime-contract-mismatch')
-    require(not any(name == 'site' or name.startswith('stallionfs') for name in sys.modules),
-            'runtime-unexpected-import')
+    require(not any(name == 'site' or name.startswith('stallionfs') for name in sys.modules), 'runtime-unexpected-import')
     return actual
 
 
-UPGRADE_VALIDATOR_SOURCES = ('__init__', 'core', 'lifecycle', '_native', '_native_create_recovery',
-    '_native_binding', '_native_interval', '_native_reconcile', '_native_recovery', '_bundle', '_native_activation')
-WRITER_SOURCES = ('_native_create_authority', '_native_create_request', '_native_create_retry', '_native_create_git')
+UPGRADE_VALIDATOR_SOURCES = ('__init__','core','lifecycle','_native','_native_create_recovery', '_native_binding','_native_interval','_native_reconcile','_native_recovery','_bundle','_native_activation')
+WRITER_SOURCES = ('_native_create_authority','_native_create_request','_native_create_retry','_native_create_git')
 VALIDATOR_SOURCES = UPGRADE_VALIDATOR_SOURCES + WRITER_SOURCES
 EXTENSION_INFO = 'Contents/Extensions/StallionFS.appex/Contents/Info.plist'
 
@@ -1276,9 +1200,7 @@ def predecessor_versions(old, data, expected, path):
     require(len(data) == rows[0]['size'] and sha256(data) == rows[0]['sha256'], 'upgrade-extension-digest', path)
     info = extension_info(data)
     version, minimum = info['CFBundleVersion'], info['LSMinimumSystemVersion']
-    require(info['CFBundleIdentifier'] == PROFILES['production']['bundle'] and version == expected
-            and ('build' not in old or version == old['build']['bundle_version'])
-            and valid_version(minimum), 'upgrade-extension-identity', path)
+    require(info['CFBundleIdentifier'] == PROFILES['production']['bundle'] and version == expected and ('build' not in old or version == old['build']['bundle_version']) and valid_version(minimum), 'upgrade-extension-identity', path)
     return version, minimum
 
 
@@ -1287,8 +1209,7 @@ def installed_validators(release):
     import importlib.util
     import importlib.machinery
     root = Path(RUNTIME_CONTRACT['site_packages'])/'stallionfs'
-    require(root.is_relative_to(Path(APP)) and not any(n == 'stallionfs' or n.startswith('stallionfs.')
-            for n in sys.modules), 'validator-import-origin')
+    require(root.is_relative_to(Path(APP)) and not any(n == 'stallionfs' or n.startswith('stallionfs.') for n in sys.modules), 'validator-import-origin')
     sources = UPGRADE_VALIDATOR_SOURCES if 'kind' in release else VALIDATOR_SOURCES
     rows = {row['path']: row for row in release['inventory']}
 
@@ -1336,8 +1257,7 @@ def installed_validators(release):
             require(fullname in modules, 'validator-import-outside-closure', fullname)
             location, data = modules[fullname]
             if data is None:
-                require(sha256(retained_read(location, 128*1024*1024, app_member=True))
-                        == rows[str(location.relative_to(APP))]['sha256'], 'validator-extension-changed', location)
+                require(sha256(retained_read(location, 128*1024*1024, app_member=True)) == rows[str(location.relative_to(APP))]['sha256'], 'validator-extension-changed', location)
                 return importlib.util.spec_from_file_location(fullname, location)
             return importlib.util.spec_from_loader(fullname, ExactSource(), origin=str(location), is_package=fullname == 'stallionfs')
     finder = ExactFinder(); sys.meta_path.insert(0, finder)
@@ -1347,10 +1267,7 @@ def installed_validators(release):
             if name == 'stallionfs' or name.startswith('stallionfs.'):
                 require(name in modules and Path(module.__file__) == modules[name][0], 'validator-import-origin', name)
         from stallionfs.core import StallionError
-        yield types.SimpleNamespace(binding=_native_binding, reconcile=_native_reconcile,
-                                    activation=_native_activation, recovery=_native_recovery,
-                                    native=_native, scan=_scan, error=StallionError,
-                                    creation_versions=creation_versions, admit_writer=admit_writer, load_history=load_history)
+        yield types.SimpleNamespace(binding=_native_binding, reconcile=_native_reconcile, activation=_native_activation, recovery=_native_recovery, native=_native, scan=_scan, error=StallionError, creation_versions=creation_versions, admit_writer=admit_writer, load_history=load_history)
     finally:
         sys.meta_path.remove(finder)
         for name in list(sys.modules):
@@ -1358,8 +1275,7 @@ def installed_validators(release):
 
 
 def static_signature(path, requirement, retention, label):
-    require(type(requirement) is str and requirement.startswith('anchor apple generic and ')
-            and '\0' not in requirement and len(requirement) <= 1024, 'publisher-requirement')
+    require(type(requirement) is str and requirement.startswith('anchor apple generic and ') and '\0' not in requirement and len(requirement) <= 1024, 'publisher-requirement')
     argv = ['/usr/bin/codesign','--verify','--deep','--strict','-R','='+requirement,str(path)]
     _, receipt = retained_inspection(argv, retention, label)
     require(receipt['returncode'] == 0, 'publisher-or-signature-refused', path)
@@ -1369,11 +1285,9 @@ def static_signature(path, requirement, retention, label):
 def retained_inspection(argv, retention, label):
     import subprocess
     import select
-    require(argv == ['/usr/bin/hdiutil', 'info', '-plist'] or len(argv) == 7
-            and argv[:5] == ['/usr/bin/codesign','--verify','--deep','--strict','-R'], 'inspection-command')
+    require(argv == ['/usr/bin/hdiutil', 'info', '-plist'] or len(argv) == 7 and argv[:5] == ['/usr/bin/codesign','--verify','--deep','--strict','-R'], 'inspection-command')
     retention.check(); started_ns = time.time_ns()
-    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, close_fds=True, cwd='/', env={'PATH':'/usr/bin:/bin','LANG':'C'})
+    process = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, close_fds=True, cwd='/', env={'PATH':'/usr/bin:/bin','LANG':'C'})
     data = bytearray(); eof = False; collector_error = None
     try:
         deadline = time.monotonic()+30
@@ -1395,10 +1309,7 @@ def retained_inspection(argv, retention, label):
         try: process.stdout.close()
         except (OSError,ValueError) as error:
             complete = False; collector_error = dict(kind=type(error).__name__,detail=str(error))
-    receipt = dict(argv=argv, pid=process.pid, returncode=status, reaped=status is not None,
-                   streams_eof=eof, complete=bool(complete), output_sha256=sha256(data),
-                   output_bytes=len(data), cleanup_complete=bool(complete),collector_error=collector_error,
-                   started_ns=started_ns, finished_ns=time.time_ns())
+    receipt = dict(argv=argv, pid=process.pid, returncode=status, reaped=status is not None, streams_eof=eof, complete=bool(complete), output_sha256=sha256(data), output_bytes=len(data), cleanup_complete=bool(complete),collector_error=collector_error, started_ns=started_ns, finished_ns=time.time_ns())
     if not complete: _UNRESOLVED_TOOLS.append(process)
     output_error = None
     try: retention.write(label+'.output', bytes(data))
@@ -1407,30 +1318,20 @@ def retained_inspection(argv, retention, label):
         receipt.update(complete=False,cleanup_complete=False,output_retention_error=output_error)
         if process not in _UNRESOLVED_TOOLS: _UNRESOLVED_TOOLS.append(process)
     retention.write_json(label+'.json', receipt)
-    require(complete and not output_error, 'signature-helper-lifetime-or-output-unresolved',
-            'owned-verifier-pid:'+str(process.pid))
+    require(complete and not output_error, 'signature-helper-lifetime-or-output-unresolved', 'owned-verifier-pid:'+str(process.pid))
     retention.check()
     return bytes(data), receipt
 
 
 def attachment_inventory(data, receipt, request):
     import plistlib
-    require(type(receipt) is dict and receipt.get('argv') == ['/usr/bin/hdiutil','info','-plist']
-            and all(receipt.get(key) is True for key in ('complete', 'cleanup_complete', 'reaped', 'streams_eof'))
-            and receipt.get('returncode') == 0 and receipt.get('collector_error') is None
-            and type(receipt.get('started_ns')) is int and type(receipt.get('finished_ns')) is int
-            and request['acquisition']['acquired_ns'] <= receipt['started_ns'] <= receipt['finished_ns']
-            and receipt.get('output_bytes') == len(data) and len(data) <= 2*1024*1024
-            and receipt.get('output_sha256') == sha256(data), 'image-inventory-capture')
+    require(type(receipt) is dict and receipt.get('argv') == ['/usr/bin/hdiutil','info','-plist'] and all(receipt.get(key) is True for key in ('complete', 'cleanup_complete', 'reaped', 'streams_eof')) and receipt.get('returncode') == 0 and receipt.get('collector_error') is None
+            and type(receipt.get('started_ns')) is int and type(receipt.get('finished_ns')) is int and request['acquisition']['acquired_ns'] <= receipt['started_ns'] <= receipt['finished_ns'] and receipt.get('output_bytes') == len(data) and len(data) <= 2*1024*1024 and receipt.get('output_sha256') == sha256(data), 'image-inventory-capture')
     value = plistlib.loads(data)
     require(type(value) is dict and type(value.get('images')) is list, 'image-inventory-schema')
     for row in value['images']:
-        require(type(row) is dict and type(row.get('image-path')) is str
-                and row['image-path'].startswith('/') and '\0' not in row['image-path']
-                and type(row.get('system-entities')) is list and row['system-entities'], 'image-inventory-schema')
-    return dict(detached=value['images'] == [], receipt_sha256=retained_digest(receipt),
-                output_sha256=receipt['output_sha256'], started_ns=receipt['started_ns'], finished_ns=receipt['finished_ns'],
-                request_sha256=retained_digest(request), boot_id=request['cooperation']['boot_id'])
+        require(type(row) is dict and type(row.get('image-path')) is str and row['image-path'].startswith('/') and '\0' not in row['image-path'] and type(row.get('system-entities')) is list and row['system-entities'], 'image-inventory-schema')
+    return dict(detached=value['images'] == [], receipt_sha256=retained_digest(receipt), output_sha256=receipt['output_sha256'], started_ns=receipt['started_ns'], finished_ns=receipt['finished_ns'], request_sha256=retained_digest(request), boot_id=request['cooperation']['boot_id'])
 
 
 def acquire_attachments(retention, request):
@@ -1448,15 +1349,11 @@ def authorization_data(data, expected_sha256):
 def validate_authorization(data, expected_sha256, expected_publisher):
     value = authorization_data(data, expected_sha256)
     if type(value) is dict and value.get('kind') == 'post-upgrade-observation':
-        require(has_fields(value, {'schema','kind','operation','nonce','home','cooperation','roots',
-                'session','upgrade','lineage','removal'}) and type(value['schema']) is int and value['schema'] == 3,
-                'post-upgrade-authority')
+        require(has_fields(value, {'schema','kind','operation','nonce','home','cooperation','roots', 'session','upgrade','lineage','removal'}) and type(value['schema']) is int and value['schema'] == 3, 'post-upgrade-authority')
         validate_cooperation(value['cooperation'])
         upgrade_session(value['session'], expected_publisher)
         return value
-    require(has_fields(value, {'schema','artifact','archive','home','runtime','roles',
-            'publisher','inventory','last_installed','executable_history','store_history','store_runtime','cooperation'}),
-            'authorization-schema')
+    require(has_fields(value, {'schema','artifact','archive','home','runtime','roles', 'publisher','inventory','last_installed','executable_history','store_history','store_runtime','cooperation'}), 'authorization-schema')
     require(type(value['schema']) is int and value['schema'] == 1, 'authorization-schema')
     validate_release(value, expected_publisher)
     validate_cooperation(value['cooperation'])
@@ -1464,13 +1361,11 @@ def validate_authorization(data, expected_sha256, expected_publisher):
 
 
 def validate_release(value, expected_publisher):
-    require(value['publisher'] == expected_publisher and expected_publisher == PUBLISHER_TEAM,
-            'independent-publisher-mismatch')
+    require(value['publisher'] == expected_publisher and expected_publisher == PUBLISHER_TEAM, 'independent-publisher-mismatch')
     require(value['roles'] == RESOURCE_ROLES and value['runtime'] == RUNTIME_CONTRACT, 'authorization-contract')
     runtime = value['store_runtime']
     validate_store_runtime(runtime, GIT_CONTRACT, 'authorization-store-runtime')
-    require(has_fields(value['artifact'], {'id','descriptor_sha256',
-            'observer_sha256','native_sha256','compatibility_sha256'}), 'artifact-schema')
+    require(has_fields(value['artifact'], {'id','descriptor_sha256', 'observer_sha256','native_sha256','compatibility_sha256'}), 'artifact-schema')
     for item in value['artifact'].values(): identifier(item, 64)
     require(runtime['descriptor_sha256'] == value['artifact']['descriptor_sha256'], 'authorization-store-descriptor')
     require(has_fields(value['archive'], {'path','sha256'}), 'archive-schema')
@@ -1479,17 +1374,11 @@ def validate_release(value, expected_publisher):
 
 
 def validate_cooperation(cooperation):
-    require(has_fields(cooperation, {'scope','users','confirmed_ns','boot_id'})
-            and cooperation['scope'] in ('single-user-controlled','all-possible-users-cooperative')
-            and type(cooperation['users']) is list and os.getuid() in cooperation['users']
-            and all(type(uid) is int and uid >= 0 for uid in cooperation['users'])
-            and type(cooperation['confirmed_ns']) is int
-            and type(cooperation['boot_id']) is str and cooperation['boot_id'], 'shared-app-cooperation')
+    require(has_fields(cooperation, {'scope','users','confirmed_ns','boot_id'}) and cooperation['scope'] in ('single-user-controlled','all-possible-users-cooperative') and type(cooperation['users']) is list and os.getuid() in cooperation['users'] and all(type(uid) is int and uid >= 0 for uid in cooperation['users'])
+            and type(cooperation['confirmed_ns']) is int and type(cooperation['boot_id']) is str and cooperation['boot_id'], 'shared-app-cooperation')
 
 
-FIXED_SIGNERS = {'.': 'com.alvinhhh.stallionfs',
-                 'Contents/Extensions/StallionFS.appex': 'com.alvinhhh.stallionfs.module',
-                 RESOURCE_ROLES['native']: 'com.alvinhhh.stallionfs.maintenance'}
+FIXED_SIGNERS = {'.': 'com.alvinhhh.stallionfs','Contents/Extensions/StallionFS.appex': 'com.alvinhhh.stallionfs.module', RESOURCE_ROLES['native']: 'com.alvinhhh.stallionfs.maintenance'}
 
 
 def team_requirement(publisher):
@@ -1497,35 +1386,22 @@ def team_requirement(publisher):
 
 
 def publisher_requirement(identifier_value, publisher):
-    require(re.fullmatch(r'[A-Za-z0-9.-]{1,255}', identifier_value) and re.fullmatch(r'[A-Z0-9]{10}',publisher),
-            'publisher-identity')
-    return ('anchor apple generic and identifier "'+identifier_value
-            +'" and certificate leaf[subject.OU] = "'+publisher+'"')
+    require(re.fullmatch(r'[A-Za-z0-9.-]{1,255}', identifier_value) and re.fullmatch(r'[A-Z0-9]{10}',publisher), 'publisher-identity')
+    return ('anchor apple generic and identifier "'+identifier_value +'" and certificate leaf[subject.OU] = "'+publisher+'"')
 
 
 def native_activity(native, completion, request, *, leaf_path, collector_pid):
-    require(type(completion) is dict and all(completion.get(key) is True for key in
-            ('complete', 'reaped', 'streams_eof', 'output_durable', 'output_readback',
-             'directory_bound', 'output_bound', 'cleanup_complete'))
-            and completion.get('returncode') == 0 and completion.get('outcome') == 'success'
-            and completion.get('io_error') is False and completion.get('close_errors') is False,
-            'native-completion-unresolved')
-    require(type(native) is dict and type(native.get('schema')) is int and native.get('schema') == 1 and native.get('scope') == 'global-kernel-snapshot'
-            and native.get('complete') is True and native.get('uncertainties') == []
-            and type(native.get('boot_id')) is str and native['boot_id'], 'native-incomplete')
+    require(type(completion) is dict and all(completion.get(key) is True for key in ('complete', 'reaped', 'streams_eof', 'output_durable', 'output_readback', 'directory_bound', 'output_bound', 'cleanup_complete')) and completion.get('returncode') == 0 and completion.get('outcome') == 'success'
+            and completion.get('io_error') is False and completion.get('close_errors') is False, 'native-completion-unresolved')
+    require(type(native) is dict and type(native.get('schema')) is int and native.get('schema') == 1 and native.get('scope') == 'global-kernel-snapshot' and native.get('complete') is True and native.get('uncertainties') == [] and type(native.get('boot_id')) is str and native['boot_id'], 'native-incomplete')
     require(native['boot_id'] == request['cooperation']['boot_id'], 'cooperation-reconfirmation-after-reboot-required')
-    require(native['started_ns'] >= request['acquisition']['acquired_ns']
-            and native['finished_ns'] >= native['started_ns'], 'native-stale-observation')
+    require(native['started_ns'] >= request['acquisition']['acquired_ns'] and native['finished_ns'] >= native['started_ns'], 'native-stale-observation')
     for key in ('mounts','processes','sessions'): require(type(native.get(key)) is list, 'native-schema')
-    known = {os.getpid(): sys.executable, collector_pid: str(leaf_path),
-             completion.get('worker_pid'): str(leaf_path)}
+    known = {os.getpid(): sys.executable, collector_pid: str(leaf_path), completion.get('worker_pid'): str(leaf_path)}
     processes = native['processes']; by_pid = {}
     require(bool(processes), 'native-process-enumeration-empty')
     for row in processes:
-        require(type(row) is dict and all(type(row.get(key)) is int for key in
-                ('pid', 'ppid', 'uid', 'start_sec', 'start_usec')) and row['pid'] not in by_pid
-                and row.get('stable') is True and 0 <= row['start_usec'] < 1000000
-                and (row.get('path') is None or type(row.get('path')) is str), 'native-process-identity')
+        require(type(row) is dict and all(type(row.get(key)) is int for key in ('pid', 'ppid', 'uid', 'start_sec', 'start_usec')) and row['pid'] not in by_pid and row.get('stable') is True and 0 <= row['start_usec'] < 1000000 and (row.get('path') is None or type(row.get('path')) is str), 'native-process-identity')
         by_pid[row['pid']] = row
     helpers = []; unknown = []
     for row in processes:
@@ -1554,9 +1430,7 @@ def native_activity(native, completion, request, *, leaf_path, collector_pid):
             unknown.append(dict(uncovered_session=row))
         elif uid != os.getuid() and request['cooperation']['scope'] != 'all-possible-users-cooperative':
             unknown.append(dict(other_session=row))
-    return dict(cooperative_downtime=True, mounts=mounts, helpers=helpers, descendants=descendants,
-                uncertainties=unknown, boot_id=native['boot_id'], native_sha256=digest(native),
-                completion_sha256=digest(completion), observed_ns=native['finished_ns'], scope=request['cooperation']['scope'])
+    return dict(cooperative_downtime=True, mounts=mounts, helpers=helpers, descendants=descendants, uncertainties=unknown, boot_id=native['boot_id'], native_sha256=digest(native), completion_sha256=digest(completion), observed_ns=native['finished_ns'], scope=request['cooperation']['scope'])
 
 
 def software_plan(authorization, activity, app_state, *, request_retained, leaf_available, installed_id=None):
@@ -1568,19 +1442,13 @@ def software_plan(authorization, activity, app_state, *, request_retained, leaf_
     if authorization.get('last_installed') != artifact['id']: blockers.append('last-installed-artifact-unknown-or-different')
     if authorization.get('executable_history') != [artifact['id']]: blockers.append('newer-or-unknown-executable-history')
     if not leaf_available: blockers.append('recover-leaf-from-statically-admitted-exact-archive')
-    if (type(activity) is not dict or activity.get('cooperative_downtime') is not True
-            or any(activity.get(k) != [] for k in ACTIVITY_LISTS)):
+    if (type(activity) is not dict or activity.get('cooperative_downtime') is not True or any(activity.get(k) != [] for k in ACTIVITY_LISTS)):
         blockers.append('fresh-native-downtime-required')
     history = authorization.get('store_history')
     store_blockers = [] if history == {'runtime': artifact['id'], 'mutation': 'known-same-artifact'} else ['unknown-or-mixed-store-history']
     if not request_retained: store_blockers.append('original-root-request-unavailable-preserve-scope')
-    return dict(schema=1, app_state=app_state, software_only_eligible=not blockers, software_blockers=blockers,
-        next_action=('verify-installed-exact-then-observe' if app_state == 'intact-exact' else
-                     'finder-restore-exact-artifact-at-fixed-path') if not blockers else 'stop-preserve-all',
-        store_access_eligible=False, store_blockers=store_blockers,
-        pending_requests='retain-exact-runtime-binding-until-separate-qualified-recovery',
-        command_link='inspect-separately-after-static-app-admission', enablement='verify-separately-before-store-use',
-        qualification='installed-fixed-path-interruption-restart-and-persistence-trials-required')
+    return dict(schema=1, app_state=app_state, software_only_eligible=not blockers, software_blockers=blockers, next_action=('verify-installed-exact-then-observe' if app_state == 'intact-exact' else 'finder-restore-exact-artifact-at-fixed-path') if not blockers else 'stop-preserve-all', store_access_eligible=False, store_blockers=store_blockers,
+        pending_requests='retain-exact-runtime-binding-until-separate-qualified-recovery', command_link='inspect-separately-after-static-app-admission', enablement='verify-separately-before-store-use', qualification='installed-fixed-path-interruption-restart-and-persistence-trials-required')
 
 
 def installed_anchor(path, current):
@@ -1594,10 +1462,8 @@ def _applications_anchor(info):
     except (ImportError, KeyError, OSError):
         raise Refusal('physical-directory-admin-group') from None
     group = getattr(admin, 'gr_gid', None)
-    require(getattr(admin, 'gr_name', None) == 'admin' and type(group) is int
-            and 0 <= group < 2**32, 'physical-directory-admin-group')
-    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_gid == group
-            and stat.S_IMODE(info.st_mode) in (0o755, 0o775), 'physical-directory-owner-mode')
+    require(getattr(admin, 'gr_name', None) == 'admin' and type(group) is int and 0 <= group < 2**32, 'physical-directory-admin-group')
+    require(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and info.st_gid == group and stat.S_IMODE(info.st_mode) in (0o755, 0o775), 'physical-directory-owner-mode')
 
 
 def physical_directory(path):
@@ -1629,14 +1495,11 @@ def app_inventory(app):
                 row = dict(path=relative, mode=oct(stat.S_IMODE(info.st_mode)))
                 if stat.S_ISLNK(info.st_mode):
                     link = os.readlink(name, dir_fd=fd)
-                    require(link and not link.startswith('/') and '\\' not in link and '\0' not in link,
-                            'app-link-target', relative)
+                    require(link and not link.startswith('/') and '\\' not in link and '\0' not in link, 'app-link-target', relative)
                     row.update(type='symlink', size=len(os.fsencode(link)), link=link)
                 else:
-                    require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1,
-                            'app-member-type', relative)
-                    child = os.open(name, READ_FLAGS
-                                    | (os.O_DIRECTORY if stat.S_ISDIR(info.st_mode) else 0), dir_fd=fd)
+                    require(stat.S_ISDIR(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink == 1, 'app-member-type', relative)
+                    child = os.open(name, READ_FLAGS | (os.O_DIRECTORY if stat.S_ISDIR(info.st_mode) else 0), dir_fd=fd)
                     with owned_descriptors({relative: child}):
                         require(stamp(os.fstat(child)) == stamp(info), 'app-member-binding', relative)
                         empty_acl(child)
@@ -1684,15 +1547,12 @@ def acquire_native(retention, leaf, authorization, request):
     expected = authorization['artifact']['native_sha256']
     data = retained_read(leaf, 8*1024*1024, private=True)
     require(sha256(data) == expected, 'external-leaf-digest')
-    static_signature(leaf, publisher_requirement(FIXED_SIGNERS[RESOURCE_ROLES['native']], authorization['publisher']),
-                     retention, 'external-leaf-signature')
+    static_signature(leaf, publisher_requirement(FIXED_SIGNERS[RESOURCE_ROLES['native']], authorization['publisher']), retention, 'external-leaf-signature')
     require(retained_read(leaf, len(data), private=True) == data, 'external-leaf-changed')
     retention.check()
     os.mkdir('native', 0o700, dir_fd=retention.fd)
     directory = retention.path/'native'
-    process = subprocess.Popen([str(leaf),'retain',str(directory)], stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True,
-        env={'PATH':'/usr/bin:/bin','LANG':'C'})
+    process = subprocess.Popen([str(leaf),'retain',str(directory)], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, env={'PATH':'/usr/bin:/bin','LANG':'C'})
     try:
         status = process.wait(timeout=10)
     except subprocess.TimeoutExpired:
@@ -1704,8 +1564,7 @@ def acquire_native(retention, leaf, authorization, request):
     completion = private_json(receipt, 32768)
     try:
         native_bytes = retained_read(directory/'native.json', NATIVE_LIMIT, private=True)
-        require(completion.get('output_bytes') == len(native_bytes)
-                and completion.get('output_sha256') == sha256(native_bytes), 'native-retained-output-binding')
+        require(completion.get('output_bytes') == len(native_bytes) and completion.get('output_sha256') == sha256(native_bytes), 'native-retained-output-binding')
         native = load_json(native_bytes)
         require(status == 0, 'native-controller-refused')
         require(sha256(retained_read(leaf,len(data),private=True)) == expected, 'external-leaf-changed')
@@ -1721,19 +1580,12 @@ def validate_upgrade_authorization(data, expected_sha256, expected_publisher):
 
 
 def upgrade_session(value, expected_publisher):
-    require(has_fields(value, {'schema', 'kind', 'old', 'candidate',
-            'controller', 'runtime_artifact_id', 'home', 'cooperation', 'history'}) and type(value['schema']) is int
-            and value['schema'] == 2 and value['kind'] == 'upgrade-session', 'upgrade-authorization-schema')
+    require(has_fields(value, {'schema', 'kind', 'old', 'candidate', 'controller', 'runtime_artifact_id', 'home', 'cooperation', 'history'}) and type(value['schema']) is int and value['schema'] == 2 and value['kind'] == 'upgrade-session', 'upgrade-authorization-schema')
     require(type(value['home']) is str and os.path.isabs(value['home']), 'upgrade-home')
     for role in ('old', 'candidate'):
         release = value[role]
-        fields = {'schema', 'kind', 'publisher', 'artifact',
-            'archive', 'inventory', 'roles', 'runtime', 'store_runtime', 'build',
-            'public_upgrade_support', 'signing_roles'}
-        require(type(release) is dict and (set(release) == fields
-            or role == 'old' and set(release) == fields - {'build'}) and type(release['schema']) is int
-            and release['schema'] == 1 and release['kind'] == 'final-maintenance-artifact-bindings',
-            'upgrade-release-schema')
+        fields = {'schema', 'kind', 'publisher', 'artifact', 'archive', 'inventory', 'roles', 'runtime', 'store_runtime', 'build', 'public_upgrade_support', 'signing_roles'}
+        require(type(release) is dict and (set(release) == fields or role == 'old' and set(release) == fields - {'build'}) and type(release['schema']) is int and release['schema'] == 1 and release['kind'] == 'final-maintenance-artifact-bindings', 'upgrade-release-schema')
         if 'build' in release:
             compatibility_build(release['build'])
             require(release['build']['bundle_id'] == 'com.alvinhhh.stallionfs', 'upgrade-bundle-id')
@@ -1741,22 +1593,16 @@ def upgrade_session(value, expected_publisher):
         validate_cooperation(value['cooperation'])
         require(release['artifact']['id'] == digest(release['inventory']), 'upgrade-artifact-inventory')
         if 'build' in release:
-            require(release['build']['source_build_id'] == release['store_runtime']['source_build_id'],
-                    'upgrade-source-build')
-        require(type(release['archive']['path']) is str and os.path.isabs(release['archive']['path']),
-                'upgrade-archive-path')
+            require(release['build']['source_build_id'] == release['store_runtime']['source_build_id'], 'upgrade-source-build')
+        require(type(release['archive']['path']) is str and os.path.isabs(release['archive']['path']), 'upgrade-archive-path')
         require(type(release['signing_roles']) is list and bool(release['signing_roles']), 'upgrade-signing-roles')
         require(type(release['public_upgrade_support']) is list, 'upgrade-support')
     old, candidate = value['old']['artifact'], value['candidate']['artifact']
     require(old['id'] != candidate['id'], 'upgrade-identical-artifacts')
     require(value['runtime_artifact_id'] in (old['id'], candidate['id']), 'upgrade-runtime-artifact')
-    require(value['controller'] == {'artifact_id': candidate['id'],
-            'observer_sha256': candidate['observer_sha256']}, 'upgrade-controller')
+    require(value['controller'] == {'artifact_id': candidate['id'], 'observer_sha256': candidate['observer_sha256']}, 'upgrade-controller')
     history = value['history']
-    require(has_fields(history, {'request_sha256', 'previous_step_sha256', 'last_installed',
-            'candidate_access', 'continuous_downtime'}) and history['candidate_access'] in ('none', 'possible', 'unknown')
-            and type(history['continuous_downtime']) is bool
-            and history['last_installed'] in (None, old['id'], candidate['id']), 'upgrade-history')
+    require(has_fields(history, {'request_sha256', 'previous_step_sha256', 'last_installed', 'candidate_access', 'continuous_downtime'}) and history['candidate_access'] in ('none', 'possible', 'unknown') and type(history['continuous_downtime']) is bool and history['last_installed'] in (None, old['id'], candidate['id']), 'upgrade-history')
     for key in ('request_sha256', 'previous_step_sha256'):
         if history[key] is not None: identifier(history[key], 64)
     return value
@@ -1765,10 +1611,7 @@ def upgrade_session(value, expected_publisher):
 def upgrade_authority(session, role):
     release = session[role]
     keys = ('artifact', 'archive', 'inventory', 'roles', 'runtime', 'publisher', 'store_runtime')
-    return dict({key: release[key] for key in keys}, schema=1, home=session['home'],
-        cooperation=session['cooperation'], last_installed=release['artifact']['id'],
-        executable_history=[release['artifact']['id']],
-        store_history={'runtime': release['artifact']['id'], 'mutation': 'known-same-artifact'})
+    return dict({key: release[key] for key in keys}, schema=1, home=session['home'], cooperation=session['cooperation'], last_installed=release['artifact']['id'], executable_history=[release['artifact']['id']], store_history={'runtime': release['artifact']['id'], 'mutation': 'known-same-artifact'})
 
 
 def upgrade_binding(session):
@@ -1777,9 +1620,7 @@ def upgrade_binding(session):
 
 def upgrade_request(explicit, session):
     request = original_request('reinstall', explicit, upgrade_authority(session, 'old'))
-    request.update(operation='upgrade', candidate=session['candidate']['artifact'],
-                   archives={role: session[role]['archive'] for role in ('old', 'candidate')},
-                   authority=upgrade_binding(session))
+    request.update(operation='upgrade', candidate=session['candidate']['artifact'], archives={role: session[role]['archive'] for role in ('old', 'candidate')}, authority=upgrade_binding(session))
     return request
 
 
@@ -1788,8 +1629,7 @@ def output_scope(retention, request, candidate=None, *, paired=None):
     def normalized(path):
         path = os.fspath(path)
         if path.startswith('~/'): path = request['acquisition']['home']+path[1:]
-        parts = tuple(unicodedata.normalize('NFC', p).casefold()
-                      for p in Path(os.path.abspath(path)).parts)
+        parts = tuple(unicodedata.normalize('NFC', p).casefold() for p in Path(os.path.abspath(path)).parts)
         return ('/', *parts[4:]) if parts[:4] == ('/', 'system', 'volumes', 'data') else parts
     def overlap(a, b): return a[:len(b)] == b or b[:len(a)] == a
     stores = [row['literal'] for row in request['roots']]
@@ -1801,11 +1641,9 @@ def output_scope(retention, request, candidate=None, *, paired=None):
     output = normalized(retention.path)
     require(all(not overlap(output, normalized(p)) for p in [*stores, *artifacts]), 'retention-overlaps-app-or-store')
     if upgrading or paired:
-        require(all(not overlap(normalized(a), normalized(s)) for a in artifacts for s in stores),
-                'upgrade-artifact-overlaps-store')
+        require(all(not overlap(normalized(a), normalized(s)) for a in artifacts for s in stores), 'upgrade-artifact-overlaps-store')
     if upgrading:
-        require(all(not overlap(normalized(archive), normalized(app))
-                    for archive in artifacts[2:] for app in artifacts[:2]), 'upgrade-archive-must-be-external')
+        require(all(not overlap(normalized(archive), normalized(app)) for archive in artifacts[2:] for app in artifacts[:2]), 'upgrade-archive-must-be-external')
     def held_scope(directory):
         return directory.identity, [fd_identity(fd) for fd in directory.access.fds.values()]
 
@@ -1829,8 +1667,7 @@ def output_scope(retention, request, candidate=None, *, paired=None):
         if upgrading or paired: scopes[literal] = scope
         require(disjoint(output_ids, scope), 'retention-physical-overlap-app-or-store', path)
     if upgrading or paired:
-        require(all(disjoint(scopes[a], scopes[s]) for a in artifacts for s in stores),
-                'upgrade-artifact-physical-overlap-store')
+        require(all(disjoint(scopes[a], scopes[s]) for a in artifacts for s in stores), 'upgrade-artifact-physical-overlap-store')
     if paired:
         for key in ('upgrade', 'removal'):
             pins = paired[key]
@@ -1838,8 +1675,7 @@ def output_scope(retention, request, candidate=None, *, paired=None):
             path = pins['path']
             require(not overlap(output, normalized(path)), 'retention-overlaps-history', path)
             with contextlib.closing(Retention(path)) as prior:
-                require(valid_identity(pins['identity']) and prior.identity == pins['identity'],
-                        'post-upgrade-pin', path)
+                require(valid_identity(pins['identity']) and prior.identity == pins['identity'], 'post-upgrade-pin', path)
                 require(disjoint(output_ids, held_scope(prior)), 'retention-overlaps-history', path)
 
 
@@ -1866,10 +1702,8 @@ def admit_upgrade_app(path, release, retention, label, *, allow_legacy_build=Fal
         require(app == Path(APP) and release.get('schema') == 1 and 'kind' not in release, 'installed-authority')
     before = app_inventory(app)
     require(before == release['inventory'], 'upgrade-app-inventory', app)
-    expected = {name: '='+publisher_requirement(identity, release['publisher'])
-                for name, identity in FIXED_SIGNERS.items()}
-    magic = {bytes.fromhex(value) for value in
-             ('cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
+    expected = {name: '='+publisher_requirement(identity, release['publisher']) for name, identity in FIXED_SIGNERS.items()}
+    magic = {bytes.fromhex(value) for value in ('cffaedfe', 'cefaedfe', 'feedfacf', 'feedface', 'cafebabe', 'bebafeca', 'cafebabf', 'bfbafeca')}
     generic = '='+team_requirement(release['publisher'])
     for row in before:
         if row['type'] == 'file':
@@ -1879,9 +1713,7 @@ def admit_upgrade_app(path, release, retention, label, *, allow_legacy_build=Fal
                 expected.setdefault(row['path'], generic)
     if not same_artifact:
         supplied = release['signing_roles']
-        require(all(has_fields(row, {'path', 'requirement'}) for row in supplied)
-                and len(supplied) == len(expected)
-                and {row['path']: row['requirement'] for row in supplied} == expected, 'upgrade-signing-roles')
+        require(all(has_fields(row, {'path', 'requirement'}) for row in supplied) and len(supplied) == len(expected) and {row['path']: row['requirement'] for row in supplied} == expected, 'upgrade-signing-roles')
     for index, (name, requirement) in enumerate(sorted(expected.items())):
         static_signature(app/name, requirement[1:], retention, label+'-signature-'+str(index))
     artifact = release['artifact']
@@ -1893,18 +1725,12 @@ def admit_upgrade_app(path, release, retention, label, *, allow_legacy_build=Fal
         info = plistlib.loads(read_app_member(app, 'Contents/Info.plist'))
     except plistlib.InvalidFileException as error:
         raise Refusal('upgrade-app-build') from error
-    build = dict(bundle_id=info['CFBundleIdentifier'], bundle_version=info['CFBundleVersion'],
-                 package_version=metadata['package_version'], source_build_id=metadata['source_build_id'])
+    build = dict(bundle_id=info['CFBundleIdentifier'], bundle_version=info['CFBundleVersion'], package_version=metadata['package_version'], source_build_id=metadata['source_build_id'])
     compatibility_build(build)
-    require(build['bundle_id'] == 'com.alvinhhh.stallionfs'
-            and metadata['bundle_version'] == build['bundle_version']
-            and build['source_build_id'] == release['store_runtime']['source_build_id'], 'upgrade-app-build')
+    require(build['bundle_id'] == 'com.alvinhhh.stallionfs' and metadata['bundle_version'] == build['bundle_version'] and build['source_build_id'] == release['store_runtime']['source_build_id'], 'upgrade-app-build')
     require(build == release.get('build') or (allow_legacy_build or same_artifact) and 'build' not in release, 'upgrade-app-build')
     store_runtime = release['store_runtime']
-    require(metadata.get('schema') == 2 and metadata.get('git') == {key: store_runtime[key]
-            for key in set(GIT_CONTRACT) | {'input_inventory_sha256', 'payload_entries', 'payload_sha256'}}
-            and sha256(read_app_member(app, 'Contents/Resources/Runtime/Git/bin/git', 128*1024*1024))
-                == store_runtime['executable_sha256'], 'upgrade-app-store-runtime')
+    require(metadata.get('schema') == 2 and metadata.get('git') == {key: store_runtime[key] for key in set(GIT_CONTRACT) | {'input_inventory_sha256', 'payload_entries', 'payload_sha256'}} and sha256(read_app_member(app, 'Contents/Resources/Runtime/Git/bin/git', 128*1024*1024)) == store_runtime['executable_sha256'], 'upgrade-app-store-runtime')
     observer = role('observer', OBSERVER_LIMIT)
     data = role('compatibility', RESOURCE_LIMIT)
     compatibility = validate_compatibility(data, observer, build)
@@ -1919,10 +1745,7 @@ def upgrade_pair(session, data, observer):
     candidate, old = session['candidate'], session['old']
     value = validate_compatibility(data, observer, candidate['build'])
     require(value['schema'] == 2, 'upgrade-exact-pair-schema-required')
-    requested = dict(predecessor_artifact_id=old['artifact']['id'],
-        predecessor_descriptor_sha256=old['artifact']['descriptor_sha256'],
-        candidate_build=candidate['build'], runtime_contract=RUNTIME_CONTRACT,
-        parser_contract=PARSER_CONTRACT, observer_sha256=candidate['artifact']['observer_sha256'])
+    requested = dict(predecessor_artifact_id=old['artifact']['id'], predecessor_descriptor_sha256=old['artifact']['descriptor_sha256'], candidate_build=candidate['build'], runtime_contract=RUNTIME_CONTRACT, parser_contract=PARSER_CONTRACT, observer_sha256=candidate['artifact']['observer_sha256'])
     compatible_predecessor(data, observer, candidate['build'], requested)
 
 
@@ -1943,7 +1766,7 @@ def retained_digest(value):
     return sha256(json_bytes(value))
 
 
-UPGRADE_PHASES = ('prepare', 'publish', 'verify', 'resume', 'rollback')
+UPGRADE_PHASES = ('prepare','publish','verify','resume','rollback')
 PREPARED = 'prepared-request-publication'
 PUBLISH = 'finder-preserve-predecessor-and-install-exact-candidate'
 KEEP_OLD = 'keep-exact-predecessor'
@@ -1962,8 +1785,7 @@ def valid_step(row):
     phase, access, installed = row['phase'], row['candidate_access'], row['installed_state']
     manual = {'prepare': PREPARED, 'publish': PUBLISH, 'rollback': KEEP_OLD}
     if phase in manual:
-        return (installed == 'old' and access == ('possible' if phase == 'publish' else 'none')
-                and row['next_action'] == manual[phase])
+        return (installed == 'old' and access == ('possible' if phase == 'publish' else 'none') and row['next_action'] == manual[phase])
     allowed = installed == 'candidate' and access != 'none' or installed == 'old' and phase == 'resume'
     return allowed and row['next_action'] == repair_action(installed, access)
 
@@ -1975,14 +1797,8 @@ def upgrade_steps(retention, request):
     for index, name in enumerate(names):
         require(name == 'step-%04d.json' % index, 'upgrade-step-sequence')
         row = private_json(retention.path/name, 65536)
-        require(has_fields(row, {'schema', 'request_sha256', 'previous_sha256',
-                'phase', 'candidate_access', 'installed_state', 'attempt', 'next_action', 'baseline_sha256'})
-                and type(row['schema']) is int and row['schema'] == 1
-                and row['request_sha256'] == binding and row['previous_sha256'] == previous
-                and row['phase'] in UPGRADE_PHASES
-                and row['candidate_access'] in ('none', 'possible', 'unknown')
-                and type(row['attempt']) is str and re.fullmatch(r'attempt-[0-9a-f]{32}', row['attempt']),
-                'upgrade-step-binding')
+        require(has_fields(row, {'schema', 'request_sha256', 'previous_sha256', 'phase', 'candidate_access', 'installed_state', 'attempt', 'next_action', 'baseline_sha256'}) and type(row['schema']) is int and row['schema'] == 1 and row['request_sha256'] == binding and row['previous_sha256'] == previous and row['phase'] in UPGRADE_PHASES
+                and row['candidate_access'] in ('none', 'possible', 'unknown') and type(row['attempt']) is str and re.fullmatch(r'attempt-[0-9a-f]{32}', row['attempt']), 'upgrade-step-binding')
         require((index == 0) == (row['phase'] == 'prepare'), 'upgrade-missing-prepare')
         require(valid_step(row), 'upgrade-step-binding')
         identifier(row['baseline_sha256'], 64)
@@ -2001,8 +1817,7 @@ def upgrade_unclosed_attempts(retention, steps):
     for name in names:
         require(re.fullmatch(r'attempt-[0-9a-f]{32}', name), 'upgrade-attempt-name')
         info = os.stat(name, dir_fd=retention.fd, follow_symlinks=False)
-        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
-                and stat.S_IMODE(info.st_mode) == 0o700, 'upgrade-attempt-binding')
+        require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid() and stat.S_IMODE(info.st_mode) == 0o700, 'upgrade-attempt-binding')
     return sorted(names - set(referenced))
 
 
@@ -2011,16 +1826,13 @@ def completed_stages(row):
 
 
 def upgrade_root_coverage(report, request, baseline=None):
-    require(report.get('request_binding') == retained_digest(request) and complete_roots(report, request['roots'])
-            and report.get('cleanup_complete') is True
-            and len(report.get('roots', [])) == len(request['roots']), 'upgrade-root-coverage')
+    require(report.get('request_binding') == retained_digest(request) and complete_roots(report, request['roots']) and report.get('cleanup_complete') is True and len(report.get('roots', [])) == len(request['roots']), 'upgrade-root-coverage')
     require(same_context(report, request, REPORT_CONTEXT), 'upgrade-report-context')
     for index, (item, row) in enumerate(zip(request['roots'], report['roots'])):
         require(complete_root(row, item), 'upgrade-root-blocked')
         if baseline is not None:
             old = baseline['roots'][index]
-            require(row.get('physical_identity') == old.get('physical_identity')
-                    and row.get('status') == old.get('status'), 'upgrade-root-identity-changed')
+            require(row.get('physical_identity') == old.get('physical_identity') and row.get('status') == old.get('status'), 'upgrade-root-identity-changed')
             require(completed_stages(row) == completed_stages(old), 'upgrade-stage-set-changed')
 
 
@@ -2028,11 +1840,9 @@ def upgrade_recovery(session, installed, steps, *, runtime_available, unclosed_a
     history = session['history']
     last, access = history['last_installed'], history['candidate_access']
     exposure = 'unknown'
-    if (access == 'none' and history['continuous_downtime'] is True
-            and last == session['old']['artifact']['id'] and original_window):
+    if (access == 'none' and history['continuous_downtime'] is True and last == session['old']['artifact']['id'] and original_window):
         exposure = 'none'
-    if (any(row['candidate_access'] != 'none' for row in steps) or installed == 'candidate'
-            or last == session['candidate']['artifact']['id']):
+    if (any(row['candidate_access'] != 'none' for row in steps) or installed == 'candidate' or last == session['candidate']['artifact']['id']):
         exposure = 'possible'
     if unclosed_attempts or last is None or access == 'unknown':
         exposure = 'unknown'
@@ -2087,9 +1897,7 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
     output_scope(retention, current, candidate_path)
     if phase == 'prepare':
         begin_output(retention)
-        require(history == dict(request_sha256=None, previous_step_sha256=None,
-            last_installed=old['artifact']['id'], candidate_access='none', continuous_downtime=True),
-            'upgrade-prepare-history')
+        require(history == dict(request_sha256=None, previous_step_sha256=None, last_installed=old['artifact']['id'], candidate_access='none', continuous_downtime=True), 'upgrade-prepare-history')
         request = current
         retention.write_json('request.json', request)
         retention.write('authorization.json', raw)
@@ -2119,8 +1927,7 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
         check_observer(session['controller'], 'upgrade-external-controller-digest')
         for role in ('old', 'candidate'):
             archive = session[role]['archive']
-            require(sha256(retained_read(archive['path'], 512*1024*1024, private=True))
-                    == archive['sha256'], 'upgrade-archive-digest')
+            require(sha256(retained_read(archive['path'], 512*1024*1024, private=True)) == archive['sha256'], 'upgrade-archive-digest')
         data, observer, _ = admit_upgrade_app(candidate_path, candidate, attempt, 'candidate')
         upgrade_pair(session, data, observer)
         installed_errors = []
@@ -2167,38 +1974,28 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
         try:
             upgrade_root_coverage(report, request, baseline)
         except Refusal as error:
-            error.observations = {key: report.get(key) for key in
-                ('status', 'complete', 'declaration_complete', 'blockers', 'cleanup_complete')}
-            error.observations['roots'] = [{key: row.get(key) for key in
-                ('input', 'status', 'complete', 'physical_identity', 'blockers', 'omitted')}
-                for row in report.get('roots', [])]
+            error.observations = {key: report.get(key) for key in ('status', 'complete', 'declaration_complete', 'blockers', 'cleanup_complete')}
+            error.observations['roots'] = [{key: row.get(key) for key in ('input', 'status', 'complete', 'physical_identity', 'blockers', 'omitted')} for row in report.get('roots', [])]
             raise
-        same_window = (session['cooperation'] == request['cooperation']
-                       and history['continuous_downtime'] is True)
-        policy = upgrade_recovery(session, installed, steps, runtime_available=True,
-                                  unclosed_attempts=unclosed_attempts, original_window=same_window)
+        same_window = (session['cooperation'] == request['cooperation'] and history['continuous_downtime'] is True)
+        policy = upgrade_recovery(session, installed, steps, runtime_available=True, unclosed_attempts=unclosed_attempts, original_window=same_window)
         exposure = policy['candidate_access']
         action = policy['next_action']
         require(action != 'stop-preserve-all', 'upgrade-history-unresolved')
         if phase == 'prepare':
             action = PREPARED; exposure = 'none'
         elif predecessor and phase in ('verify', 'resume') and installed == 'candidate':
-            certain = (staged_publication(steps) and same_window and not unclosed_attempts
-                       and history['candidate_access'] == 'possible'
-                       and history['last_installed'] == candidate['artifact']['id'])
+            certain = (staged_publication(steps) and same_window and not unclosed_attempts and history['candidate_access'] == 'possible' and history['last_installed'] == candidate['artifact']['id'])
             if not certain:
                 require(phase == 'resume', 'upgrade-stage-history')
                 action, exposure = SOFTWARE_ONLY, 'unknown'
         elif phase in ('publish', 'rollback'):
-            require(installed == 'old' and exposure == 'none' and same_window
-                    and history['last_installed'] == old['artifact']['id'],
-                    'upgrade-predecessor-rollback-refused' if phase == 'rollback' else 'upgrade-publication-already-exposed-or-uncertain')
+            require(installed == 'old' and exposure == 'none' and same_window and history['last_installed'] == old['artifact']['id'], 'upgrade-predecessor-rollback-refused' if phase == 'rollback' else 'upgrade-publication-already-exposed-or-uncertain')
             if phase == 'publish':
                 action, exposure = PUBLISH, 'possible'
             else:
                 action = KEEP_OLD
-        elif predecessor and (not same_window or history['last_installed'] != old['artifact']['id']
-                              or history['candidate_access'] != exposure):
+        elif predecessor and (not same_window or history['last_installed'] != old['artifact']['id'] or history['candidate_access'] != exposure):
             action, exposure = REPAIR, 'unknown'
         final_errors = []
         final_state = upgrade_installed_state(session, final_errors)
@@ -2208,15 +2005,11 @@ def upgrade_acquisition(phase, explicit, candidate_path, session, retention, raw
             raise error
         require(app_inventory(candidate_path) == candidate['inventory'], 'upgrade-candidate-changed')
         if phase == 'prepare': retention.write_json('baseline.json', report)
-        step = dict(schema=1, request_sha256=binding,
-            previous_sha256=retained_digest(steps[-1]) if steps else binding, phase=phase,
-            candidate_access=exposure, installed_state=installed, attempt=attempt_name, next_action=action,
-            baseline_sha256=retained_digest(report if phase == 'prepare' else baseline))
+        step = dict(schema=1, request_sha256=binding, previous_sha256=retained_digest(steps[-1]) if steps else binding, phase=phase, candidate_access=exposure, installed_state=installed, attempt=attempt_name, next_action=action, baseline_sha256=retained_digest(report if phase == 'prepare' else baseline))
+        # Commit exposure before handoff.
         attempt.close()
         retention.write_json('step-%04d.json' % len(steps), step)
-        return dict(status='manual-step-ready', exit_code=0, request_sha256=binding, step_sha256=retained_digest(step),
-                    candidate_access=exposure, next_action=action, store_access_eligible=False,
-                    maintenance_clearance=False, retained=str(retention.path), cleanup_complete=True)
+        return dict(status='manual-step-ready', exit_code=0, request_sha256=binding, step_sha256=retained_digest(step), candidate_access=exposure, next_action=action, store_access_eligible=False, maintenance_clearance=False, retained=str(retention.path), cleanup_complete=True)
     except BaseException as error:
         primary = error
         raise
@@ -2264,9 +2057,7 @@ def acquisition(operation, explicit, authorization, retention, raw=None):
     release = session['candidate'] if session else authorization
     request = original_request(operation, explicit, release | authorization if session else release)
     if session:
-        require(operation == authorization['operation'] and request['roots'] == authorization['roots']
-                and session['home'] == authorization['home']
-                and session['runtime_artifact_id'] == release['artifact']['id'], 'post-upgrade-authority')
+        require(operation == authorization['operation'] and request['roots'] == authorization['roots'] and session['home'] == authorization['home'] and session['runtime_artifact_id'] == release['artifact']['id'], 'post-upgrade-authority')
         request['nonce'] = identifier(authorization['nonce'], 32)
     output_scope(retention, request, paired=authorization if session else None)
     begin_output(retention)
@@ -2278,15 +2069,13 @@ def acquisition(operation, explicit, authorization, retention, raw=None):
     runtime = actual_runtime(release['runtime'])
     before = app_inventory(APP)
     installed_id = digest(before)
-    require(before == release['inventory'] and installed_id == digest(release['inventory']),
-            'installed-inventory-mismatch')
+    require(before == release['inventory'] and installed_id == digest(release['inventory']), 'installed-inventory-mismatch')
     app = Path(APP)
     publisher = release['publisher']
     for name, identity in FIXED_SIGNERS.items():
         label = 'app-signature' if name == '.' else 'role-'+str(len(os.listdir(retention.fd)))
         static_signature(app/name, publisher_requirement(identity, publisher), retention, label)
-    static_signature(app/'Contents/Resources/Runtime/CPython/bin/python3.13', team_requirement(publisher),
-                     retention, 'role-'+str(len(os.listdir(retention.fd))))
+    static_signature(app/'Contents/Resources/Runtime/CPython/bin/python3.13', team_requirement(publisher), retention, 'role-'+str(len(os.listdir(retention.fd))))
     for name in ('descriptor', 'observer', 'compatibility'):
         admitted_role(app, artifact, name, 'installed-role-digest')
     leaf_data = admitted_role(app, artifact, 'native', 'installed-role-digest')
@@ -2296,12 +2085,10 @@ def acquisition(operation, explicit, authorization, retention, raw=None):
     request['activity'] = activity = fresh_activity(retention, leaf_data, release, request)
     if session:
         with collection_validators(release, retention, request) as validators:
-            report = validators.load_history().observe(types.SimpleNamespace(**globals()), authorization,
-                                                      request, retention, validators)
+            report = validators.load_history().observe(types.SimpleNamespace(**globals()), authorization, request, retention, validators)
         require(app_inventory(APP) == before, 'installed-app-changed-during-observation')
         return report
-    plan = software_plan(authorization, activity, 'intact-exact', request_retained=True,
-                         leaf_available=True, installed_id=installed_id)
+    plan = software_plan(authorization, activity, 'intact-exact', request_retained=True, leaf_available=True, installed_id=installed_id)
     if not _UNRESOLVED_TOOLS and plan.get('software_only_eligible') is True and plan['store_blockers'] == []:
         report = observe_same_artifact(request, authorization, retention)
     else:
@@ -2315,10 +2102,7 @@ def acquisition(operation, explicit, authorization, retention, raw=None):
     if blockers:
         report['blockers'].extend(dict(code=code) for code in blockers)
         report.update(status='blocked', exit_code=1)
-    report.update(acquired_runtime=runtime, original_request_sha256=sha256(
-        retained_read(retention.path/'request.json', LIMITS['output'], private=True)),
-        native_evidence='native/native.json', maintenance_clearance=False,
-        software_plan=plan)
+    report.update(acquired_runtime=runtime, original_request_sha256=sha256( retained_read(retention.path/'request.json', LIMITS['output'], private=True)), native_evidence='native/native.json', maintenance_clearance=False, software_plan=plan)
     require(app_inventory(APP) == before, 'installed-app-changed-during-observation')
     retention.write('observation.json', serialize(report))
     return report
@@ -2351,10 +2135,7 @@ def main(argv=None):
             result = upgrade_acquisition(args.phase,args.root,args.candidate_app,authority,retention,raw)
         else:
             report = acquisition(args.operation,args.root,authority,retention,raw)
-            result = dict(status=report['status'],exit_code=report['exit_code'],
-                      maintenance_clearance=False,retained=str(retention.path),
-                      cleanup_complete=report.get('cleanup_complete', True),
-                      cleanup_failures=report.get('cleanup_failures', []))
+            result = dict(status=report['status'],exit_code=report['exit_code'], maintenance_clearance=False,retained=str(retention.path), cleanup_complete=report.get('cleanup_complete', True), cleanup_failures=report.get('cleanup_failures', []))
     except (OSError,ValueError,KeyError,TypeError) as error:
         primary = error
         result = dict(status='blocked',exit_code=1,maintenance_clearance=False,error=diagnostic(error,'maintenance'))
@@ -2376,8 +2157,7 @@ def main(argv=None):
             except BaseException as error:
                 if not isinstance(error, (OSError, ValueError)) and not pending:
                     if primary is not None: error.primary_error = primary
-                    error.cleanup_failures = merge_cleanup(cleanup_log(error),
-                        result.get('cleanup_failures', []), cleanup_log(primary), cleanup_log(retention))
+                    error.cleanup_failures = merge_cleanup(cleanup_log(error), result.get('cleanup_failures', []), cleanup_log(primary), cleanup_log(retention))
                     raise
                 if primary is not None:
                     primary.cleanup_failures = merge_cleanup(cleanup_log(primary), cleanup_log(error))

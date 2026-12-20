@@ -149,19 +149,42 @@ derives its actual budget after population and records it in the import receipt.
 The seed must remain quiescent under its managed lock. Direct same-user changes
 to a seed, controls or payload are outside managed exclusion and may cause refusal.
 
-The default request records the policy name and the hashes of the importer
-header and implementation. Older requests may carry the previous implementation
-hash. Keep the original request with the receipt. The six limits alone cannot
-identify which revision derived them. A verified candidate can still be
-installed with its original writer proof. An unfinished request with the earlier
-default cannot start a replacement under the current policy. It remains
-available for inspection and, if eligible, explicit disposal.
+For new requests, the controller includes `input_contract` with value
+`scratch-v1` in the immutable specification. This applies to both derived and
+explicit budgets. The specification digest binds that requirement before
+import. Losing the scratch record after creation cannot turn the request into
+a historical one. Historical requests without `input_contract` can be read
+only under the older rules. Those controllers never wrote `scratch` or
+`input_cleanup` into their journals. Recovery refuses an unmarked request
+with either field, including one with explicit limits.
+
+The controller records scratch ownership before native writes. Its `scratch`
+record binds the input directory and repository device/inode pairs and an
+ordered creation prefix of `native-inventory`, `native-values`, `native-ranges`
+and `native-xattr-names`. These owner-only files live inside `input`, beside
+`repo`. An interruption between file creation and identity publication leaves
+unproved ownership and blocks removal. Missing identities, substituted entries
+or unexpected siblings also block the operation.
+
+After a verified import, `input_cleanup` durably authorizes each removal in
+order. The controller removes `native-xattr-names`, `native-ranges`,
+`native-values`, `native-inventory`, `repo`, then `input`. It records
+`complete` only after checking the final absence. Each step rechecks the remaining
+namespace and fences removal before advancing. If cleanup fails, the complete
+creation journal and candidate proof remain. Immediate installation stops.
+`creations ID --continue TRANSACTION` may finish cleanup and installation only
+with the original valid ownership, request, writer and candidate evidence.
+Only an absence authorized by the saved cleanup step can be reconciled.
+Do not remove files or edit the journal to advance it.
 
 The old journal reserves exactly one replacement. Continuation completes an
 exact control-only bootstrap prefix, or reports an already attempted child; it
 never recursively retries that child through the old ID. A completed image uses
-the existing installation proof route. Fresh replacements get new IDs and do not
-read or reuse the old partial input. A qualified Git actor with unresolved output
+the existing installation proof route. If the replacement published both
+candidate metadata files but stopped before recording completion, recovery
+verifies those files, the import result and the remaining input before
+advancing. It does not repeat the import. Fresh replacements get new IDs and
+do not read or reuse the old partial input. A qualified Git actor with unresolved output
 may permit a fresh replacement, but never authorizes deletion of the old input.
 Unresolved package/Host helpers retain the attempt. No PID disappearance, free
 controller lease or elapsed time establishes that a lost writer has stopped.
@@ -171,6 +194,11 @@ pre-install attempt. `--confirm` permanently removes only its bound stage input,
 partial backing and fixed metadata after exact locks, terminal actor receipts,
 ownership and namespace checks. A write-ahead deletion journal supports resumed
 removal; unexpected entries, substituted files and unverified writers refuse.
+Purge checks the immediate replacement's creation, installation or disposal
+evidence before starting or resuming deletion. If the replacement is still
+bootstrapping and disposal has not started, continue the original transaction
+to finish that reservation. An interrupted disposal with missing child evidence
+remains blocked. Purge never starts a replacement or changes its import policy.
 The compact completion keeps the original IDs, request and replacement mapping;
 controller lock files remain. This does not reclaim unknown-writer attempts,
 installed workspaces or arbitrary unbound stages. No automatic expiration is used.
@@ -182,6 +210,22 @@ control inode; file and directory fences and exact readback precede journal remo
 including confirmed retries. Conflicting or substituted completion controls refuse.
 Incomplete inspection retains discovered entries and reports paths it could not
 finish inspecting. Process interruption tests do not qualify physical power loss.
+
+Failed imports retain their input and scratch for read-only inspection.
+If `owned/image.sfs` is present, purge requires evidence that the importer
+created that particular file. Its final observation must identify the same
+device and inode as the creation receipt. A pre-existing file, a missing
+observation, or a published candidate proof or metadata file blocks disposal
+of the failed import. Preserve the stage and journal for inspection.
+Both preview and confirmed purge recheck controls and remaining entries
+after inspecting mounts.
+Eligible deliberate purge binds the recorded scratch prefix, repository identity
+and each file's size and modification/change timestamps before removing entries.
+Its disposal journal and completion retain that ownership evidence. Changed or
+unrecorded files block purge. This is separate from successful input cleanup.
+Historical scratch at the stage root has no such input-bound ownership record.
+Preserve it and report the blocker. Neither inspection, continuation nor purge
+may infer ownership from those names or automatically remove failed imports.
 
 Mount/unmount intents and helper output remain in each workspace's
 `native-operations` directory; the active typed record is also in the existing

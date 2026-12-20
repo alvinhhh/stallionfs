@@ -82,6 +82,33 @@ static void *inventory_malloc(size_t n) {
     if (n > pool_limit) { errno = ENOMEM; return NULL; }
     return malloc(n);
 }
+static int weaken_after_close;
+static int swap_after_close, image_swap;
+static enum sfs_status swap_on_close(sfs_image *image, sfs_result *result) {
+    enum sfs_status status = sfs_image_close(image, result);
+    if (weaken_after_close && !--weaken_after_close) assert(!chmod("input", 01700));
+    if (swap_after_close && !--swap_after_close) {
+        const char *target = image_swap ? "owned/image.sfs" : "input/native-ranges";
+        assert(!rename(target, image_swap ? "owned/saved" : "input/saved"));
+        if (image_swap == 1) return status;
+        int fd = open(target, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
+        assert(fd >= 0 && !close(fd));
+    }
+    return status;
+}
+/* Let the import observe the name once after the exclusive create loses,
+ * then move it aside before final readback. Never alter the core's open. */
+static int move_conflict;
+static int observe_conflict(int fd, const char *name, struct stat *st, int flags) {
+    int result = fstatat(fd, name, st, flags);
+    if (!result && move_conflict && !strcmp(name, "image.sfs")) {
+        assert(!renameat(fd, name, fd, "saved"));
+        move_conflict = 0;
+    }
+    return result;
+}
+#define fstatat observe_conflict
+#define sfs_image_close swap_on_close
 #define malloc inventory_malloc
 #define readdir count_readdir
 #define pread count_pread
@@ -95,6 +122,8 @@ static void *inventory_malloc(size_t n) {
 #undef pread
 #undef readdir
 #undef malloc
+#undef sfs_image_close
+#undef fstatat
 
 static void file_at(int fd, const char *name) {
     int f = openat(fd, name, O_WRONLY|O_CREAT|O_EXCL|O_CLOEXEC, 0600);
@@ -382,6 +411,156 @@ static void check_alias_failure(void) {
         sfs_image *h = NULL; sfs_result r;
         assert(sfs_image_open_readonly(destination, "image.sfs", &h, &r) == SFS_OK && r.generation == 1);
         assert(sfs_image_close(h, &r) == SFS_OK && !chdir(".."));
+    }
+}
+typedef struct {
+    sfs_import_options *options;
+    sfs_verify_budget *budget;
+    char *destination;
+    int *calls;
+    int stop;
+} import_callback_edit;
+static int edit_before_create(void *opaque) {
+    import_callback_edit *edit = opaque;
+    ++*edit->calls;
+    if (!edit->stop) {
+        struct stat st;
+        assert(realpath("other", edit->destination) && !stat("other", &st));
+        edit->options->destination_identity[0] = (uint64_t)st.st_dev;
+        edit->options->destination_identity[1] = st.st_ino;
+        edit->budget->checks = 1;
+    }
+    return 0;
+}
+static int cancel_from_callback(void *opaque) {
+    import_callback_edit *edit = opaque;
+    return edit->stop && *edit->calls;
+}
+static int create_conflict(void *opaque) {
+    file_at(AT_FDCWD, "owned/image.sfs");
+    move_conflict = 1;
+    return before_create(opaque);
+}
+static void check_owned_scratch(void) {
+    static const char *const stages[] = {"bound", "late-swap", "retarget", "cancel-at-create",
+                                         "image-missing", "image-replaced", "existing-removed",
+                                         "direct-late-mode"};
+    for (unsigned scenario = 0; scenario < sizeof(stages)/sizeof(stages[0]); ++scenario) {
+        const char *stage = stages[scenario];
+        int late = scenario == 1;
+        assert(!mkdir(stage, 0700) && !chdir(stage));
+        assert(!mkdir("input", 0700) && !mkdir("input/repo", 0700) && !mkdir("owned", 0700));
+        int input = open("input", O_RDONLY|O_DIRECTORY|O_CLOEXEC);
+        assert(input >= 0);
+        int file = openat(input, "repo/file", O_CREAT|O_EXCL|O_RDWR|O_CLOEXEC, 0600);
+        assert(file >= 0 && write(file, "data", 4) == 4);
+        assert(!fsetxattr(file, "org.test.value", "abc", 3, 0, 0) && !close(file));
+        char source[PATH_MAX], destination[PATH_MAX];
+        assert(realpath("input/repo", source) && realpath("owned", destination));
+        struct stat s, d, p, st;
+        assert(!stat(source, &s) && !stat(destination, &d) && !fstat(input, &p));
+        int calls = 0;
+        sfs_import_options opts = {source, destination, {(uint64_t)s.st_dev, s.st_ino},
+            {(uint64_t)d.st_dev, d.st_ino}, UINT64_C(64) << 20, NULL, NULL, before_create, &calls};
+        sfs_import_report report;
+        if (!strcmp(stage, "direct-late-mode")) {
+            /* Lose privacy after the read-only reopen has already succeeded. */
+            weaken_after_close = 2;
+            sfs_native_import(&opts, &report);
+            assert(!weaken_after_close && calls == 1 && report.import_committed && report.verified);
+            assert(report.reopen_close_attempted && report.reopen_close.status == SFS_OK);
+            assert(!report.candidate_complete && !report.cleanup_error);
+            assert(report.reason && !strcmp(report.reason, "unsafe-path"));
+            assert(report.observed && !lstat("owned/image.sfs", &st));
+            assert(report.observed_identity[0] == (uint64_t)st.st_dev && report.observed_identity[1] == st.st_ino);
+            assert(report.commit.device == (uint64_t)st.st_dev && report.commit.inode == st.st_ino);
+            assert(!lstat("native-inventory", &st) && st.st_size > 0);
+            assert(!close(input) && !chdir(".."));
+            continue;
+        }
+        sfs_import_scratch binding = {.parent={(uint64_t)p.st_dev, p.st_ino},
+            .repository={(uint64_t)s.st_dev, s.st_ino}};
+        for (unsigned i = 0; i < SFS_IMPORT_SCRATCH_FILES; ++i) {
+            file_at(input, sfs_import_scratch_names[i]);
+            assert(!fstatat(input, sfs_import_scratch_names[i], &st, AT_SYMLINK_NOFOLLOW));
+            binding.files[i][0] = (uint64_t)st.st_dev;
+            binding.files[i][1] = st.st_ino;
+        }
+        sfs_import_scratch bad = binding;
+        bad.repository[1] = d.st_ino;
+        sfs_native_import_with_scratch(&opts, &bad, &report);
+        assert(report.reason && !report.creation_attempted && !calls && !report.cleanup_error);
+        bad = binding;
+        bad.files[3][1] = bad.files[0][1];
+        sfs_native_import_with_scratch(&opts, &bad, &report);
+        assert(report.reason && !report.creation_attempted && !calls && !report.cleanup_error);
+        assert(!fstatat(input, "native-inventory", &st, AT_SYMLINK_NOFOLLOW) && !st.st_size);
+        assert(!fchmod(input, 01700));
+        sfs_native_import_with_scratch(&opts, &binding, &report);
+        assert(report.reason && !strcmp(report.reason, "unsafe-path") && !report.creation_attempted);
+        assert(!calls && !report.cleanup_error && !fchmod(input, 0700));
+        int saturated = 0;
+        sfs_verify_budget budget = sfs_import_default_budget(opts.capacity, 2, 1, &saturated);
+        import_callback_edit edit = {&opts, &budget, destination, &calls, scenario == 3};
+        if (scenario == 2 || scenario == 3) {
+            assert(!mkdir("other", 0700));
+            opts.context = &edit;
+            opts.before_create = edit_before_create;
+            opts.cancelled = cancel_from_callback;
+            opts.verification_budget = &budget;
+        }
+        if (scenario == 6) opts.before_create = create_conflict;
+        image_swap = scenario == 4 ? 1 : scenario == 5 ? 2 : 0;
+        swap_after_close = late || image_swap ? 2 : 0;
+        sfs_native_import_with_scratch(&opts, &binding, &report);
+        if (scenario == 6) {
+            assert(calls == 1 && !move_conflict && report.creation_attempted && report.existing && !report.created);
+            assert(report.original.status == SFS_EXISTS && report.original.system_errno == EEXIST);
+            assert(report.creation.status == SFS_EXISTS && report.creation.system_errno == EEXIST);
+            assert(!report.observed && !report.observed_identity[0] && !report.observed_identity[1]);
+            assert(!report.candidate_complete && !report.import_committed && !report.cleanup_error);
+            assert(lstat("owned/image.sfs", &st) < 0 && errno == ENOENT);
+            assert(!lstat("owned/saved", &st) && !st.st_size);
+            assert(!close(input) && !chdir(".."));
+            continue;
+        }
+        if (scenario == 2 || scenario == 3) assert(lstat("other/image.sfs", &st) < 0 && errno == ENOENT);
+        if (edit.stop) {
+            assert(calls == 1 && report.local_error == ECANCELED && report.reason);
+            assert(!strcmp(report.reason, "verification-incomplete") && !report.cleanup_error);
+            assert(!report.creation_attempted && !report.created && !report.import_committed && !report.candidate_complete);
+            assert(lstat("owned/image.sfs", &st) < 0 && errno == ENOENT);
+            assert(!close(input) && !chdir(".."));
+            continue;
+        }
+        if (scenario == 2) {
+            assert(budget.checks == 1 && report.budget_explicit && report.budget.checks > 1);
+            assert(!lstat("owned/image.sfs", &st) && st.st_ino == report.observed_identity[1]);
+        }
+        assert(!swap_after_close && calls == 1 && report.verified && report.reopen_close_attempted);
+        assert(!report.cleanup_error && report.candidate_complete == (!late && !image_swap));
+        if (image_swap) {
+            assert(report.reason && !strcmp(report.reason, "publication-unknown") && report.local_error == ESTALE);
+            assert(!lstat("owned/saved", &st) && st.st_ino == report.commit.inode);
+            if (image_swap == 1) {
+                assert(!report.observed && lstat("owned/image.sfs", &st) < 0 && errno == ENOENT);
+            } else {
+                assert(report.observed && !lstat("owned/image.sfs", &st) && !st.st_size);
+                assert(st.st_ino == report.observed_identity[1] && st.st_ino != report.commit.inode);
+            }
+            image_swap = 0;
+        } else if (late) {
+            assert(report.reason && !strcmp(report.reason, "unsafe-path"));
+            assert(!stat("input/native-ranges", &st) && !st.st_size);
+        } else assert(!report.reason);
+        for (unsigned i = 0; i < SFS_IMPORT_SCRATCH_FILES; ++i) {
+            const char *name = sfs_import_scratch_names[i];
+            assert(lstat(name, &st) < 0 && errno == ENOENT);
+            if (late && !strcmp(name, "native-ranges")) name = "saved";
+            assert(!fstatat(input, name, &st, AT_SYMLINK_NOFOLLOW));
+            assert(st.st_ino == binding.files[i][1] && st.st_size > 0);
+        }
+        assert(!close(input) && !chdir(".."));
     }
 }
 static void check_global_admission(void) {
@@ -1185,6 +1364,7 @@ int main(int argc, char **argv) {
     check_alias_failure();
     check_attribute_capacity();
     check_global_admission();
+    check_owned_scratch();
     complete_import();
     check_sorted_stream();
     check_sorted_links();

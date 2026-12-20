@@ -442,17 +442,52 @@ def installed_target(store, path, metadata, *, confirmed=True, _location=None):
     return current or resolved
 
 
+def _check_install_input(store, journal, intent, created, *, owned):
+    """Recheck the durable journal and creation proof on both sides of rename."""
+    from . import _native_create_request as request, _native_create_authority as authority
+    from ._native_create_recovery import (Admission, PRODUCER, PROTOCOL2, check_candidate_record,
+                                          ownership, require, semantic)
+    writer = created['writer']
+    spec = writer['spec']
+    with contextlib.closing(Admission(store.root)) as a:
+        require(journal == a.root / 'journals' / (spec['workspace'] + '.json'), 'invalid-location')
+        record = a.read(journal)
+        require(request.digest(record) == request.digest(semantic(intent)), 'journal-changed')
+        stage = ownership(a, record, spec['workspace'])
+        require(set(record) <= PRODUCER | PROTOCOL2 | {'installation'}, 'unknown-journal-schema')
+        if not owned:
+            installation = record.get('installation')
+            require(type(installation) is dict and installation.get('first_mount_attempted') is False
+                    and installation.get('rename_attempted') is True and installation.get('outcome') == 'rename-attempted'
+                    and not os.path.lexists(stage / 'owned'), 'invalid-installation')
+        path = stage / 'owned' if owned else Path(record['final'])
+        if owned:
+            require(not a.exists(path / 'native-install.json'), 'premature-install-proof')
+        require(request.digest(a.read(path / 'native-create.json')) == request.digest(semantic(created)),
+                'creation-proof-disagreement')
+        if 'input_contract' in spec:
+            require(record.get('phase') == 'install' and record.get('input_cleanup') == 'complete',
+                    'invalid-input-cleanup')
+        check_candidate_record(record, created)
+        if 'input_contract' in spec:
+            require(request.digest(authority.packet(spec, record)) == request.digest(writer),
+                    'invalid-input-cleanup')
+            request.check_stage(a, spec, record, owned=owned, host=False)
+
+
 def install_candidate(store, response, intent, metadata, profile, host):
     """Continue the producer's store/seed/workspace lock scope into one rename."""
     from .core import owned_native_target, read_json, sync_directory
     from ._native_create_authority import proof
-    proof(metadata, read_json(Path(response['candidate']) / 'native-create.json'))
+    created = read_json(Path(response['candidate']) / 'native-create.json')
+    proof(metadata, created)
     from .lifecycle import identity
     if profile not in PROFILES:
         raise failure('Unknown native controller profile', response)
     source = Path(response['candidate'])
     final = store.root / 'workspaces' / metadata['id']
     journal = Path(response['journal'])
+    _check_install_input(store, journal, intent, created, owned=True)
     old = owned_native_target(source, metadata)
     if os.path.lexists(final):
         raise failure('Native installation destination exists', response)
@@ -475,6 +510,7 @@ def install_candidate(store, response, intent, metadata, profile, host):
         token.verify(old)
         intent['installation'].update(rename_attempted=True, outcome='rename-attempted')
         _persist(journal, intent)
+        _check_install_input(store, journal, intent, created, owned=True)
         _scan.move(source, final)
         response.update(installed=True, candidate=str(final), metadata=installed)
         destination = dict(old, directory=str(final))
@@ -482,8 +518,10 @@ def install_candidate(store, response, intent, metadata, profile, host):
         sync_directory(final.parent)
         sync_directory(source.parent)
     try:
+        _check_install_input(store, journal, intent, created, owned=True)
         _image.with_backing_guard(old, move)
         receipt = tokens[0].close_result
+        _check_install_input(store, journal, intent, created, owned=False)
         intent['installation']['guard'] = receipt
         _persist(journal, intent)
         target = dict(old, directory=str(final))
@@ -509,50 +547,80 @@ def install_candidate(store, response, intent, metadata, profile, host):
         raise
 
 
-def _complete_install(store, path, metadata, intent, journal, receipt):
+def _complete_install(store, path, metadata, intent, journal, receipt, *, recovering=False):
     from .core import sync_directory
     from ._native_create_authority import installed
-    installed(path, metadata)
-    target = installed_target(store, path, metadata, confirmed=False)
-    if not _consumed(receipt, target, metadata['origin']['native_image']['anchor']):
-        raise failure('First-install anchor differs from verified import', {'current_guard': receipt})
-    from ._native_create_recovery import Admission, lifecycle, lifecycle_intent, publish_lifecycle, require
+    from ._native_create_request import digest
+    from ._native_create_recovery import (Admission, admit_installation, backing, check_install_close,
+                                          lifecycle_intent, publish_installation, require, semantic,
+                                          sync_install_parents, verify_installation)
+    created = installed(path, metadata)['proof']
+    _check_install_input(store, journal, intent, created, owned=False)
+    check_pending(metadata['id'], intent)
+    require(intent['final'] == str(path) and intent['workspace'] == metadata['id'], 'invalid-location')
     origin = metadata['origin']
-    with_lifecycle = 'lifecycle' in intent['installation']
-    a = Admission(store.root)
-    try:
-        # An old producer's unattributed state is never adopted on retry.
-        existing = lifecycle(a, metadata['id'], origin, intent['installation'].get('lifecycle'))
-        require(existing is None or with_lifecycle, 'unattributed-lifecycle')
-        expected = lifecycle_intent(intent['installation'], origin)
-        if not with_lifecycle:
-            _persist(journal, intent)
-    finally:
-        a.close()
-    proof = {'operation': 'native-install', 'id': metadata['id'], 'transaction': metadata['transaction'],
-             'target': metadata['native_image'], 'complete': True, 'guard': receipt,
-             'previous_installation': intent['installation'], 'first_mount_attempted': False,
-             'first_use': {'accepted': False}, 'lifecycle': expected}
-    _persist(path / 'native-install.json', proof)
-    installed = {**metadata, 'state': 'installed'}
-    _persist(path / 'meta.json', installed)
-    a = Admission(store.root)
-    try:
-        publish_lifecycle(a, origin, expected)
-    finally:
-        a.close()
-    # Installed ownership is independently durable before the intent disappears.
-    installed_target(store, path, installed)
-    sync_directory(path)
-    journal.unlink()
-    sync_directory(journal.parent)
-    _enroll_current(store, path, installed)
+    anchor = origin['native_image']['anchor']
+    installation = intent['installation']
+    spec = created['writer']['spec']
+    frozen = 'input_contract' in spec and spec['install']
+    with contextlib.closing(Admission(store.root)) as a:
+        def admit():
+            require(digest(a.read(journal)) == digest(semantic(intent)), 'journal-changed')
+            current = a.read(path / 'meta.json')
+            require(digest(current) == digest(semantic(metadata)), 'metadata-transition-mismatch')
+            target = backing(a, path, origin)
+            planned, previous, state = admit_installation(
+                a, path, intent, current, origin, target,
+                profile=spec['profile'] if frozen else None, host=spec['host'] if frozen else None)
+            require(installed_target(store, path, metadata, confirmed=False) == target, 'backing-changed')
+            a.check()
+            return target, planned, previous, state
+
+        target, planned, previous, state = admit()
+        if recovering:
+            # The rename can be visible before either parent is durable.
+            def sync_move(token):
+                sync_install_parents(a, token, Path(intent['candidate']), path, origin, target)
+
+            try:
+                receipt = guarded(target, sync_move, anchor=anchor, expected_anchor=anchor)
+            except OSError as error:
+                if error.errno != errno.ESTALE or getattr(error, 'native_anchor_mismatch', False) is not True:
+                    raise
+                raise failure('Installed image no longer matches its initial anchor',
+                              {'workspace': path.name, 'current_guard': getattr(error, 'native_current_guard', None)}) from error
+            # The guard can outlive a change to the journal or an earlier publication.
+            _check_install_input(store, journal, intent, created, owned=False)
+            require(admit() == (target, planned, previous, state), 'installation-changed')
+        check_install_close(receipt, target, origin)
+        legacy = 'lifecycle' not in installation
+        expected = lifecycle_intent(installation, origin)
+        if recovering:
+            installation.setdefault('continuation_receipts', []).append(
+                {'attempt': uuid.uuid4().hex, 'outcome': 'consumed', 'guard': receipt})
+        if legacy or recovering:
+            a.publish(journal, semantic(intent))
+        confirmed, proof = publish_installation(a, path, planned, installation, target, receipt, previous)
+        installed_target(store, path, confirmed)
+        sync_directory(path)
+        _check_install_input(store, journal, intent, created, owned=False)
+        verify_installation(a, path, confirmed, target, proof, expected)
+        journal.unlink()
+        sync_directory(journal.parent)
+    _enroll_current(store, path, confirmed)
+    return target
 
 
-def _enroll_current(store, path, metadata):
+def _enroll_current(store, path, metadata, *, retry_journal=None):
     from ._native_binding import Admission, enroll
+    from ._native_create_recovery import read_installed_proof, sync_absent_journal
     a = Admission(store.root)
     try:
+        # After enrollment, opening a workspace may advance the generation
+        # even before the first mount attempt reaches its durable marker.
+        read_installed_proof(a, path, metadata)
+        if retry_journal is not None:
+            sync_absent_journal(a, retry_journal)
         enroll(store, a, path, metadata)
     finally:
         a.close()
@@ -564,34 +632,16 @@ def recover_install(store, path, metadata):
     from ._native_create_authority import installed
     installed(path, metadata)
     journal = store.root / 'journals' / (metadata['id'] + '.json')
-    if not journal.exists():
+    if not os.path.lexists(journal):
         target = installed_target(store, path, metadata)
         from ._native_binding import NAME
         if not os.path.lexists(path / NAME) and observe(path / 'volume', metadata['controller_profile']) is None:
-            _enroll_current(store, path, metadata)
+            _enroll_current(store, path, metadata, retry_journal=journal)
         return target
     intent = read_json(journal)
     if intent.get('operation') != 'native-create':
         return installed_target(store, path, metadata)
-    check_pending(metadata['id'], intent)
-    installation = intent.get('installation')
-    proof = read_json(path / 'native-install.json') if (path / 'native-install.json').exists() else {}
-    # read_json retains the validated top-level serialization envelope. The
-    # producer's metadata nested in the intent has no such envelope; compare
-    # every substantive field with only the allowed installation-state change.
-    expected_metadata = dict(metadata, state='installed-unconfirmed')
-    expected_metadata.pop('format', None)
-    if (proof.get('first_mount_attempted') is True or not isinstance(installation, dict) or installation.get('first_mount_attempted') is not False
-            or intent.get('final') != str(path) or intent.get('workspace') != metadata['id']
-            or intent.get('transaction') != metadata.get('transaction')
-            or intent.get('object') != metadata.get('origin', {}).get('native_image', {}).get('object')
-            or installation.get('metadata') != expected_metadata
-            or not isinstance(intent.get('candidate'), str) or os.path.lexists(Path(intent['candidate']))):
-        raise failure('Native installation lineage or first-mount history is uncertain', {'intent': intent})
-    target = installed_target(store, path, metadata, confirmed=False)
-    receipt = guarded(target, anchor=metadata['origin']['native_image']['anchor'])
-    _complete_install(store, path, metadata, intent, journal, receipt)
-    return target
+    return _complete_install(store, path, metadata, intent, journal, None, recovering=True)
 
 
 class Operation:

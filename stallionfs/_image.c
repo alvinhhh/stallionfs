@@ -640,6 +640,41 @@ static void import_json(fixed_json *json, const sfs_import_report *r) {
     append_json(json,",\"reopen_close\":"); append_receipt(json,r->reopen_close_attempted ? &r->reopen_close : NULL);
     append_json(json,",\"failure_path_error\":%d,\"xattr_names_scratch_high_water\":%" PRIu64 "}",r->failure_path_error,r->xattr_names_scratch_high_water);
 }
+/* Only accept the journal's plain dictionaries and list pairs. Copy all
+ * numbers before path conversion or any callback can mutate the request. */
+static int scratch_dict(PyObject *value,Py_ssize_t size) {
+    if (!value || !PyDict_CheckExact(value) || PyDict_Size(value)!=size) return 0;
+    Py_ssize_t pos=0;
+    PyObject *key,*item;
+    while (PyDict_Next(value,&pos,&key,&item)) if (!PyUnicode_CheckExact(key)) return 0;
+    return 1;
+}
+static int scratch_pair(PyObject *dict,const char *key,uint64_t pair[2]) {
+    PyObject *value=PyDict_GetItemString(dict,key);
+    return value && PyList_CheckExact(value) && pair_value(dict,key,pair,0)>0;
+}
+static int import_scratch(PyObject *source,sfs_import_scratch *out) {
+    PyObject *key=PyUnicode_FromString("scratch");
+    if (!key) return -1;
+    PyObject *value=PyDict_GetItemWithError(source,key);
+    Py_DECREF(key);
+    if (!value) return PyErr_Occurred() ? -1 : 0;
+    if (!scratch_dict(value,3) || !scratch_pair(value,"parent",out->parent) ||
+        !scratch_pair(value,"repository",out->repository)) goto invalid;
+    PyObject *files=PyDict_GetItemString(value,"files");
+    if (!scratch_dict(files,SFS_IMPORT_SCRATCH_FILES)) goto invalid;
+    for (unsigned i=0;i<SFS_IMPORT_SCRATCH_FILES;i++) {
+        if (!scratch_pair(files,sfs_import_scratch_names[i],out->files[i])) goto invalid;
+        if (!memcmp(out->files[i],out->parent,sizeof(out->parent)) ||
+            !memcmp(out->files[i],out->repository,sizeof(out->repository))) goto invalid;
+        for (unsigned j=0;j<i;j++)
+            if (!memcmp(out->files[i],out->files[j],sizeof(out->files[i]))) goto invalid;
+    }
+    if (memcmp(out->parent,out->repository,sizeof(out->parent))) return 1;
+invalid:
+    if (!PyErr_Occurred()) PyErr_SetString(PyExc_ValueError,"Invalid native scratch identities");
+    return -1;
+}
 static PyObject *create_from_tree(PyObject *self, PyObject *args) {
     (void)self;
     PyObject *source,*destination,*capacity,*budget_arg=Py_None,*source_path=NULL,*destination_path=NULL;
@@ -649,6 +684,9 @@ static PyObject *create_from_tree(PyObject *self, PyObject *args) {
     if (!PyDict_Check(source) || !PyDict_Check(destination) || !PyLong_CheckExact(capacity)) {
         PyErr_SetString(PyExc_TypeError,"Source and destination must be dictionaries; capacity must be an integer"); return NULL;
     }
+    sfs_import_scratch scratch;
+    int owned=import_scratch(source,&scratch);
+    if (owned<0) return NULL;
     if (PyDict_GetItemString(destination,"file") || PyDict_GetItemString(destination,"uuid")) {
         PyErr_SetString(PyExc_ValueError,"Native creation cannot adopt an existing backing identity"); return NULL;
     }
@@ -660,6 +698,9 @@ static PyObject *create_from_tree(PyObject *self, PyObject *args) {
     }
     context.before_create=Py_NewRef(context.before_create);
     if (pair_value(source,"root",options.source_identity,0)<0 || pair_value(destination,"parent",options.destination_identity,0)<0) goto finish;
+    if (owned && memcmp(options.source_identity,scratch.repository,sizeof(scratch.repository))) {
+        PyErr_SetString(PyExc_ValueError,"Scratch repository must match the source root"); goto finish;
+    }
     options.capacity=PyLong_AsUnsignedLongLong(capacity); if (PyErr_Occurred()) goto finish;
     if (budget_arg != Py_None) {
         const char *names[] = {"raw_cells","metadata_read_bytes","metadata_hash_bytes","checks","auxiliary_bytes","auxiliary_io_bytes"};
@@ -690,7 +731,8 @@ static PyObject *create_from_tree(PyObject *self, PyObject *args) {
     context.cancel.carrier=carrier; context.cancel.fallback=fallback; context.cancel.deadline=INFINITY;
     options.source=PyBytes_AS_STRING(source_path); options.destination=PyBytes_AS_STRING(destination_path);
     options.cancelled=import_cancelled; options.before_create=import_before_create; options.context=&context;
-    sfs_native_import(&options,&report);
+    if (owned) sfs_native_import_with_scratch(&options,&scratch,&report);
+    else sfs_native_import(&options,&report);
     fixed_json json={.bytes=PyByteArray_AS_STRING(buffer),.capacity=16384}; import_json(&json,&report);
     if (json.failed) { PyErr_SetString(PyExc_RuntimeError,"Native creation receipt exceeded its fixed carrier"); goto retained_error; }
     if (context.cancel.signal_type) {

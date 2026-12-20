@@ -375,11 +375,13 @@ def private_directory(path):
         raise StallionError(f"Storage must be an owned, real directory with mode 0700 and no ACL access for other users: {path}") from exc
 
 
-def remove_tree(path, *, jobs=4):
+def remove_tree(path, *, jobs=4, before_delete=None):
     from ._scan import delete, mounts
     root = path.resolve()
     if any(Path(mount["path"]).is_relative_to(root) for mount in mounts()):
         raise StallionError(f"Directory contains a mounted volume; retained at {path}")
+    if before_delete is not None:
+        before_delete()
     delete(path, recursive=True, jobs=jobs)
 
 
@@ -731,7 +733,7 @@ class Store(Lifecycle):
         """Produce a retained verified image; optionally continue into guarded installation."""
         import uuid
         from . import _image, _native_create_request as request, _native_create_git as native_git
-        from .lifecycle import identity, replace_json
+        from .lifecycle import identity
         identifier(seed, 64)
         if type(native_capacity_gib) is not int or not 1 <= native_capacity_gib <= 65536:
             raise StallionError('Native image capacity must be an integer between 1 and 65536 GiB')
@@ -753,7 +755,6 @@ class Store(Lifecycle):
             base, seed_meta = self.object('seeds', seed)
             if seed_meta.get('backend', 'folder') != 'folder':
                 raise StallionError('Native candidate creation requires a folder seed')
-            final = self.root / 'workspaces' / workspace
             journal = self.root / 'journals' / f'{workspace}.json'
             with request.prepare_controller(self.root, held, base, seed_meta, workspace=workspace, transaction=transaction,
                     name=name, jobs=jobs, capacity=native_capacity_gib, budget=native_verification_budget,
@@ -786,16 +787,14 @@ class Store(Lifecycle):
                 request.phase(admission, journal, intent, 'import')
 
                 def before_create():
-                    current = read_json(journal)
-                    if (current != {'format': 1, **intent} or current.get('transaction') != transaction or
-                            identity(stage) != intent['stage_identity'] or identity(owned) != intent['object'] or
-                            os.path.lexists(final)):
-                        raise StallionError('Native candidate intent or directory changed')
+                    request.check_import(admission, journal, spec, intent)
                     intent.update(creation_attempted=True, outcome='creation-attempted')
                     request.publish(admission, journal, intent)
 
-                source = {'directory': str(repo), 'root': identity(repo)}
-                destination = {'directory': str(owned), 'parent': identity(owned), 'component': 'image.sfs',
+                scratch = request.prepare_scratch(admission, journal, spec, intent)
+                source = {'directory': str(repo), 'root': scratch['repository'], 'scratch': scratch}
+                request.check_import(admission, journal, spec, intent, empty=True)
+                destination = {'directory': str(owned), 'parent': list(spec['object']), 'component': 'image.sfs',
                                'before_create': before_create}
                 try:
                     result = _image.create_from_tree(source, destination, native_capacity_gib * (1 << 30),
@@ -839,7 +838,7 @@ class Store(Lifecycle):
                            'import_contract': 'prepared-tree-v1', 'result': result}
                 from . import _native_create_authority as authority
                 created['writer'] = authority.packet(spec, intent)
-                authority.proof(metadata, created)
+                writer = authority.proof(metadata, created)
                 write_json(owned / 'native-create.json', created)
                 write_json(owned / 'meta.json', metadata)
                 sync_directory(owned)
@@ -850,18 +849,19 @@ class Store(Lifecycle):
                 response['outcome'] = 'candidate-created'
                 response['host_cleanup_complete'] = False
                 try:
-                    remove_tree(host, jobs=jobs)
-                    admission.bindings.pop(host)
-                    os.close(admission.fds.pop(host))
-                    sync_directory(stage)
-                except (OSError, StallionError) as error:
+                    from ._native_create_recovery import finish_input
+                    finish_input(admission, journal, intent, metadata, writer)
+                except (OSError, StallionError, ValueError, RecursionError) as error:
                     response['host_cleanup_errno'] = getattr(error, 'errno', None)
                     response['host_cleanup_error'] = str(error)
+                    if install_profile is not None:
+                        raise
                 else:
                     response['host_cleanup_complete'] = True
                 if install_profile is not None:
                     from ._native import install_candidate
                     request.phase(admission, journal, intent, 'install')
+                    request.check_stage(admission, spec, intent, owned=True, host=False)
                     admission.bindings.pop(owned)
                     os.close(admission.fds.pop(owned))
                     return install_candidate(self, response, intent, metadata, install_profile, native_host)

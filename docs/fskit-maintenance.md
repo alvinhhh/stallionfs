@@ -641,9 +641,6 @@ mean an active mount. Unknown entries, pending operations, orphan lifecycle
 records, moved/device-translated identities and unrecognized layouts block the
 handoff. Cooperative downtime and the fresh native activity snapshot remain
 mandatory; schema recognition is not a reservation against other writers.
-The observer recognizes both the current and previous default import policies.
-It checks the recorded budget mode and any explicit limits against the import
-receipt when present. A pending creation still blocks handoff.
 Open or closed native lifecycle records may retain a `native_idle` baseline.
 Its generation, held target, timestamp, anchor and consumed guard must agree;
 the baseline may be historically stale and never replaces the independent
@@ -821,6 +818,34 @@ must be able to validate the predecessor's protocol-3 creation proof.
 Check the native-creation Git contract, the required predecessor validator API
 and the hashes of all four inventoried writer modules. Load validators only
 from the admitted fixed-path app. Never execute from a staged copy or Trash.
+
+The installed predecessor checks its own creation policy at prepare and
+publish. Historical derived defaults identified by importer hashes
+`a9d2934b…` and `bad196d3…` remain readable without rewriting requests or
+receipts. A candidate may admit an inherited default only against the original
+authenticated prepare baseline, including unchanged paths and control bytes.
+Authentication of a historical stage does not waive that controlled baseline.
+A completed import records the budget mode and all six limits. These values
+can confirm an explicit request, but the result alone cannot identify which
+source revision computed a default. Keep the original request and upgrade
+records.
+
+A fresh replacement cannot use an old derived default. It requires the current
+default or the original exact six explicit limits, and the same admitted runtime.
+Do not substitute current limits or silently enlarge a budget. Historical
+readability grants no new writer authority.
+
+The controller's scratch record binds files under `input` beside `repo` before
+native writes. Completed candidates must finish the journaled `input_cleanup`
+sequence before installation. A cleanup failure retains the complete journal
+and proof. Controlled continuation requires their unchanged ownership and
+candidate evidence. Failed imports remain inspectable and may use only the
+existing deliberate eligible purge route. Historical stage-root scratch lacks
+this input-bound proof and remains a reported blocker. Do not move it into
+`input`, synthesize identities or delete it to satisfy stage admission.
+
+These are offline creation and recovery controls. They do not establish mounted
+persistence, installed upgrade acceptance, signing or performance qualification.
 
 Ordinary staged verification requires committed prepare and publish steps,
 affirmative uninterrupted cooperation, no orphan attempts,

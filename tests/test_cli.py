@@ -818,6 +818,177 @@ for line in sys.stdin:
         self.assertEqual(observed, {key: expected[key] for key in ('size', 'sha256')})
 
     def test_native_import_diagnostic_failure_receipts(self):
+        from stallionfs import _image
+        scratch_script = textwrap.dedent('''
+            import copy, importlib.util, json, os, subprocess, sys
+            from pathlib import Path
+            module_path, base = sys.argv[1:]
+            spec = importlib.util.spec_from_file_location('stallionfs._image', module_path)
+            module = importlib.util.module_from_spec(spec); spec.loader.exec_module(module)
+            names = ('native-inventory', 'native-values', 'native-ranges', 'native-xattr-names')
+            def pair(path):
+                st = path.lstat()
+                return [st.st_dev, st.st_ino]
+            def add_acl(path):
+                subprocess.run(['/bin/chmod', '+a', 'everyone allow readattr', path],
+                               check=True, timeout=10)
+                assert path.stat().st_mode & 0o7777 == 0o700
+            def check(case):
+                stage = Path(base) / case
+                parent, dest = stage / 'input', stage / 'owned'
+                repo = parent / 'repo'
+                for path in (stage, parent, repo, dest):
+                    path.mkdir(mode=0o700)
+                (repo / 'file').write_bytes(b'file')
+                calls = []
+                src = {'directory': str(repo), 'root': pair(repo)}
+                last = parent / names[-1]
+                def before():
+                    calls.append(True)
+                    if case == 'swap':
+                        last.rename(parent / 'saved')
+                        last.write_bytes(b'keep')
+                        last.chmod(0o600)
+                        files[last.name][:] = pair(last)
+                    if case == 'append':
+                        with last.open('ab') as stream:
+                            stream.write(b'keep')
+                    if case == 'legacy-callback-mode':
+                        parent.chmod(0o750)
+                    if case == 'legacy-callback-acl':
+                        add_acl(stage)
+                    if case in ('move', 'legacy-callback-move'):
+                        parent.rename(stage / 'prior')
+                        parent.mkdir(mode=0o700)
+                        (stage / 'prior' / 'repo').rename(repo)
+                    if case == 'interrupt':
+                        raise KeyboardInterrupt()
+                    if case == 'owned':
+                        for identity in files.values():
+                            identity.clear()
+                        files.clear()
+                        binding.clear()
+                        src.clear()
+                        dst.clear()
+                dst = {'directory': str(dest), 'parent': pair(dest), 'component': 'image.sfs',
+                       'before_create': before}
+                del before
+                def run():
+                    return module.create_from_tree(src, dst, 1 << 26)
+                if case == 'legacy':
+                    assert run()['candidate_complete'] and calls == [True]
+                    assert {p.name for p in stage.iterdir()} == {'input', 'owned', *names}
+                    assert list(parent.iterdir()) == [repo]
+                    return
+                if case.startswith('legacy-'):
+                    _, location, change = case.split('-')
+                    if location != 'callback':
+                        target = {'stage': stage, 'input': parent, 'destination': dest}[location]
+                        if change == 'acl':
+                            add_acl(target)
+                        else:
+                            target.chmod(0o1700)
+                            assert target.stat().st_mode & 0o7777 == 0o1700
+                    result = run()
+                    reason = 'unsupported-acl' if change == 'acl' else 'unsafe-path'
+                    assert result['reason'] == reason and not result['descriptor_close_error'], result
+                    assert not result['creation_attempted'] and not result['candidate_complete'], result
+                    assert result['observed_file'] is None and not list(dest.iterdir()), result
+                    assert list(parent.iterdir()) == [repo]
+                    if location == 'callback':
+                        assert calls == [True] and (stage / names[0]).stat().st_size > 0
+                        assert all((stage / name).is_file() for name in names)
+                    else:
+                        assert not calls and {p.name for p in stage.iterdir()} == {'input', 'owned'}
+                    return
+                for name in names:
+                    (parent / name).touch(mode=0o600, exist_ok=False)
+                files = {name: pair(parent / name) for name in names}
+                original = copy.deepcopy(files)
+                binding = {'parent': pair(parent), 'repository': pair(repo), 'files': files}
+                src['scratch'] = binding
+                if case == 'malformed':
+                    for bad in (None, {}, dict(binding, extra=0), dict(binding, repository=pair(dest)),
+                                dict(binding, parent=[True, 1]), dict(binding, parent=[1]),
+                                dict(binding, files={}), dict(binding, files=dict(files, extra=[1, 2])),
+                                *(dict(binding, files={**files, names[-1]: value}) for value in
+                                  (files[names[0]], [0, False], [1, -1], [1, 1 << 64], ['1', 2], (1, 2)))):
+                        src['scratch'] = bad
+                        try:
+                            run()
+                        except (ValueError, OverflowError):
+                            continue
+                        raise AssertionError(bad)
+                else:
+                    if case in ('missing', 'replacement', 'symlink', 'fifo'):
+                        last.rename(parent / 'saved')
+                        if case == 'replacement':
+                            last.touch(mode=0o600)
+                        if case == 'symlink':
+                            last.symlink_to('saved')
+                        if case == 'fifo':
+                            os.mkfifo(last, 0o600)
+                            files[last.name] = pair(last)
+                    if case == 'parent':
+                        binding['parent'] = pair(dest)
+                    if case == 'mode':
+                        last.chmod(0o640)
+                    if case == 'nonempty':
+                        last.write_bytes(b'keep')
+                    if case == 'linked':
+                        os.link(last, stage / 'other')
+                    if case in ('stage-acl', 'destination-acl'):
+                        add_acl(stage if case == 'stage-acl' else dest)
+                    if case == 'conflict':
+                        (dest / 'image.sfs').write_bytes(b'keep')
+                    try:
+                        result = run()
+                    except KeyboardInterrupt as error:
+                        assert case == 'interrupt'
+                        result = json.loads(bytes(error.native_image_carrier['data']).split(bytes(1), 1)[0])
+                        assert result['reason'] == 'publication-unknown'
+                    else:
+                        assert case != 'interrupt'
+                    assert not result['descriptor_close_error'], result
+                    if case == 'owned':
+                        assert result['candidate_complete'] and calls == [True], result
+                        assert {p.name for p in parent.iterdir()} == {'repo', *names}
+                        assert {name: pair(parent / name) for name in names} == original
+                        assert (parent / names[0]).stat().st_size > 0
+                        assert list(dest.iterdir()) == [dest / 'image.sfs']
+                        assert {p.name for p in stage.iterdir()} == {'input', 'owned'}
+                        return
+                    assert not result['creation_attempted'] and not result['candidate_complete'], result
+                    if case in ('stage-acl', 'destination-acl'):
+                        assert result['reason'] == 'unsupported-acl', result
+                    elif case != 'interrupt':
+                        assert result['reason'] == 'unsafe-path', result
+                assert all(not (stage / name).exists() for name in names)
+                if case == 'conflict':
+                    assert (dest / 'image.sfs').read_bytes() == b'keep'
+                else:
+                    assert not list(dest.iterdir())
+                if case in ('nonempty', 'swap', 'append'):
+                    assert last.read_bytes().endswith(b'keep')
+                if case in ('swap', 'append', 'move', 'interrupt'):
+                    assert calls == [True]
+                    retained = stage / 'prior' if case == 'move' else parent
+                    assert pair(retained / names[0]) == original[names[0]]
+                    assert (retained / names[0]).stat().st_size > 0
+                else:
+                    assert not calls and all((parent / n).stat().st_size == 0 for n in names[:-1])
+                    if case == 'missing':
+                        assert not last.exists()
+            for location in ('stage', 'input', 'destination', 'callback'):
+                for change in ('acl', 'mode'):
+                    check(f'legacy-{location}-{change}')
+            for case in ('legacy', 'legacy-callback-move', 'owned', 'malformed', 'missing', 'replacement', 'symlink', 'fifo',
+                         'parent', 'mode', 'nonempty', 'linked', 'conflict', 'stage-acl', 'destination-acl',
+                         'swap', 'append', 'move', 'interrupt'):
+                check(case)
+        ''')
+        self.owned('owned-scratch', [sys.executable, '-I', '-B', '-c', scratch_script,
+                                    _image.__file__, self.base], 60)
         script = textwrap.dedent('''
             import ctypes, importlib.util, json, os, sys
             from pathlib import Path

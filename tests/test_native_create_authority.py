@@ -39,18 +39,52 @@ class WriterAuthority(unittest.TestCase):
         value = copy.deepcopy(f.proof)
         writer = value['writer']
         spec = writer['spec']
-        spec['budget'] = {
+        historical = {
             'policy': 'finite-traversal-v2-derived',
             'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
             'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
         }
-        writer['spec_digest'] = request.digest(spec)
-        before = copy.deepcopy(value)
-        self.assertEqual(authority.proof(f.meta, value), writer)
-        with self.assertRaises(recovery.Refusal) as caught:
-            authority.current(spec)
-        self.assertEqual(caught.exception.code, 'budget-policy-changed')
-        self.assertEqual(value, before)
+        for implementation in (historical['implementation_sha256'],
+                               'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841'):
+            spec['budget'] = dict(historical, implementation_sha256=implementation)
+            writer['spec_digest'] = request.digest(spec)
+            before = copy.deepcopy(value)
+            self.assertEqual(authority.proof(f.meta, value), writer)
+            with self.assertRaises(recovery.Refusal) as caught:
+                authority.current(spec)
+            self.assertEqual(caught.exception.code, 'budget-policy-changed')
+            self.assertEqual(value, before)
+
+    def test_historical_protocol_three_installs_without_scratch(self):
+        for budget in (request.HISTORICAL_BUDGET, request.PREVIOUS_BUDGET,
+                       {'explicit': self.fixture.record['result']['resources']['budget']}):
+            with self.subTest(budget=budget):
+                f = CreateRecovery('runTest')
+                f.setUp()
+                self.addCleanup(f.doCleanups)
+                writer = f.proof['writer']
+                spec = writer['spec']
+                self.assertNotIn('input_contract', spec)
+                lease = f.root / 'locks' / ('use-' + f.workspace)
+                lease.write_text(spec['lease']['generation'] + '\n')
+                spec['lease']['file'] = f.ident(lease)
+                spec.update(budget=budget, store_lock=f.ident(f.root / '.lock'),
+                            workspace_lock=f.ident(f.root / 'locks' / ('workspace-' + f.workspace)))
+                writer['spec_digest'] = request.digest(spec)
+                f.record['result']['budget_explicit'] = 'explicit' in budget
+                f.record.update(protocol=3, phase='complete', spec_digest=writer['spec_digest'], actors=writer['actors'])
+                f.save(f.owned / 'native-create.json', f.proof)
+                f.save(f.stage / 'create-spec.json', spec)
+                f.save(f.stage / 'native-create', request.marker(f.record))
+                for extra in ({'scratch': None}, {'input_cleanup': 'complete'}):
+                    f.save(f.journal, dict(f.record, **extra))
+                    before = f.snapshot()
+                    self.assertEqual(f.continuation()['status'], 'blocked')
+                    self.assertFalse(f.guard_calls)
+                    self.assertEqual(f.snapshot(), before)
+                f.save(f.journal, f.record)
+                f.assert_installed(f.continuation())
+                f.doCleanups()
 
     def test_writer_result_budget_must_agree_with_request(self):
         f = self.fixture
@@ -175,7 +209,9 @@ class WriterAuthority(unittest.TestCase):
         fixture.setUp(); self.addCleanup(fixture.doCleanups)
         record = fixture.attempt(); stage = Path(record['stage'])
         spec = recovery.semantic(core.read_json(stage / 'create-spec.json'))
-        spec.update(protocol=2, method=request.LEGACY_METHOD, runtime={**_bundle.LEGACY_GIT_CONTRACT,
+        spec.pop('input_contract')
+        record['replacement'].pop('input_contract')
+        spec.update(protocol=2, budget=request.PREVIOUS_BUDGET, method=request.LEGACY_METHOD, runtime={**_bundle.LEGACY_GIT_CONTRACT,
             **{key: spec['runtime'][key] for key in ('payload_entries', 'payload_sha256', 'descriptor_sha256',
                 'executable_sha256', 'source_build_id', 'publisher')}})
         record.update(protocol=2, spec_digest=request.digest(spec))

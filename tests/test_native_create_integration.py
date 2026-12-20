@@ -3,8 +3,10 @@
 These do not qualify a signed or installed companion, activation, or mounting.
 """
 import copy
+import hashlib
 import json
 import os
+import stat
 import sys
 from pathlib import Path
 import unittest
@@ -51,8 +53,211 @@ class CreationIntegration(CreationGit):
         record = core.read_json(journals[0]); record.pop('format')
         return journals[0], record
 
+    def evidence(self, journal, stage):
+        result = {}
+        for path in (journal, stage, *sorted(stage.rglob('*'))):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                with path.open('rb') as stream:
+                    content = hashlib.file_digest(stream, 'sha256').hexdigest()
+            else:
+                content = os.readlink(path) if path.is_symlink() else None
+            result[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                                 info.st_size, info.st_mtime_ns, content)
+        return result
+
+    def observe_import(self, observed, durable):
+        from stallionfs import _image
+        original = _image.create_from_tree
+        journals = self.store.root / 'journals'
+        previous = set(journals.glob('*.json'))
+        def create(source, destination, capacity, *budget):
+            journal, = set(journals.glob('*.json')) - previous
+            record = core.read_json(journal)
+            stage = Path(record['stage'])
+            host, repo = stage / 'input', stage / 'input/repo'
+            scratch = source['scratch']
+            self.assertEqual(scratch, record['scratch'])
+            self.assertEqual(set(scratch), {'parent', 'repository', 'files'})
+            self.assertEqual(scratch['parent'], recovery.pair(host.stat()))
+            self.assertEqual(scratch['repository'], recovery.pair(repo.stat()))
+            self.assertEqual(source['directory'], str(repo))
+            self.assertEqual(source['root'], scratch['repository'])
+            self.assertEqual(set(scratch['files']), set(request.SCRATCH_NAMES))
+            self.assertEqual(set(os.listdir(host)), {'repo', *request.SCRATCH_NAMES})
+            controls = {name: (stage / name).read_bytes() for name in ('create-spec.json', 'native-create')}
+            for name, identity in scratch['files'].items():
+                path = host / name
+                info = path.lstat()
+                self.assertEqual(identity, recovery.pair(info))
+                self.assertTrue(stat.S_ISREG(info.st_mode))
+                self.assertEqual(stat.S_IMODE(info.st_mode), 0o600)
+                self.assertEqual(info.st_nlink, 1)
+                self.assertEqual(info.st_size, 0)
+                self.assertFalse((stage / name).exists())
+                self.assertIn(tuple(identity), durable)
+            self.assertIn(tuple(scratch['parent']), durable)
+            observed.update(journal=journal, stage=stage, scratch=copy.deepcopy(scratch), controls=controls,
+                            callbacks=[])
+            callback = destination['before_create']
+            def before_create():
+                self.assertEqual(core.read_json(journal)['scratch'], scratch)
+                self.assertEqual({name: (stage / name).read_bytes() for name in controls}, controls)
+                callback()
+                current = core.read_json(journal)
+                self.assertTrue(current['creation_attempted'])
+                self.assertEqual(current['scratch'], scratch)
+                observed['callbacks'].append(True)
+            return original(source, {**destination, 'before_create': before_create}, capacity, *budget)
+        return create
+
+    def limited_import(self):
+        from stallionfs import _image
+        durable, observed = set(), {}
+        fsync = os.fsync
+        def synced(fd):
+            result = fsync(fd)
+            durable.add(tuple(recovery.pair(os.fstat(fd))))
+            return result
+        budget = dict.fromkeys(recovery.BUDGET_KEYS, (1 << 64) - 1)
+        budget['checks'] = 1
+        with patch.object(os, 'fsync', synced), \
+             patch.object(_image, 'create_from_tree', self.observe_import(observed, durable)):
+            with self.assertRaises(core.StallionError) as caught:
+                self.create(name='limited', native_verification_budget=budget)
+        receipt = core.native_failure_details(caught.exception)
+        self.assertFalse(receipt['candidate_created'])
+        self.assertFalse(receipt['image_verified'])
+        result = receipt['native_image_result']
+        self.assertFalse(result['candidate_complete'])
+        self.assertTrue(result['creation_attempted'])
+        self.assertTrue(result['budget_explicit'])
+        self.assertEqual(result['reason'], 'verification-incomplete')
+        self.assertEqual(observed['callbacks'], [True])
+        journal, stage = observed['journal'], observed['stage']
+        record = core.read_json(journal)
+        self.assertEqual(record['phase'], 'import')
+        self.assertEqual(record['result'], result)
+        self.assertEqual(record['scratch'], observed['scratch'])
+        self.assertEqual(core.read_json(stage / 'create-spec.json')['budget'], {'explicit': budget})
+        self.assertTrue((stage / 'owned/image.sfs').is_file())
+        self.assertTrue((stage / 'input/repo/.git').is_dir())
+        for name in request.SCRATCH_NAMES:
+            self.assertTrue((stage / 'input' / name).is_file())
+        self.assertEqual({name: (stage / name).read_bytes() for name in observed['controls']}, observed['controls'])
+        for name in observed['controls']:
+            self.assertNotIn('scratch', core.read_json(stage / name))
+            self.assertNotIn('input_cleanup', core.read_json(stage / name))
+        self.assertEqual(result['creation_disposition'], 'known_created')
+        self.assertEqual(result['identity']['file'], recovery.pair((stage / 'owned/image.sfs').lstat()))
+        return journal, stage, record
+
+    def test_real_import_budget_failure_preserves_inspection_and_exact_purge(self):
+        journal, stage, record = self.limited_import()
+        before = self.evidence(journal, stage)
+        for workspace in (record['workspace'], None):
+            inspected = recovery.inventory(self.store.root, workspace)
+            self.assertTrue(inspected['inventory_complete'], inspected)
+            self.assertTrue(any(row.get('workspace') == record['workspace'] and row['status'] == 'retained'
+                                for row in inspected['entries']), inspected)
+        self.assertEqual(core.native_retention_reason(stage), 'reserved native creation stage')
+        with self.assertRaises(core.StallionError):
+            self.store._reconcile(record['workspace'])
+        preview = purge_creation(self.store.root, record['workspace'], record['transaction'])
+        self.assertEqual(preview['status'], 'preview', preview)
+        self.assertEqual(self.evidence(journal, stage), before)
+        seed = self.store.root / 'seeds' / self.seed
+        seed_identity, seed_file = recovery.pair(seed.stat()), (seed / 'repo/file').read_bytes()
+        purged = purge_creation(self.store.root, record['workspace'], record['transaction'], confirm=True)
+        self.assertEqual(purged['status'], 'purged', purged)
+        self.assertFalse(stage.exists())
+        self.assertFalse(journal.exists())
+        self.assertEqual(recovery.pair(seed.stat()), seed_identity)
+        self.assertEqual((seed / 'repo/file').read_bytes(), seed_file)
+        self.assertTrue((self.store.root / 'locks' / ('use-' + record['workspace'])).is_file())
+        self.assertEqual(purge_creation(self.store.root, record['workspace'], record['transaction'], confirm=True)['status'], 'purged')
+
+    def test_real_failed_import_requires_checkout_receipts_on_resume(self):
+        from stallionfs import _native_creation_purge as disposal
+        journal, stage, record = self.limited_import()
+        args = self.store.root, record['workspace'], record['transaction']
+        self.assertEqual([row['returncode'] for row in record['actors']], [0, 0, 0, 1, 0])
+        for resume in (False, True):
+            if resume:
+                with patch.object(disposal, 'execute', side_effect=OSError('stop at manifest')):
+                    self.assertEqual(purge_creation(*args, confirm=True)['status'], 'interrupted')
+            original = journal.read_bytes()
+            value = json.loads(original)
+            value['actors'][3].update(returncode=0, outcome='success')
+            journal.write_bytes(request.encoded(value))
+            before = self.evidence(journal, stage)
+            with patch.object(request, 'publish', side_effect=AssertionError('journal changed')), \
+                    patch.object(disposal, 'execute', side_effect=AssertionError('removal attempted')):
+                for confirm in (False, True):
+                    result = purge_creation(*args, confirm=confirm)
+                    self.assertEqual(result['status'], 'interrupted' if resume else 'writer-unverified', result)
+                    self.assertEqual(result['code'], 'unverified-writer', result)
+                    self.assertFalse(result.get('eligible', False))
+                    self.assertEqual(self.evidence(journal, stage), before)
+            journal.write_bytes(original)
+        self.assertEqual(purge_creation(*args, confirm=True)['status'], 'purged')
+        receipt = core.read_json(self.store.root / 'lifecycle' / journal.name)
+        self.assertNotIn('actors', receipt)
+        self.assertTrue(purge_creation(*args)['already_complete'])
+
+    def test_real_failed_import_never_adopts_a_replacement_image(self):
+        from stallionfs import _native_creation_purge as disposal
+        for resume in (False, True):
+            with self.subTest(resume=resume):
+                journal, stage, record = self.limited_import()
+                args = self.store.root, record['workspace'], record['transaction']
+                if resume:
+                    with patch.object(disposal, 'execute', side_effect=OSError('stop at manifest')):
+                        self.assertEqual(purge_creation(*args, confirm=True)['status'], 'interrupted')
+                    self.assertIn('disposal', core.read_json(journal))
+                image = stage / 'owned/image.sfs'
+                saved = self.base / record['workspace']
+                image.rename(saved)
+                image.write_bytes(b'unrelated file')
+                image.chmod(0o600)
+                before = self.evidence(journal, stage)
+                with patch.object(request, 'publish', side_effect=AssertionError('journal changed')), \
+                        patch.object(disposal, 'execute', side_effect=AssertionError('removal attempted')):
+                    for confirm in (False, True):
+                        result = purge_creation(*args, confirm=confirm)
+                        self.assertEqual(result['status'], 'blocked', result)
+                        self.assertEqual(result['code'], 'disposal-substitution', result)
+                        self.assertFalse(result['files_removed'])
+                        self.assertEqual(self.evidence(journal, stage), before)
+                        self.assertEqual(recovery.pair(saved.stat()), record['result']['identity']['file'])
+
+    def test_unexplained_image_after_clone_interruption_is_preserved(self):
+        journal, old = self.retained()
+        stage = Path(old['stage'])
+        image = stage / 'owned/image.sfs'
+        image.write_bytes(b'opaque failed candidate')
+        image.chmod(0o600)
+        before = self.evidence(journal, stage)
+        for confirm in (False, True):
+            result = purge_creation(self.store.root, old['workspace'], old['transaction'], confirm=confirm)
+            self.assertEqual(result['status'], 'blocked', result)
+            self.assertEqual(result['code'], 'unproved-image-ownership', result)
+            self.assertEqual(self.evidence(journal, stage), before)
+
     def test_complete_request_and_native_receipt(self):
-        result = self.create(name='a.b')
+        from stallionfs import _image
+        durable, observed = set(), {}
+        fsync = os.fsync
+        def synced(fd):
+            result = fsync(fd)
+            durable.add(tuple(recovery.pair(os.fstat(fd))))
+            return result
+        with patch.object(os, 'fsync', synced), \
+             patch.object(_image, 'create_from_tree', self.observe_import(observed, durable)):
+            result = self.create(name='a.b')
+        self.assertEqual(observed['callbacks'], [True])
+        self.assertTrue(result['host_cleanup_complete'])
+        self.assertIsNone(result['host_cleanup_error'])
         self.assertTrue(result['candidate_created'])
         stage = Path(result['retained_stage'])
         record = core.read_json(Path(result['journal'])); record.pop('format')
@@ -63,12 +268,18 @@ class CreationIntegration(CreationGit):
         self.assertFalse(verifier['child_pending'])
         spec = core.read_json(stage / 'create-spec.json'); spec.pop('format')
         self.assertEqual(record['phase'], 'complete')
+        self.assertEqual(record['input_cleanup'], 'complete')
+        self.assertEqual(record['scratch'], observed['scratch'])
+        self.assertNotIn('scratch', spec)
+        self.assertNotIn('input_cleanup', spec)
+        self.assertEqual({name: (stage / name).read_bytes() for name in observed['controls']}, observed['controls'])
         self.assertEqual(record['spec_digest'], request.digest(spec))
         self.assertEqual(core.read_json(stage / 'native-create'), {'format': 1, **request.marker(record)})
         self.assertEqual(spec['budget'], request.DEFAULT_BUDGET)
         self.assertFalse(result['native_image_result']['budget_explicit'])
         self.assertEqual(len(result['native_image_result']['resources']['budget']), 6)
         self.assertFalse((stage / 'input').exists())
+        self.assertFalse(any((stage / name).exists() for name in request.SCRATCH_NAMES))
         observed = recovery.inventory(self.store.root, record['workspace'])
         self.assertEqual(observed['entries'][-1]['status'], 'candidate', observed)
 
@@ -435,13 +646,11 @@ class CreationIntegration(CreationGit):
         context = multiprocessing.get_context('fork')
         for checkpoint in ('authority', 'input', 'backing', 'marker', 'stage', 'completion'):
             with self.subTest(checkpoint=checkpoint):
-                journal, old = self.retained()
-                stage = Path(old['stage'])
-                repo = stage / 'input/repo'; repo.mkdir()
+                journal, stage, old = self.limited_import()
+                repo = stage / 'input/repo'
                 outside = self.base / ('outside-' + checkpoint); outside.write_bytes(b'outside retained')
                 (repo / 'escape').symlink_to(outside)
                 os.link(outside, repo / 'linked')
-                image = stage / 'owned/image.sfs'; image.write_bytes(b'opaque failed candidate'); image.chmod(0o600)
                 reader, writer = context.Pipe(duplex=False)
                 def child():
                     import signal

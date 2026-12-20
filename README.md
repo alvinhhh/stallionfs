@@ -91,7 +91,22 @@ Source and editable installs build a pinned private Git dependency targeting mac
 
 ## Performance
 
-[Native image benchmarks](tests/perf/image-workloads.md) compare two StallionFS revisions on Apple silicon and Intel. The tests cover offline imports, directory reads, SQLite saves, sparse files, resource forks and verification. They report elapsed time, CPU, memory, image growth and local I/O.
+[Offline C image measurements](tests/perf/image-workloads.md) compared
+[a708e110d616](https://github.com/alvinhhh/stallionfs/commit/a708e110d6163b12bc7786b3af5092a1b71c91bb)
+→ [f9152ab4f51c](https://github.com/alvinhhh/stallionfs/commit/f9152ab4f51cc777667e8e9f620e9563c77c4efb)
+on three hosted Apple silicon and Intel Macs, with 24 workloads and ten pairs
+each. The candidate was faster in 718/720 elapsed pairs and used less CPU in
+720/720 pairs. Per-machine medians of equally weighted workload speedup ratios
+ranged from 3.36–6.45× elapsed and 4.69–7.09× CPU. These are not combined
+application speedups or native-tool comparisons.
+
+[Memory and read outcomes were mixed](tests/perf/image-workloads.md#results-across-workloads).
+Peak RSS increased in 5/24, 11/24 and 9/24 workloads on macOS 15 arm64,
+macOS 27 arm64 and macOS 26 Intel respectively. On each machine, read bytes
+were lower/equal/higher in 13/8/3 workloads. The measurements cover the C image
+API and importer, excluding mounted FSKit requests, installed command startup,
+network transfers and other filesystems. They do not qualify current source
+or an installed release.
 
 [November 15: three private CLI document-clone comparisons against ditto](docs/performance-cli167-ditto-20261115.md).
 

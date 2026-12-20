@@ -8,6 +8,7 @@
 #include <string.h>
 #include <sys/acl.h>
 #include <sys/stat.h>
+#include <sys/mount.h>
 #include <sys/mman.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <sys/xattr.h>
@@ -41,7 +42,9 @@ _Static_assert(sizeof(identity_slot)==16, "import identity slot");
 typedef struct {
     const sfs_import_options *options;
     sfs_import_report *report;
-    int root, destination, stage, inventory, values, ranges, names;
+    int root, destination, stage, input, inventory, values, ranges, names;
+    const sfs_import_scratch *scratch;
+    struct stat before[SFS_IMPORT_SCRATCH_FILES];
     uint64_t count, value_end, range_end, current, directory_scratch;
     identity_slot *identities;
     size_t identity_capacity, identity_used;
@@ -217,11 +220,14 @@ static int open_absolute(importer *c, const char *path) {
     }
     return fd;
 }
+static int private_directory(const struct stat *st) {
+    return S_ISDIR(st->st_mode) && st->st_uid==geteuid() && (st->st_mode&07777)==0700;
+}
 static int identity_fd(importer *c, int fd, const uint64_t pair[2], int private) {
     struct stat st;
     if (fstat(fd,&st)) return fail(c,"io",errno);
     if (!S_ISDIR(st.st_mode) || (uint64_t)st.st_dev != pair[0] || (uint64_t)st.st_ino != pair[1] ||
-        (private && (st.st_uid != geteuid() || (st.st_mode & 0777) != 0700))) return fail(c,"unsafe-path",ESTALE);
+        (private && !private_directory(&st))) return fail(c,"unsafe-path",ESTALE);
     return 0;
 }
 /* Reopen one path using record-parent offsets and one held directory at a time.
@@ -466,7 +472,12 @@ static int attributes(importer *c,int fd,record *r,enum attribute_pass pass) {
         return pass==VALUE_COMPARE ? verify_attribute_names(c,r,NULL,0) : 0;
     }
     size_t mapped=(size_t)length;
-    if (ftruncate(c->names,(off_t)mapped)) return fail(c,"io",errno);
+    if (c->scratch) {
+        /* This file also holds directory runs. Only extend it for the mapping. */
+        struct stat st;
+        if (fstat(c->names,&st)) return fail(c,"io",errno);
+        if (st.st_size<length && transfer(c,c->names,"",1,mapped-1,1)) return -1;
+    } else if (ftruncate(c->names,(off_t)mapped)) return fail(c,"io",errno);
     char *names=mmap(NULL,mapped,PROT_READ|PROT_WRITE,MAP_SHARED,c->names,0);
     if (names==MAP_FAILED) return fail(c,"io",errno);
     if (mapped>c->report->xattr_names_scratch_high_water) c->report->xattr_names_scratch_high_water=mapped;
@@ -1219,36 +1230,99 @@ static int compare(importer *c) {
         return fail(c,"verification-mismatch",EIO);
     return 0;
 }
+const char *const sfs_import_scratch_names[SFS_IMPORT_SCRATCH_FILES] = {
+    "native-inventory", "native-values", "native-ranges", "native-xattr-names"
+};
+static int same_directory(const struct stat *a,const struct stat *b) {
+    return a->st_dev==b->st_dev && a->st_ino==b->st_ino;
+}
+/* Both layouts retain the original parents. Reopening the named endpoints
+ * alone would miss a repo moved into a replacement input directory. */
+static int import_directories(importer *c) {
+    const sfs_import_options *o=c->options;
+    const sfs_import_scratch *s=c->scratch;
+    struct stat input,stage,repo_parent,input_parent,destination_parent;
+    if (identity_fd(c,c->root,o->source_identity,0) || identity_fd(c,c->destination,o->destination_identity,1)) return -1;
+    if (fstat(c->input,&input) || fstat(c->stage,&stage) ||
+        fstatat(c->root,"..",&repo_parent,AT_SYMLINK_NOFOLLOW) ||
+        fstatat(c->input,"..",&input_parent,AT_SYMLINK_NOFOLLOW) ||
+        fstatat(c->destination,"..",&destination_parent,AT_SYMLINK_NOFOLLOW))
+        return fail(c,"io",errno);
+    if (!private_directory(&input) || !private_directory(&stage) ||
+        !same_directory(&input,&repo_parent) || !same_directory(&stage,&input_parent) ||
+        !same_directory(&stage,&destination_parent) ||
+        (uint64_t)input.st_ino==o->destination_identity[1] || o->source_identity[1]==o->destination_identity[1])
+        return fail(c,"unsafe-path",ESTALE);
+    if (s && ((uint64_t)input.st_dev!=s->parent[0] || (uint64_t)input.st_ino!=s->parent[1] ||
+        s->repository[0]!=o->source_identity[0] || s->repository[1]!=o->source_identity[1] ||
+        s->parent[0]!=s->repository[0] || s->parent[0]!=o->destination_identity[0] || input.st_dev!=stage.st_dev))
+        return fail(c,"unsafe-path",ESTALE);
+    if (empty_acl(c,c->stage) || empty_acl(c,c->destination)) return -1;
+    return empty_acl(c,c->input);
+}
+static int scratch_stat(importer *c,const struct stat *st,const uint64_t pair[2],int empty) {
+    if (!S_ISREG(st->st_mode) || st->st_uid!=geteuid() || (st->st_mode&07777)!=0600 ||
+        st->st_nlink!=1 || (empty && st->st_size) || (uint64_t)st->st_dev!=c->scratch->parent[0] ||
+        (uint64_t)st->st_dev!=pair[0] || (uint64_t)st->st_ino!=pair[1])
+        return fail(c,"unsafe-path",ESTALE);
+    return 0;
+}
+enum scratch_phase { SCRATCH_OPEN, SCRATCH_READY, SCRATCH_BEFORE, SCRATCH_AFTER, SCRATCH_RETURN };
+static int scratch_files(importer *c,enum scratch_phase phase) {
+    if (import_directories(c)) return -1;
+    int *fds[]={&c->inventory,&c->values,&c->ranges,&c->names};
+    if (!c->scratch) {
+        if (phase!=SCRATCH_OPEN) return 0;
+        for (unsigned i=0;i<SFS_IMPORT_SCRATCH_FILES;i++) {
+            *fds[i]=openat(c->stage,sfs_import_scratch_names[i],O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
+            if (*fds[i]<0) return fail(c,"io",errno);
+        }
+        return 0;
+    }
+    if (phase==SCRATCH_OPEN) {
+        struct statfs fs;
+        if (fstatfs(c->input,&fs)) return fail(c,"io",errno);
+        if (!(fs.f_flags&MNT_LOCAL) || (fs.f_flags&MNT_RDONLY) || strcmp(fs.f_fstypename,"apfs"))
+            return fail(c,"unsafe-path",ENOTSUP);
+        struct stat existing;
+        if (!fstatat(c->destination,"image.sfs",&existing,AT_SYMLINK_NOFOLLOW)) return fail(c,"unsafe-path",EEXIST);
+        if (errno!=ENOENT) return fail(c,"io",errno);
+    }
+    for (unsigned i=0;i<SFS_IMPORT_SCRATCH_FILES;i++) {
+        const char *name=sfs_import_scratch_names[i];
+        const uint64_t *pair=c->scratch->files[i];
+        struct stat named,held;
+        for (unsigned j=0;j<i;j++)
+            if (pair[1]==c->scratch->files[j][1]) return fail(c,"unsafe-path",EINVAL);
+        if (fstatat(c->input,name,&named,AT_SYMLINK_NOFOLLOW)) return fail(c,"unsafe-path",errno);
+        if (scratch_stat(c,&named,pair,phase<=SCRATCH_READY)) return -1;
+        if (phase==SCRATCH_OPEN) {
+            *fds[i]=openat(c->input,name,O_RDWR|O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC);
+            if (*fds[i]<0) return fail(c,"io",errno);
+        }
+        if (fstat(*fds[i],&held)) return fail(c,"io",errno);
+        if (scratch_stat(c,&held,pair,phase<=SCRATCH_READY) || empty_acl(c,*fds[i])) return -1;
+        /* The callback must not change even the contents of a retained inode. */
+        if (phase==SCRATCH_BEFORE) c->before[i]=held;
+        if (phase==SCRATCH_AFTER && !stable_stat(&c->before[i],&held)) return fail(c,"unsafe-path",ESTALE);
+    }
+    return 0;
+}
 static int setup(importer *c) {
     c->root=open_absolute(c,c->options->source); if (c->root<0) return -1;
     c->destination=open_absolute(c,c->options->destination); if (c->destination<0) return -1;
     if (identity_fd(c,c->root,c->options->source_identity,0) || identity_fd(c,c->destination,c->options->destination_identity,1)) return -1;
     c->stage=openat(c->destination,"..",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
     if (c->stage<0) return fail(c,"io",errno);
-    int source_parent=openat(c->root,"..",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if (source_parent<0) return fail(c,"io",errno);
-    int source_stage=openat(source_parent,"..",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
-    if (source_stage<0) { fail(c,"io",errno); close_fd(c,source_parent); return -1; }
-    struct stat a,b,input,source,destination;
-    int failed=fstat(c->stage,&a) || fstat(source_stage,&b) || fstat(source_parent,&input) || fstat(c->root,&source) || fstat(c->destination,&destination);
-    if (failed) fail(c,"io",errno);
-    else if (a.st_dev!=b.st_dev || a.st_ino!=b.st_ino || input.st_ino==destination.st_ino || source.st_ino==destination.st_ino ||
-        a.st_uid!=geteuid() || (a.st_mode&0777)!=0700 || input.st_uid!=geteuid() || (input.st_mode&0777)!=0700)
-        failed=fail(c,"unsafe-path",EINVAL);
-    if (close_fd(c,source_stage)) failed=1;
-    if (close_fd(c,source_parent)) failed=1;
-    if (failed) return -1;
-    c->inventory=openat(c->stage,"native-inventory",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (c->inventory<0) return fail(c,"io",errno);
-    c->values=openat(c->stage,"native-values",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (c->values<0) return fail(c,"io",errno);
-    c->ranges=openat(c->stage,"native-ranges",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    if (c->ranges<0) return fail(c,"io",errno);
-    c->names=openat(c->stage,"native-xattr-names",O_RDWR|O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC,0600);
-    return c->names<0 ? fail(c,"io",errno) : 0;
+    c->input=openat(c->root,"..",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC);
+    if (c->input<0) return fail(c,"io",errno);
+    if (scratch_files(c,SCRATCH_OPEN) || named_directories(c)) return -1;
+    return scratch_files(c,SCRATCH_READY);
 }
 static void observe(importer *c) {
     struct stat st;
+    c->report->observed=0;
+    c->report->observed_identity[0]=c->report->observed_identity[1]=0;
     if (!fstatat(c->destination,"image.sfs",&st,AT_SYMLINK_NOFOLLOW)) {
         c->report->observed=1; c->report->observed_identity[0]=(uint64_t)st.st_dev; c->report->observed_identity[1]=(uint64_t)st.st_ino;
     }
@@ -1291,18 +1365,41 @@ static void failure_path(importer *c) {
     c->report->failure_path=path; c->report->failure_path_length=length;
 }
 void sfs_native_import(const sfs_import_options *options,sfs_import_report *report) {
+    sfs_native_import_with_scratch(options,NULL,report);
+}
+void sfs_native_import_with_scratch(const sfs_import_options *options,const sfs_import_scratch *scratch,sfs_import_report *report) {
     memset(report,0,sizeof(*report)); report->failed_record=NONE;
-    importer c={.options=options,.report=report,.root=-1,.destination=-1,.stage=-1,.inventory=-1,.values=-1,.ranges=-1,.names=-1,.current=NONE};
+    /* Neither callback may redirect the import by editing the caller's
+     * options, path buffers or verification limits. Keep the context live. */
+    sfs_import_options fixed=*options;
+    sfs_verify_budget budget;
+    char local_paths[2*PATH_MAX], *paths=local_paths;
+    options=&fixed;
+    importer c={.options=options,.report=report,.root=-1,.destination=-1,.stage=-1,.input=-1,.inventory=-1,.values=-1,.ranges=-1,.names=-1,.current=NONE};
+    sfs_import_scratch binding;
+    if (scratch) { binding=*scratch; c.scratch=&binding; }
     if (options->verification_budget && (!options->verification_budget->raw_cells ||
         !options->verification_budget->metadata_read_bytes || !options->verification_budget->metadata_hash_bytes ||
         !options->verification_budget->checks || !options->verification_budget->auxiliary_bytes ||
         !options->verification_budget->auxiliary_io_bytes)) { fail(&c,"verification-incomplete",EINVAL); goto done; }
     if (options->capacity<16384 || options->capacity%CELL || options->capacity>SFS_IMAGE_MAX || options->capacity>INT64_MAX) { fail(&c,"capacity",EINVAL); goto done; }
+    if (!options->source || !options->destination) { fail(&c,"unsafe-path",EINVAL); goto done; }
+    size_t src=strlen(options->source)+1, dst=strlen(options->destination)+1;
+    if (src>SIZE_MAX-dst) { fail(&c,"representation-limit",EOVERFLOW); goto done; }
+    if (src+dst>sizeof(local_paths)) {
+        paths=malloc(src+dst);
+        if (!paths) { fail(&c,"io",ENOMEM); goto done; }
+    }
+    memcpy(paths,options->source,src);
+    memcpy(paths+src,options->destination,dst);
+    fixed.source=paths;
+    fixed.destination=paths+src;
+    if (fixed.verification_budget) { budget=*fixed.verification_budget; fixed.verification_budget=&budget; }
     if (setup(&c) || inventory(&c) || validate_links(&c)) goto done;
     c.current=NONE;
-    if (named_directories(&c) || poll(&c)) goto done;
+    if (poll(&c) || named_directories(&c) || scratch_files(&c,SCRATCH_BEFORE)) goto done;
     if (!options->before_create || options->before_create(options->context)) { fail(&c,"publication-unknown",EIO); goto done; }
-    if (named_directories(&c)) goto done;
+    if (poll(&c) || named_directories(&c) || scratch_files(&c,SCRATCH_AFTER)) goto done;
     report->creation_attempted=1;
     sfs_metadata_initial root={.mode=S_IFDIR|0700,.uid=geteuid(),.gid=getegid()};
     enum sfs_status status=sfs_image_create_metadata_version(options->destination,"image.sfs",options->capacity,6,&root,&c.image,&report->creation);
@@ -1341,11 +1438,22 @@ done:
         else { report->close_attempted=1; sfs_image_close(c.image,&report->close); }
         c.image=NULL;
     }
-    if (c.destination>=0 && report->creation_attempted) observe(&c);
+    if (c.names>=0) {
+        named_directories(&c);
+        scratch_files(&c,SCRATCH_RETURN);
+    }
+    if (c.destination>=0 && report->creation_attempted) {
+        observe(&c);
+        if (report->candidate_complete && (!report->observed ||
+            report->observed_identity[0]!=report->commit.device ||
+            report->observed_identity[1]!=report->commit.inode))
+            fail(&c,"publication-unknown",ESTALE);
+    }
     failure_path(&c);
+    if (paths!=local_paths) free(paths);
     free(c.identities);
     free(c.pool);
     close_fd(&c,c.inventory); close_fd(&c,c.values); close_fd(&c,c.ranges); close_fd(&c,c.names);
-    close_fd(&c,c.root); close_fd(&c,c.destination); close_fd(&c,c.stage);
+    close_fd(&c,c.input); close_fd(&c,c.root); close_fd(&c,c.destination); close_fd(&c,c.stage);
     if (report->reason || report->cleanup_error) report->candidate_complete=0;
 }

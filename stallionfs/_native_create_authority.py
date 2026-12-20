@@ -72,26 +72,44 @@ def proof(origin, created):
     retry.actors({'stage': str(stage), 'actors': rows}, spec, pending=False)
     for row, code in zip(rows, (0, 0, 0, 1, 0)):
         require(row['returncode'] == code and row['outcome'] == ('success' if code == 0 else 'error'), 'unverified-writer')
-    preflight = value['preflight']
+    validate_preflight(spec, value['preflight'])
+    return value
+
+
+def _validate_discovery(inventory, profile, host):
+    require(type(inventory) is dict and type(inventory.get('modules')) is list, 'unverified-writer')
+    module = str(host.parent.parent.parent / 'Contents/Extensions/StallionFS.appex')
+    # Only the stage validator has the original plist for an independent comparison.
+    # Recover the declarations from the requested module, even in a mixed inventory.
+    row = next((item for item in inventory['modules'] if type(item) is dict
+                and item.get('bundle_id') == profile['bundle'] and item.get('url') == module), None)
+    require(row is not None and _native._version(row.get('minimum_os')) is not None
+            and _native.discovery_error(inventory, profile, module, row.get('version'),
+                                        row['minimum_os']) is None, 'unverified-writer')
+
+
+def validate_preflight(spec, preflight):
+    from . import _native_create_request as request
+    stage = Path(spec['stage'])
     expected = {'helpers', 'child_pending'} | ({'discovery'} if spec['install'] else set())
     require(type(preflight) is dict and set(preflight) == expected, 'unverified-writer')
     helpers = preflight['helpers']
     commands = [('verify-package', _native.package_argv(spec['host']))]
     if spec['install']:
-        commands.append(('discover', [spec['host'], '--discover-json']))
-        discovery = preflight['discovery']
-        require(type(discovery) is dict and discovery.get('protocol') == 1 and discovery.get('ok') is True
-                and type(discovery.get('modules')) is list, 'unverified-writer')
+        host = Path(spec['host'])
+        require(host.is_absolute(), 'unverified-writer')
+        commands.append(('discover', [str(host), '--discover-json']))
+        _validate_discovery(preflight['discovery'], _native.PROFILES[spec['profile']], host)
     require(type(helpers) is list and len(helpers) == len(commands), 'unverified-writer')
     _native.check_helpers({'protocol': request.PROTOCOL, **preflight}, {label for label, _ in commands})
     for index, (row, (label, argv)) in enumerate(zip(helpers, commands)):
         directory = stage / 'discovery' / f'{index:02}-{label}'
         require(row['label'] == label and row['argv'] == argv and row['outcome'] == 'success'
+                and (label != 'discover' or type(row.get('output_bytes')) is int and row['output_bytes'] > 0)
                 and row['returncode'] == 0 and row.get('cwd') == str(stage / 'discovery')
                 and row.get('environment') == 'native-preflight-empty-environment-v3'
                 and row['stdout'] == str(directory / 'stdout') and row['stderr'] == str(directory / 'stderr'),
                 'unverified-writer')
-    return value
 
 
 def installed(path, metadata):

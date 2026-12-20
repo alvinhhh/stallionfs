@@ -25,3 +25,14 @@ These notes cover the 0.7.0 source candidate. The signed release is pending.
   The runs passed 8/37, 7/37, and 8/37 cases: **RELEASE GATE: NOT QUALIFIED**.
   Cases for the 2 GB, 10 GB, and 50 GB fixtures were not collected and
   counted as failures.
+- Creation recovery records input and scratch ownership before import and
+  journals successful input cleanup before installation. Exact continuation
+  can finish interrupted cleanup or one replacement reservation without
+  reusing the original partial input. See
+  [retained native creations](usage.md#retained-native-creations).
+- Failed-create purge previews eligibility and rechecks ownership and writer
+  evidence on permanent confirmation. Unproved or substituted files remain
+  blocked. Historical default policies refuse replacement, while historical
+  explicit limits require matching runtime and request evidence. Historical
+  unbound scratch remains preserved. These source safeguards add no signed,
+  mounted, performance or distribution qualification.

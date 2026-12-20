@@ -266,6 +266,12 @@ mutators; keep its controller supervising it. Timeout/interruption never means
 that the OS rolled the operation back. Installation recovery before first mount
 uses a new guard of the retained image; it does not repeat import or rename.
 
+### Retained native creations
+
+Creation continuation handles candidates before first mount. It is separate
+from [workspace rollback recovery](#snapshots-and-rollback) and from deliberate
+failed-create disposal below.
+
 Inspect retained creation evidence with `sfs creations` or `sfs creations ID`.
 For a verified candidate, copy its reported `transaction` into
 `sfs creations ID --continue TRANSACTION`. This installs the retained resource
@@ -275,23 +281,56 @@ mounted repository. Once mounting has been attempted, continuation reports
 `already-installed` with a `mount-state` handoff; follow the mount/unmount
 instructions above.
 
-For an eligible interrupted pre-install request, the same continuation command
-creates one fresh replacement from the original prepared seed and reports both
-IDs. It preserves the interrupted attempt. Repeating the old command follows
-that same replacement; an interrupted replacement requires its own ID for a
-new explicit attempt. Lost or pending helper receipts can block continuation.
+If a verified import stopped during input cleanup, retain the journal, candidate
+proof and remaining input. Run `sfs creations ID --continue TRANSACTION` with
+the original IDs to finish only the recorded cleanup and installation. Missing
+ownership evidence, substituted files, unexpected siblings or an absence not
+authorized by the saved cleanup step block continuation. Do not remove files or
+edit records to make it proceed.
 
-To inspect deliberate disposal of an abandoned pre-install attempt:
+For an eligible interrupted pre-install request without a complete candidate,
+the same continuation command creates one fresh replacement from the original
+prepared seed and reports both IDs. It preserves the original attempt and never
+reuses its partial input. Repeat the original command to finish an interrupted
+replacement reservation. Once that child has been attempted, a further explicit
+attempt uses the child's own ID and transaction, not the parent's IDs.
+Lost or pending helper receipts can block continuation.
+
+Historical default import policies refuse replacement with
+`budget-policy-changed` before reserving a child. Historical requests with all
+six explicit limits may continue only under the matching qualified runtime and
+unchanged request evidence. The limits remain unchanged. Historical requests
+without `input_contract` cannot acquire scratch cleanup authority by adding
+`scratch` or `input_cleanup` fields. Preserve unbound files, publication remnants
+and historical scratch at the stage root. Names alone never establish ownership.
+See [storage and recovery](storage.md#installed-owned-native-workspaces) for the evidence
+requirements.
+
+To preview deliberate disposal of an abandoned pre-install attempt
 
 ```sh
 sfs --root PATH creations ID --purge TRANSACTION
 sfs --root PATH creations ID --purge TRANSACTION --confirm
 ```
 
-The first command is read-only. Confirmation permanently deletes only the
-eligible attempt's retained files. A process that may still write, unknown
-ownership, changed controls or an installed image prevents disposal. The original
-ID and any replacement mapping remain inspectable after completion.
+The first command only reports current eligibility. It grants no later deletion
+authority. `--confirm` permanently deletes only the eligible attempt's bound
+files and rechecks ownership, writer evidence, controls and remaining entries,
+including after mount inspection. A process that may still write, unknown
+ownership, changed controls or an installed image prevents disposal.
+
+Failed-import disposal requires recorded ownership of the input and scratch.
+A remaining `owned/image.sfs` also needs a creation receipt and final observation
+identifying that same file. A pre-existing backing, missing observation or
+published candidate metadata blocks this disposal route. Preserve the files and
+diagnostics when refused. A complete candidate uses continuation instead.
+
+If disposal is interrupted, some files may already be gone. Inspect with
+`sfs creations ID`, then repeat the exact purge command with `--confirm` to
+resume authorized removal. Continuation does not resume deletion. If purge
+reports `child-bootstrap-incomplete` before deletion starts, continue the
+original parent transaction to finish its replacement reservation first.
+The original ID and replacement mapping remain inspectable after completion.
 
 Place global options before the command: `sfs --root PATH --json creations ID`.
 Complete all-store inspection exits 0, including retained or blocked entries.

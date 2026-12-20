@@ -34,10 +34,12 @@ PREDECESSOR_CREATE_BUDGET = {
     'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
     'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
 }
+PREVIOUS_CREATE_BUDGET = dict(PREDECESSOR_CREATE_BUDGET,
+    implementation_sha256='bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841')
 CANDIDATE_CREATE_BUDGET = {
     'policy': 'finite-traversal-v2-derived',
-    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
-    'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841',
+    'header_sha256': 'fdc0e99ed384381bd60ef0058e1bcab2b7c33e7a50a2cc18aaede9cf01f8c30b',
+    'implementation_sha256': 'eda139bb114542b03d9736a182b4144368ebe649988e3b9836f0a5a1f792df05',
 }
 # Exact fd655b9609296329978356582ce0404fa1e86363 Python validator closure.
 # Only changed modules need frozen data files; shared checkout sources are pinned too.
@@ -59,6 +61,7 @@ PREDECESSOR_VALIDATOR_SHA256 = {
     '_native_create_git': '7c55bdcff4f53cd6e0cc2ec2a58e7b8cced1c3a6b64e8279a6d5020ce4f97dbf',
 }
 PREDECESSOR_FROZEN_SOURCES = (
+    'core', '_native',
     '_native_binding', '_native_create_request', '_native_create_authority',
     '_native_create_recovery', '_native_create_retry',
 )
@@ -1375,7 +1378,11 @@ class PopulatedUpgrade(Upgrade):
         other = dict(module, bundle_id='com.example.other', signing_identifier='com.example.other',
                      url='/inert/Other.appex', enabled=False, short_name='other')
         inventory = dict(protocol=1, ok=True, modules=[module, other])
-        if discovery_fault == 'missing-minimum-os':
+        if discovery_fault == 'empty-inventory':
+            inventory['modules'] = []
+        elif discovery_fault == 'wrong-module-path':
+            module['url'] = '/Other.app/Contents/Extensions/StallionFS.appex'
+        elif discovery_fault == 'missing-minimum-os':
             del module['minimum_os']
         elif discovery_fault == 'mismatched-minimum-os':
             module['minimum_os'] = '27.0'
@@ -1671,9 +1678,17 @@ class PopulatedUpgrade(Upgrade):
         self.assertEqual(entries[str(native)]['status'], 'recognized-offline-native')
         self.assertFalse(entries[str(native)]['blocking'])
 
+    def test_same_artifact_remove_blocks_completed_create_empty_inventory(self):
+        fixture = self.completed_create_store(discovery_fault='empty-inventory')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
+
+    def test_same_artifact_remove_blocks_completed_create_wrong_module_path(self):
+        fixture = self.completed_create_store(discovery_fault='wrong-module-path')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
+
     def test_same_artifact_remove_blocks_completed_create_missing_discovery_minimum_os(self):
         fixture = self.completed_create_store(discovery_fault='missing-minimum-os')
-        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
 
     def test_same_artifact_remove_blocks_completed_create_mismatched_discovery_minimum_os(self):
         fixture = self.completed_create_store(discovery_fault='mismatched-minimum-os')
@@ -1685,15 +1700,15 @@ class PopulatedUpgrade(Upgrade):
 
     def test_same_artifact_remove_blocks_completed_create_invalid_unrelated_discovery_module(self):
         fixture = self.completed_create_store(discovery_fault='unrelated-module-field-type')
-        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
 
     def test_same_artifact_remove_blocks_completed_create_boolean_discovery_protocol(self):
         fixture = self.completed_create_store(discovery_fault='boolean-protocol')
-        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
 
     def test_same_artifact_remove_blocks_completed_create_float_discovery_protocol(self):
         fixture = self.completed_create_store(discovery_fault='float-protocol')
-        self.assert_completed_create_discovery_blocked(*fixture, 'creation-stage-discovery')
+        self.assert_completed_create_discovery_blocked(*fixture, 'unverified-writer')
 
     def assert_completed_create_discovery_streams(self, native, stdout_size):
         created = json.loads((native/'native-create.json').read_bytes())
@@ -2397,13 +2412,19 @@ class PopulatedUpgrade(Upgrade):
         self.assertFalse(list(self.controls.glob('step-*.json')))
 
     def test_post_upgrade_remove_refuses_coherent_old_budget_on_candidate_create(self):
+        self.assert_candidate_budget_refused(PREDECESSOR_CREATE_BUDGET)
+
+    def test_post_upgrade_remove_refuses_previous_default_on_candidate_create(self):
+        self.assert_candidate_budget_refused(PREVIOUS_CREATE_BUDGET)
+
+    def assert_candidate_budget_refused(self, budget):
         old_workspace, old_stage = self.staged_upgrade()
         self.finish_upgrade_cli()
         seed, = (self.store/'seeds').iterdir()
         candidate = o.upgrade_authority(self.session, 'candidate')
         workspace, stage = self.add_completed_create(seed.name, candidate, workspace='3'*32,
-            transaction='4'*32, budget=PREDECESSOR_CREATE_BUDGET)
-        writer = self.assert_completed_create_policy(workspace, stage, PREDECESSOR_CREATE_BUDGET)
+            transaction='4'*32, budget=budget)
+        writer = self.assert_completed_create_policy(workspace, stage, budget)
         self.assertEqual(writer['spec']['runtime'], self.session['candidate']['store_runtime'])
         self.assert_completed_create_policy(old_workspace, old_stage, PREDECESSOR_CREATE_BUDGET)
         baseline = json.loads((self.controls/'baseline.json').read_bytes())

@@ -88,9 +88,10 @@ class Workspaces(unittest.TestCase):
         from stallionfs import _native, _native_create_git
         from stallionfs.core import read_json, sync_directory
         from stallionfs.lifecycle import replace_json
+        from native_writer_fixture import discovery_inventory
         state = {'rows': {}, 'commands': [], 'helper_commands': [], 'observed_fds': set(), 'sequence': 0}
         host = self.base / 'Fixture.app/Contents/MacOS/StallionFS'
-        inventory = {'protocol': 1, 'ok': True, 'modules': []}
+        inventory = discovery_inventory(host, 'production')
         if not host.exists():
             host.parent.mkdir(parents=True, mode=0o700)
             host.write_text('#!' + sys.executable + ' -IB\nimport sys\n'
@@ -295,6 +296,213 @@ class Workspaces(unittest.TestCase):
         self.assertIs(read_json(retained)['child_pending'], False)
         self.assertNotIn('helpers', read_json(journal))
         self.assertNotIn('child_pending', read_json(journal))
+
+    def native_creation_evidence(self, journal, stage):
+        import stat
+        result = {}
+        for path in (journal, stage, *sorted(stage.rglob('*'))):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode):
+                with path.open('rb') as stream:
+                    content = hashlib.file_digest(stream, 'sha256').hexdigest()
+            else:
+                content = os.readlink(path) if path.is_symlink() else None
+            result[str(path)] = (info.st_dev, info.st_ino, info.st_mode, info.st_nlink,
+                                 info.st_size, info.st_mtime_ns, content)
+        return result
+
+    def test_native_install_waits_for_input_cleanup_before_and_after_deletion(self):
+        from stallionfs import core, _image, _native
+        from stallionfs import _native_create_recovery as recovery, _native_create_request as request
+        seed = self.prepare()
+        for after_delete in (False, True):
+            with self.subTest(after_delete=after_delete), self.native_controller_fixture() as state:
+                rmdir = os.rmdir
+                injected = []
+                def fail_input(path, *args, **kwargs):
+                    if str(path) == 'input' and not injected:
+                        injected.append(True)
+                        if after_delete:
+                            rmdir(path, *args, **kwargs)
+                        raise OSError(errno.EIO, 'input cleanup interrupted')
+                    return rmdir(path, *args, **kwargs)
+                with patch.object(os, 'rmdir', fail_input), patch.object(_native, 'install_candidate') as install:
+                    with self.assertRaises(OSError) as caught:
+                        self.store._build_owned_native_candidate(seed['id'], native_capacity_gib=1,
+                                                                 install_profile='production')
+                    install.assert_not_called()
+                self.assertEqual(injected, [True])
+                receipt = core.native_failure_details(caught.exception)
+                self.assertTrue(receipt['candidate_created'])
+                self.assertTrue(receipt['image_verified'])
+                self.assertEqual(receipt['outcome'], 'candidate-created')
+                self.assertFalse(receipt['host_cleanup_complete'])
+                self.assertEqual(receipt['host_cleanup_errno'], errno.EIO)
+                self.assertIn('input cleanup interrupted', receipt['host_cleanup_error'])
+                journal, stage = Path(receipt['journal']), Path(receipt['retained_stage'])
+                record = core.read_json(journal)
+                self.assertEqual(record['phase'], 'complete')
+                self.assertEqual(record['input_cleanup'], 'input')
+                self.assertEqual((stage / 'input').exists(), not after_delete)
+                self.assertFalse((stage / 'input/repo').exists())
+                self.assertFalse(any((stage / 'input' / name).exists() for name in request.SCRATCH_NAMES))
+                self.assertTrue((stage / 'owned/native-create.json').is_file())
+                final = self.store.root / 'workspaces' / record['workspace']
+                self.assertFalse(final.exists())
+                controls = {name: (stage / name).read_bytes() for name in ('native-create', 'create-spec.json')}
+                before = self.native_creation_evidence(journal, stage)
+                inspected = recovery.inventory(self.store.root, record['workspace'])
+                self.assertTrue(inspected['inventory_complete'], inspected)
+                self.assertEqual(inspected['entries'][-1]['status'], 'candidate', inspected)
+                self.assertEqual(self.native_creation_evidence(journal, stage), before)
+                published, publish = [], request.publish
+                def tracked(a, path, value):
+                    result = publish(a, path, value)
+                    if path == journal:
+                        published.append(copy.deepcopy(value))
+                    return result
+                with patch.object(_image, 'create_from_tree', side_effect=AssertionError('candidate rebuilt')), \
+                     patch.object(core, 'clone_tree', side_effect=AssertionError('input recloned')), \
+                     patch.object(request, 'publish', tracked):
+                    result = recovery.continue_creation(self.store.root, record['workspace'], record['transaction'])
+                self.assertEqual(result['status'], 'installed-unmounted', result)
+                self.assertEqual((result['workspace'], result['transaction']), (record['workspace'], record['transaction']))
+                self.assertEqual(Path(result['path']), final)
+                self.assertTrue(any(row.get('input_cleanup') == 'complete' and row['phase'] == 'install'
+                                    for row in published), published)
+                self.assertFalse(journal.exists())
+                self.assertFalse((stage / 'input').exists())
+                self.assertFalse((stage / 'owned').exists())
+                self.assertFalse(any((stage / name).exists() for name in request.SCRATCH_NAMES))
+                self.assertEqual({name: (stage / name).read_bytes() for name in controls}, controls)
+                self.assertEqual(core.read_json(final / 'meta.json')['state'], 'installed')
+                self.assertFalse(core.read_json(final / 'native-install.json')['first_mount_attempted'])
+                self.assertEqual(state['commands'], [])
+                again = recovery.continue_creation(self.store.root, record['workspace'], record['transaction'])
+                self.assertEqual(again['status'], 'installed-unmounted', again)
+                self.assertTrue(again['already_installed'])
+                self.assertEqual(state['commands'], [])
+
+    def test_native_cleanup_controller_death_resumes_same_request(self):
+        import multiprocessing
+        from stallionfs import core, _image
+        from stallionfs import _native_create_recovery as recovery, _native_create_request as request
+        context = multiprocessing.get_context('fork')
+        seed = self.prepare()
+        name = request.SCRATCH_NAMES[-1]
+        for checkpoint in ('authorized', 'removed'):
+            with self.subTest(checkpoint=checkpoint), self.native_controller_fixture() as state:
+                before = set((self.store.root / 'journals').glob('*.json'))
+                reader, writer = context.Pipe(duplex=False)
+                def child():
+                    publish, unlink = request.publish, os.unlink
+                    def stop():
+                        writer.send(checkpoint)
+                        signal.pause()
+                    def published(a, path, value):
+                        result = publish(a, path, value)
+                        if checkpoint == 'authorized' and value.get('input_cleanup') == name:
+                            stop()
+                        return result
+                    def removed(path, *args, **kwargs):
+                        result = unlink(path, *args, **kwargs)
+                        if checkpoint == 'removed' and str(path) == name:
+                            stop()
+                        return result
+                    with patch.object(request, 'publish', published), patch.object(os, 'unlink', removed):
+                        self.store._build_owned_native_candidate(seed['id'], native_capacity_gib=1,
+                                                                 install_profile='production')
+                process = context.Process(target=child)
+                process.start(); writer.close()
+                try:
+                    self.assertTrue(reader.poll(20), checkpoint)
+                    self.assertEqual(reader.recv(), checkpoint)
+                finally:
+                    if process.is_alive():
+                        process.kill()
+                    process.join(10)
+                    reader.close()
+                    self.assertFalse(process.is_alive())
+                    self.assertEqual(process.exitcode, -signal.SIGKILL)
+                    process.close()
+                journal, = set((self.store.root / 'journals').glob('*.json')) - before
+                record = core.read_json(journal)
+                stage = Path(record['stage'])
+                self.assertEqual(record['phase'], 'complete')
+                self.assertEqual(record['input_cleanup'], name)
+                self.assertEqual((stage / 'input' / name).exists(), checkpoint == 'authorized')
+                self.assertTrue(record['result']['candidate_complete'])
+                controls = {key: (stage / key).read_bytes() for key in ('create-spec.json', 'native-create')}
+                before_retry = self.native_creation_evidence(journal, stage)
+                inspected = recovery.inventory(self.store.root, record['workspace'])
+                self.assertEqual(inspected['entries'][-1]['status'], 'candidate', inspected)
+                self.assertEqual(self.native_creation_evidence(journal, stage), before_retry)
+                with patch.object(_image, 'create_from_tree', side_effect=AssertionError('candidate rebuilt')), \
+                     patch.object(core, 'clone_tree', side_effect=AssertionError('input recloned')):
+                    result = recovery.continue_creation(self.store.root, record['workspace'], record['transaction'])
+                self.assertEqual(result['status'], 'installed-unmounted', result)
+                self.assertEqual((result['workspace'], result['transaction']), (record['workspace'], record['transaction']))
+                self.assertFalse(journal.exists())
+                self.assertFalse((stage / 'input').exists())
+                self.assertEqual({key: (stage / key).read_bytes() for key in controls}, controls)
+                self.assertEqual(state['commands'], [])
+
+    def test_native_cleanup_contradictions_preserve_evidence_and_block_install(self):
+        from stallionfs import core, _image, _native
+        from stallionfs import _native_create_recovery as recovery, _native_create_request as request
+        from stallionfs.lifecycle import replace_json
+        seed = self.prepare()
+        pending = request.SCRATCH_NAMES[-2]
+        with self.native_controller_fixture() as state:
+            unlink = os.unlink
+            def fail_pending(path, *args, **kwargs):
+                if str(path) == pending:
+                    raise OSError(errno.EACCES, 'retain cleanup evidence')
+                return unlink(path, *args, **kwargs)
+            with patch.object(os, 'unlink', fail_pending):
+                receipt = self.store._build_owned_native_candidate(seed['id'], native_capacity_gib=1)
+            self.assertTrue(receipt['candidate_created'])
+            self.assertFalse(receipt['host_cleanup_complete'])
+            journal, stage = Path(receipt['journal']), Path(receipt['retained_stage'])
+            record = core.read_json(journal); record.pop('format')
+            self.assertEqual(record['input_cleanup'], pending)
+            self.assertFalse((stage / 'input' / request.SCRATCH_NAMES[-1]).exists())
+            cases = ('parent', 'repository', 'duplicate-file', 'extra-input', 'extra-stage',
+                     'missing-before-authorization', 'reappeared-after-confirmation')
+            for case in cases:
+                with self.subTest(case=case):
+                    changed = copy.deepcopy(record)
+                    added, held = None, None
+                    if case in ('parent', 'repository'):
+                        changed['scratch'][case][1] += 1
+                    elif case == 'duplicate-file':
+                        changed['scratch']['files'][pending] = changed['scratch']['files'][request.SCRATCH_NAMES[0]]
+                    elif case in ('extra-input', 'extra-stage', 'reappeared-after-confirmation'):
+                        added = stage / ('input' if case != 'extra-stage' else '') / (
+                            request.SCRATCH_NAMES[-1] if case == 'reappeared-after-confirmation' else 'unrecognized')
+                        added.write_bytes(b'preserve unrelated bytes'); added.chmod(0o600)
+                    else:
+                        path = stage / 'input' / request.SCRATCH_NAMES[0]
+                        saved = self.base / 'retained-inventory'
+                        path.rename(saved); held = (path, saved)
+                    replace_json(journal, changed)
+                    try:
+                        before_refusal = self.native_creation_evidence(journal, stage)
+                        with patch.object(_image, 'create_from_tree', side_effect=AssertionError('effect after refusal')), \
+                             patch.object(_native, 'install_candidate', side_effect=AssertionError('install after refusal')):
+                            result = recovery.continue_creation(self.store.root, record['workspace'], record['transaction'])
+                        self.assertEqual(result['status'], 'blocked', result)
+                        self.assertEqual(self.native_creation_evidence(journal, stage), before_refusal)
+                        self.assertFalse((self.store.root / 'workspaces' / record['workspace']).exists())
+                        if added is not None:
+                            self.assertEqual(added.read_bytes(), b'preserve unrelated bytes')
+                    finally:
+                        if added is not None:
+                            added.unlink()
+                        if held is not None:
+                            held[1].rename(held[0])
+                        replace_json(journal, record)
+            self.assertEqual(state['commands'], [])
 
     def test_native_owned_install_controller_paths_and_remount_records(self):
         from stallionfs import _native, _image
@@ -562,7 +770,13 @@ class Workspaces(unittest.TestCase):
             self.assertFalse(details['installation_confirmed'])
             self.assertEqual(read_json(path / 'meta.json')['state'], 'installed-unconfirmed')
             inode = (path / 'image.sfs').stat().st_ino
-            with self.assertRaises(StallionError): self.store.mount(path.name)
+            with self.assertRaises(StallionError) as retry:
+                self.store.mount(path.name)
+            cause = retry.exception.__cause__
+            self.assertIsInstance(cause, OSError)
+            self.assertEqual(cause.errno, errno.ESTALE)
+            self.assertIs(cause.native_anchor_mismatch, True)
+            self.assertEqual(retry.exception.native_candidate_result['current_guard'], cause.native_current_guard)
             self.assertEqual((path / 'image.sfs').stat().st_ino, inode)
             self.assertEqual(state['commands'], [])
             self.assertTrue((self.store.root / 'journals' / (path.name + '.json')).exists())
@@ -1056,15 +1270,16 @@ class Workspaces(unittest.TestCase):
                 self.assertEqual(state['commands'], [])
 
     def test_native_install_and_first_use_durable_write_interruptions(self):
-        from stallionfs import _native
+        from stallionfs import _native, _native_create_recovery as recovery
         from stallionfs.core import read_json, native_failure_details
         seed = self.prepare()
         original = _native._persist
+        publish = recovery.Admission.publish
         phases = ('prepared-intent', 'source-metadata', 'rename-intent', 'guard-receipt',
                   'install-proof', 'installed-metadata', 'first-mount', 'first-use', 'mount-state')
         for phase in phases:
             fired = []
-            def interrupt(path, value):
+            def check(path, value):
                 installation = value.get('installation', {})
                 matches = {
                     'prepared-intent': installation.get('outcome') == 'prepared',
@@ -1079,9 +1294,16 @@ class Workspaces(unittest.TestCase):
                 }
                 if matches[phase] and not fired:
                     fired.append(Path(path)); raise OSError(errno.EIO, phase)
+            def interrupt(path, value):
+                check(path, value)
                 return original(path, value)
+            def interrupt_publish(admission, path, value):
+                if phase in ('install-proof', 'installed-metadata'):
+                    check(path, value)
+                return publish(admission, path, value)
             with self.subTest(phase=phase), self.native_controller_fixture() as state, \
-                 patch('stallionfs._native._persist', side_effect=interrupt):
+                 patch('stallionfs._native._persist', side_effect=interrupt), \
+                 patch.object(recovery.Admission, 'publish', interrupt_publish):
                 with self.assertRaises(OSError): self.store.create(seed['id'], backend='native-image', capacity_gib=1)
                 self.assertEqual(len(fired), 1)
                 self.assertLessEqual(len(state['commands']), 1)
@@ -3857,7 +4079,7 @@ os.chflags('file',0x8001)
                         return result
                     original_remove = remove_tree
                     def cleanup(path, **kwargs):
-                        if cleanup_fails and Path(path).name == 'input':
+                        if cleanup_fails and Path(path).name == 'repo':
                             raise OSError(errno.EACCES, 'host cleanup')
                         return original_remove(path, **kwargs)
                     with patch('stallionfs.core.os.open', side_effect=capture_open), \

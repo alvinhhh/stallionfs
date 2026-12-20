@@ -115,6 +115,10 @@ outcome before retrying. A snapshot or rollback can commit before a remount
 fails. For an owned native snapshot or rollback with `--quiescent`, use the
 reported operation ID in `sfs snapshots WORKSPACE_ID --operation OP`.
 
+For a creation interrupted before first mount, use the
+[retained creation instructions](usage.md#retained-native-creations) for
+candidate continuation or deliberate failed-create disposal.
+
 ## Clean up workspaces
 
 ### Remove and restore

@@ -150,7 +150,7 @@ class Inert(unittest.TestCase):
         generation = o.generation(None, workspace, transaction)
         touch(self.root/'locks'/('use-'+workspace), generation+'\n')
         identity = lambda p:o.pair(p.stat())
-        fields = dict(protocol=3, workspace=workspace, transaction=transaction, seed=seed,
+        fields = dict(protocol=3, input_contract='scratch-v1', workspace=workspace, transaction=transaction, seed=seed,
             seed_identity=[0,0], commit='6'*40, name='fixture', branch=o.branch_name('fixture',workspace),
             capacity_gib=1, jobs=1, budget=o.DEFAULT_BUDGET, install=True, profile='production',
             host='/Applications/StallionFS.app/Contents/MacOS/StallionFS', stage=str(stage),
@@ -175,13 +175,16 @@ class Inert(unittest.TestCase):
 
     def test_historical_creation_budget_remains_readable_by_pending_observer(self):
         fields, record, journal, stage = self.creation()
-        fields['budget'] = {
+        fields.pop('input_contract')
+        historical = {
             'policy': 'finite-traversal-v2-derived',
             'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
             'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
         }
         for protocol in (3, 2):
-            with self.subTest(protocol=protocol):
+            for implementation in (historical['implementation_sha256'],
+                                   'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841'):
+                fields['budget'] = dict(historical, implementation_sha256=implementation)
                 contract = o.GIT_CONTRACT if protocol == 3 else o.LEGACY_GIT_CONTRACT
                 fields.update(protocol=protocol, method=o.METHOD if protocol == 3 else o.LEGACY_METHOD,
                               runtime={**{key: fields['runtime'][key] for key in (
@@ -203,6 +206,9 @@ class Inert(unittest.TestCase):
         fields, record, journal, stage = self.creation()
         current = fields['budget'].copy()
         for budget in (None, [], {}, dict(current, policy='unknown'),
+                       dict(current, header_sha256='9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c'),
+                       dict(current, implementation_sha256='a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1'),
+                       dict(current, implementation_sha256='bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841'),
                        dict(current, implementation_sha256='0' * 64),
                        dict(current, header_sha256='0' * 64), dict(current, header_sha256=True),
                        dict(current, extra=1), {'explicit': {'checks': 1}}):
@@ -215,6 +221,68 @@ class Inert(unittest.TestCase):
                 self.assertIn('request-budget', self.codes(result))
                 self.assertEqual(result['exit_code'], 1)
 
+    def import_result(self, **changes):
+        result = dict(ok=True, creation_attempted=True, verified=True, import_committed=True,
+                      candidate_complete=True, outcome='candidate-created', budget_explicit=False,
+                      resources=dict(policy='finite-traversal-v2', budget=dict.fromkeys(o.BUDGET_KEYS, 1)))
+        return dict(result, **changes)
+
+    def scratch(self, fields, record, stage):
+        host = stage/'input'
+        repo = host/'repo'; repo.mkdir(mode=0o700)
+        files = {}
+        for name in ('native-inventory', 'native-values', 'native-ranges', 'native-xattr-names'):
+            touch(host/name); files[name] = o.pair((host/name).stat())
+        record['scratch'] = dict(parent=fields['input_identity'], repository=o.pair(repo.stat()), files=files)
+        record['actors'] = [dict(input=dict(repository=o.pair(repo.stat())))]*5
+
+    def pending_report(self, journal, record, error=None):
+        save(journal, record)
+        report = self.check()
+        self.assertEqual(report['exit_code'], 1)
+        self.assertFalse(report['maintenance_clearance'])
+        if error:
+            self.assertFalse(report['complete'])
+            self.assertIn(error, self.codes(report))
+        else:
+            self.assertTrue(report['complete'], report)
+            entry, = [e for e in report['roots'][0]['entries'] if e.get('operation') == 'native-create']
+            self.assertEqual(entry['status'], 'pending')
+            self.assertTrue(entry['blocking'])
+        return report
+
+    def test_observer_checks_resources_and_missing_results(self):
+        fields, record, journal, _ = self.creation()
+        budget = dict.fromkeys(o.BUDGET_KEYS, 1)
+        resources = dict(policy='finite-traversal-v2', budget=budget)
+        result = self.import_result()
+        budgets = [None, [], {}, dict(budget, extra=1)]
+        budgets.extend(dict(budget, checks=n) for n in (True, 1.0, -1, 1 << 64))
+        cases = [None, [], {}, dict(result, resources=None), dict(result, resources=dict(resources, policy='wrong'))]
+        cases.extend(dict(result, resources=dict(resources, budget=b)) for b in budgets)
+        for invalid in cases:
+            with self.subTest(result=invalid):
+                save(journal, dict(record, result=invalid))
+                self.assertIn('invalid-result-resources', self.codes(self.check()))
+        for missing in (dict(record, outcome='candidate-created'), dict(record, writer={})):
+            with self.assertRaisesRegex(o.Refusal, 'invalid-result-state'):
+                o.check_budget(fields['budget'], missing)
+        for invalid in (dict(result, candidate_complete=1), dict(result, import_committed=1)):
+            with self.assertRaisesRegex(o.Refusal, 'invalid-result-state'):
+                o.check_budget(fields['budget'], dict(result=invalid))
+        for invalid in (dict(result, budget_explicit=True),
+                        self.import_result(ok=False, verified=False, import_committed=False,
+                                           candidate_complete=False, outcome='retained-incomplete')):
+            with self.assertRaisesRegex(o.Refusal, 'result-budget-disagreement'):
+                o.check_budget(fields['budget'], dict(result=invalid))
+        explicit = {'explicit': budget}
+        o.check_budget(explicit, dict(result=dict(result, budget_explicit=True)))
+        with self.assertRaisesRegex(o.Refusal, 'result-budget-disagreement'):
+            o.check_budget({'explicit': dict(budget, checks=2)}, dict(result=dict(result, budget_explicit=True)))
+        resources['budget'] = dict.fromkeys(o.BUDGET_KEYS, 0)
+        o.check_budget(explicit, dict(result=self.import_result(ok=False, verified=False, candidate_complete=False,
+            import_committed=False, outcome='retained-incomplete', resources=resources)))
+
     def test_observer_reads_old_proofs_and_checks_recorded_budget_mode(self):
         path = self.root / 'native-create.json'
         def read(value):
@@ -225,8 +293,7 @@ class Inert(unittest.TestCase):
                 return access.read(path)
             finally:
                 self.assertFalse(access.finish())
-        result = dict(import_committed=True, candidate_complete=True, budget_explicit=False,
-                      resources=dict(policy='finite-traversal-v2', budget=dict.fromkeys(o.BUDGET_KEYS, 7)))
+        result = self.import_result(resources=dict(policy='finite-traversal-v2', budget=dict.fromkeys(o.BUDGET_KEYS, 7)))
         self.assertEqual(read(dict(result=result)), dict(result=result))
         writer = dict(spec=dict(budget=o.HISTORICAL_BUDGET))
         proof = dict(writer=writer, result=result)
@@ -242,6 +309,7 @@ class Inert(unittest.TestCase):
         fields['budget'] = {'explicit': limits}
         record.update(spec_digest=o.digest(fields), phase='import', creation_attempted=True,
                       outcome='retained-incomplete')
+        self.scratch(fields, record, stage)
         save(stage / 'create-spec.json', fields)
         save(stage / 'native-create', o.marker(record))
         save(journal, record)
@@ -258,6 +326,232 @@ class Inert(unittest.TestCase):
             with self.subTest(result=bad):
                 save(journal, dict(record, result=bad))
                 self.assertIn('result-budget-disagreement', self.codes(self.check()))
+
+    def test_pending_observer_refuses_float_protocol_in_journal_spec_and_marker(self):
+        fields, record, journal, stage = self.creation()
+        fields.pop('input_contract', None)
+        fields['budget'] = o.HISTORICAL_BUDGET
+        for protocol in (2, 3):
+            contract = o.LEGACY_GIT_CONTRACT if protocol == 2 else o.GIT_CONTRACT
+            fields.update(protocol=protocol, method=o.LEGACY_METHOD if protocol == 2 else o.METHOD,
+                          runtime={**{k: fields['runtime'][k] for k in ('input_inventory_sha256','payload_entries','payload_sha256',
+                              'descriptor_sha256','executable_sha256','source_build_id','publisher')}, **contract})
+            record.update(protocol=protocol, spec_digest=o.digest(fields))
+            for location in ('journal','spec','marker'):
+                with self.subTest(protocol=protocol, location=location):
+                    spec, current = copy.deepcopy(fields), copy.deepcopy(record)
+                    if location == 'spec': spec['protocol'] = float(protocol)
+                    if location == 'journal': current['protocol'] = float(protocol)
+                    current['spec_digest'] = o.digest(spec)
+                    marker = o.marker(current)
+                    if location == 'marker': marker['protocol'] = float(protocol)
+                    save(stage/'create-spec.json', spec); save(stage/'native-create', marker)
+                    report = self.pending_report(journal, current, {'journal': 'request-protocol', 'spec': 'request-schema', 'marker': 'marker-journal-disagreement'}[location])
+
+    def test_pending_historical_missing_input_and_install_locations(self):
+        fields, record, journal, stage = self.creation()
+        host, source, final = stage/'input', stage/'owned', Path(record['final'])
+        host.rename(self.base/'original-input')
+        result = self.import_result()
+        fields.pop('input_contract', None)
+        fields['budget'] = o.HISTORICAL_BUDGET
+        for protocol in (2, 3):
+            contract = o.LEGACY_GIT_CONTRACT if protocol == 2 else o.GIT_CONTRACT
+            fields.update(protocol=protocol, method=o.LEGACY_METHOD if protocol == 2 else o.METHOD,
+                          budget=o.HISTORICAL_BUDGET,
+                          runtime={**{k: fields['runtime'][k] for k in ('input_inventory_sha256','payload_entries','payload_sha256',
+                              'descriptor_sha256','executable_sha256','source_build_id','publisher')}, **contract})
+            record.update(protocol=protocol, spec_digest=o.digest(fields), phase='complete',
+                          creation_attempted=True, outcome='candidate-created', result=result)
+            save(stage/'create-spec.json', fields); save(stage/'native-create', o.marker(record))
+            with self.subTest(protocol=protocol):
+                (self.base/'original-input').rename(host)
+                self.pending_report(journal, record)
+                host.rename(self.base/'original-input')
+                self.pending_report(journal, record)
+                self.pending_report(journal, dict(record, phase='import'), 'FileNotFoundError')
+                installation = dict(metadata={}, first_mount_attempted=False, rename_attempted=True,
+                                    guard=None, outcome='rename-attempted')
+                for phase in ('import','complete','install'):
+                    current = dict(record, phase=phase, installation=installation)
+                    if phase == 'import':
+                        self.pending_report(journal, current, 'FileNotFoundError')
+                        (self.base/'original-input').rename(host)
+                        missing = {k: v for k,v in current.items() if k not in ('phase','outcome','creation_attempted')}
+                        self.pending_report(journal, missing, 'invalid-result-state')
+                        self.pending_report(journal, {k:v for k,v in missing.items() if k != 'installation'}, 'invalid-result-state')
+                        prepared = dict(installation, rename_attempted=False, outcome='prepared')
+                        self.pending_report(journal, dict(current, installation=prepared))
+                    self.pending_report(journal, current)
+                    source.rename(final)
+                    self.pending_report(journal, current)
+                    self.pending_report(journal, dict(current, installation=dict(installation, rename_attempted=False)), 'missing-rename-authority')
+                    self.pending_report(journal, dict(current, installation=dict(installation, outcome='prepared')), 'missing-rename-authority')
+                    self.pending_report(journal, dict(current, installation=dict(installation, first_mount_attempted=True)), 'missing-rename-authority')
+                    self.pending_report(journal, dict(current, installation=None), 'missing-rename-authority')
+                    if phase == 'import':
+                        self.pending_report(journal, dict(current, installation=prepared), 'missing-rename-authority')
+                        host.rename(self.base/'original-input')
+                        self.pending_report(journal, current, 'FileNotFoundError')
+                        (self.base/'original-input').rename(host)
+                    source.mkdir(mode=0o700)
+                    self.pending_report(journal, current, 'ambiguous-location')
+                    source.rmdir()
+                    final.rename(self.base/'original-owned')
+                    final.mkdir(mode=0o700)
+                    self.pending_report(journal, current, 'directory-substitution')
+                    final.rmdir(); (self.base/'original-owned').rename(source)
+                    if phase == 'import':
+                        host.rename(self.base/'original-input')
+                host.mkdir(mode=0o700)
+                self.pending_report(journal, record, 'directory-substitution')
+                host.rmdir()
+                source.rename(self.base/'original-owned')
+                self.pending_report(journal, record, 'ambiguous-location')
+                (self.base/'original-owned').rename(source)
+
+    def test_pending_rename_requires_the_installation_record(self):
+        fields, record, journal, stage = self.creation()
+        fields.pop('input_contract')
+        fields['budget'] = o.HISTORICAL_BUDGET
+        record.update(spec_digest=o.digest(fields), phase='import', creation_attempted=True,
+                      outcome='candidate-created', result=self.import_result())
+        save(stage/'create-spec.json', fields)
+        save(stage/'native-create', o.marker(record))
+        install = dict(metadata={}, guard=None, first_mount_attempted=False,
+                       rename_attempted=True, outcome='rename-attempted')
+        for moved in (False, True):
+            if moved:
+                (stage/'owned').rename(record['final'])
+            self.pending_report(journal, dict(record, installation=install))
+            receipt = dict(attempt='1'*32, outcome='guard-pending')
+            self.pending_report(journal, dict(record, installation=dict(install, continuation_receipts=[receipt])))
+            for key in install:
+                with self.subTest(moved=moved, missing=key):
+                    partial = dict(install)
+                    del partial[key]
+                    self.pending_report(journal, dict(record, installation=partial), 'missing-rename-authority')
+            for change in (dict(metadata=None), dict(guard=1), dict(unknown=True), dict(rename_attempted=1),
+                           dict(lifecycle=[]), dict(continuation_receipts={}), dict(continuation_receipts=[receipt]*128),
+                           dict(continuation_receipts=[dict(receipt, outcome='consumed')]),
+                           dict(continuation_receipts=[dict(receipt, extra=None)])):
+                with self.subTest(moved=moved, changed=tuple(change)):
+                    self.pending_report(journal, dict(record, installation=dict(install, **change)), 'missing-rename-authority')
+
+    def test_pending_result_state_follows_producer_order(self):
+        fields, record, journal, stage = self.creation()
+        self.scratch(fields, record, stage)
+        record.update(phase='import')
+        self.pending_report(journal, record)
+        attempted = dict(record, creation_attempted=True, outcome='creation-attempted')
+        self.pending_report(journal, attempted)
+        zero = dict(policy='finite-traversal-v2', budget=dict.fromkeys(o.BUDGET_KEYS, 0))
+        no_create = self.import_result(ok=False, creation_attempted=False, verified=False, import_committed=False,
+                                      candidate_complete=False, outcome='not-created', resources=zero)
+        # Callback publication precedes the native creation attempt; either journal flag is possible.
+        for before in (False, True):
+            self.pending_report(journal, dict(record, creation_attempted=before, outcome='not-created', result=no_create))
+        result = self.import_result()
+        complete = dict(attempted, outcome='candidate-created', result=result)
+        self.pending_report(journal, complete)
+        self.pending_report(journal, dict(complete, phase='complete'))
+        install = dict(metadata={}, guard=None, first_mount_attempted=False, rename_attempted=True,
+                       outcome='rename-attempted')
+        self.pending_report(journal, dict(complete, installation=install), 'invalid-result-state')
+        self.pending_report(journal, {k:v for k,v in complete.items() if k not in
+                                    ('phase','outcome','creation_attempted')}, 'invalid-result-state')
+        for changes in (dict(phase='complete'), dict(phase='install'), dict(creation_attempted=True),
+                        dict(outcome='creation-attempted'), dict(creation_attempted=1), dict(installation={})):
+            self.pending_report(journal, dict(record, **changes), 'invalid-result-state')
+        for key in ('phase','outcome','creation_attempted'):
+            missing = dict(complete); del missing[key]
+            self.pending_report(journal, missing, 'invalid-result-state')
+        for changes in (dict(outcome='preparing'), dict(creation_attempted=False), dict(phase='branch'), dict(installation={})):
+            self.pending_report(journal, dict(complete, **changes), 'invalid-result-state')
+        for changes in (dict(ok=False), dict(verified=False), dict(outcome='retained-incomplete'),
+                        dict(creation_attempted=False), dict(import_committed=False), dict(candidate_complete=1)):
+            self.pending_report(journal, dict(complete, result=dict(result, **changes)), 'invalid-result-state')
+        incomplete = self.import_result(ok=False, verified=False, candidate_complete=False, outcome='retained-incomplete')
+        self.pending_report(journal, dict(attempted, outcome='retained-incomplete', result=incomplete))
+        self.pending_report(journal, dict(attempted, phase='complete', outcome='retained-incomplete', result=incomplete), 'invalid-result-state')
+
+    def test_pending_scratch_prefix_and_reverse_cleanup_remain_blocking(self):
+        fields, record, journal, stage = self.creation()
+        host = stage/'input'
+        repo = host/'repo'
+        repo.mkdir(mode=0o700)
+        names = ('native-inventory', 'native-values', 'native-ranges', 'native-xattr-names')
+        scratch = dict(parent=fields['input_identity'], repository=o.pair(repo.stat()), files={})
+        record.update(phase='import', scratch=scratch, actors=[dict(input=dict(repository=scratch['repository']))]*5)
+
+        def observe(error=None, **changes):
+            save(journal, dict(record, **changes))
+            report = self.check()
+            self.assertEqual(report['exit_code'], 1)
+            if error:
+                self.assertIn(error, self.codes(report))
+                self.assertFalse(report['complete'])
+                return
+            self.assertTrue(report['complete'], report)
+            entry, = [e for e in report['roots'][0]['entries'] if e.get('operation') == 'native-create']
+            self.assertEqual(entry['status'], 'pending')
+            self.assertTrue(entry['blocking'])
+
+        observe()
+        observe('invalid-scratch', scratch=dict(scratch, parent=fields['stage_identity']))
+        observe('invalid-scratch', phase='specified')
+        observe('invalid-scratch', input_cleanup='repo')
+        for name in names:
+            touch(host/name)
+            scratch['files'][name] = o.pair((host/name).stat())
+            observe()
+            if name != names[-1]:
+                observe('invalid-scratch', creation_attempted=True, outcome='creation-attempted')
+        touch(stage/names[0])
+        observe('invalid-scratch')
+        (stage/names[0]).unlink()
+        (host/names[0]).chmod(0o400)
+        observe('invalid-scratch')
+        (host/names[0]).chmod(0o600)
+        files = scratch['files'].copy()
+        del files[names[0]]
+        observe('invalid-scratch', scratch=dict(scratch, files=files))
+        observe('invalid-scratch', scratch=dict(scratch, files=dict(files, **{names[0]: scratch['repository']})))
+        observe('invalid-scratch', actors=[dict(input=dict(repository=fields['stage_identity']))]*5)
+        record.update(phase='complete', creation_attempted=True, outcome='candidate-created',
+                      result=self.import_result())
+        observe()
+        del record['scratch']
+        observe('invalid-scratch')
+        record['scratch'] = scratch
+        for step in ('repo','input','complete','unknown',None):
+            observe('invalid-scratch', input_cleanup=step)
+        for name in reversed(names):
+            observe(input_cleanup=name)
+            (host/name).unlink()
+            observe(input_cleanup=name)
+            observe('invalid-scratch')
+        observe(input_cleanup='repo')
+        repo.rmdir()
+        observe(input_cleanup='repo')
+        observe(input_cleanup='input')
+        host.rmdir()
+        observe(input_cleanup='input')
+        observe(input_cleanup='complete')
+        observe('invalid-scratch', phase='install', input_cleanup='input')
+        observe(phase='install', input_cleanup='complete')
+        final = Path(record['final'])
+        (stage/'owned').rename(final)
+        install = dict(metadata={}, first_mount_attempted=False, rename_attempted=True,
+                       guard=None, outcome='rename-attempted')
+        observe(phase='install', input_cleanup='complete', installation=install)
+        lock = self.root/'locks'/('workspace-'+fields['workspace'])
+        original = self.base/'original-lock'; lock.rename(original); touch(lock)
+        observe('lock-substitution', phase='install', input_cleanup='complete', installation=install)
+        lock.unlink(); original.rename(lock)
+        final.rename(stage/'owned')
+        del record['scratch']
+        observe('unknown-journal-schema', input_cleanup='complete')
 
     def test_O2_absence_and_unavailable_parent(self):
         self.request['roots']=[dict(literal=str(self.base/'absent'),reason='default')]
