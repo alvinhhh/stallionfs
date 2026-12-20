@@ -298,7 +298,7 @@ class Observations(unittest.TestCase):
                     observation={})
                 if observed:
                     self.assertEqual([call.args[0] for call in capture.call_args_list], [
-                        ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '--', str(image), *devices,
+                        ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '-f', '--', str(image), *devices,
                          *['/dev/r' + device.removeprefix('/dev/') for device in devices]],
                         ['/usr/sbin/lsof', '-nP', '-F', 'pcftDin', '+f', '--', str(point)]])
             try:

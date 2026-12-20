@@ -15,59 +15,73 @@ def png_chunk(kind, payload):
     return struct.pack('>I', len(payload)) + kind + payload + struct.pack('>I', zlib.crc32(kind + payload))
 
 
-def photo_library(root, *, files=2000, width=1024, height=768):
+def photo_library(root, *, files=2000, width=1024, height=768, bind=lambda path, **kwargs: None):
     """Write valid PNG images and JSON sidecars; pixels are synthetic, not photographs."""
     if min(files, width, height) <= 0 or max(width, height) > 4096:
         raise ValueError('Invalid photo fixture dimensions')
     root.mkdir(mode=0o750)
+    bind(root)
     rng = random.Random(20261010)
     header = b'\x89PNG\r\n\x1a\n' + png_chunk(b'IHDR', struct.pack('>IIBBBBB', width, height, 8, 2, 0, 0, 0))
     for index in range(files):
         pixels = b''.join(b'\0' + rng.randbytes(width * 3) for _ in range(height))
         compressed = zlib.compress(pixels, level=1)
         folder = root / str(2020 + index // 1200) / f'{index // 100 % 12 + 1:02}'
-        folder.mkdir(parents=True, mode=0o750, exist_ok=True)
+        if index % 1200 == 0:
+            folder.parent.mkdir()
+            bind(folder.parent)
+        if index % 100 == 0:
+            folder.mkdir(mode=0o750)
+            bind(folder)
         image = (header + png_chunk(b'tEXt', f'Fixture\0Image {index}'.encode())
                  + png_chunk(b'IDAT', compressed) + png_chunk(b'IEND', b''))
         path = folder / f'IMG_{index:06}.png'
         with path.open('xb') as stream:
+            bind(path, stream=stream)
             if stream.write(image) != len(image): raise OSError('Short fixture write')
         path.chmod(0o640)
         sidecar = path.with_suffix('.json')
         with sidecar.open('x') as stream:
+            bind(sidecar, stream=stream)
             json.dump({'id': index, 'rating': index % 6, 'width': width, 'height': height}, stream)
         sidecar.chmod(0o640)
     return root
 
 
-def deep_tree(root, *, files=20000, depth=40):
+def deep_tree(root, *, files=20000, depth=40, bind=lambda path, **kwargs: None):
     if files <= 0 or not 1 <= depth <= 100:
         raise ValueError('Invalid deep-tree dimensions')
     root.mkdir(mode=0o750)
+    bind(root)
     chain, parent = [], root
     for _ in range(depth):
         parent = parent / 'd'
         parent.mkdir(mode=0o750)
+        bind(parent)
         chain.append(parent)
     for index in range(files):
         path = chain[index * depth // files] / f'file-{index:06}'
         with path.open('xb') as stream:
+            bind(path, stream=stream)
             payload = index.to_bytes(8, 'little') + bytes([index % 256]) * 504
             if stream.write(payload) != len(payload): raise OSError('Short fixture write')
         path.chmod(0o640)
     (chain[-1] / 'relative-link').symlink_to('file-' + f'{files-1:06}')
+    bind(chain[-1] / 'relative-link')
     (root / 'dangling-link').symlink_to('absent')
+    bind(root / 'dangling-link')
     return root
 
 
 LOCKED_FILES = ('package.json', 'package-lock.json', 'check.cjs')
 
 
-def installed_dependencies(root, *, node, npm, cache, receipt, checkpoint, timeout):
+def installed_dependencies(root, *, node, npm, cache, receipt, checkpoint, timeout, bind=lambda path, **kwargs: None):
     """Prepare the locked, offline npm tree; caller owns cleanup and receipts."""
     import os
     from pathlib import Path
     import shutil
+    import stat
     import fileops
 
     locked = Path(__file__).parent / 'fixture'
@@ -78,6 +92,7 @@ def installed_dependencies(root, *, node, npm, cache, receipt, checkpoint, timeo
     npm_package = json.loads(npm_manifest.read_text())
     fileops.require(npm_package.get('name') == 'npm', 'Require npm package bin/npm-cli.js entrypoint')
     root.mkdir(mode=0o700)
+    bind(root)
     receipt.update(root=str(root), cache=str(cache), node_path=str(node), npm_cli_path=str(npm),
                    node_sha256=fileops.digest(node), npm_entrypoint_sha256=fileops.digest(npm),
                    npm_package_manifest=str(npm_manifest), npm_package_manifest_sha256=fileops.digest(npm_manifest),
@@ -85,15 +100,21 @@ def installed_dependencies(root, *, node, npm, cache, receipt, checkpoint, timeo
                    runtime_pin_scope='Node executable, npm entrypoint and package manifest only; npm package tree is not fully pinned',
                    locked_inputs={name: fileops.digest(locked/name) for name in LOCKED_FILES}, commands=[])
     for name in LOCKED_FILES:
-        shutil.copy2(locked/name, root/name)
+        with (root/name).open('xb') as stream, (locked/name).open('rb') as original:
+            shutil.copyfileobj(original, stream)
+            bind(root/name, stream=stream)
+        shutil.copystat(locked/name, root/name)
     environment = {key: value for key, value in os.environ.items()
                    if not key.lower().startswith('npm_config_') and key not in ('NODE_OPTIONS', 'NODE_PATH')}
-    def command(argv):
+    def command(argv, *, output=None):
         row = {'argv': [str(value) for value in argv]}
         receipt['commands'].append(row); checkpoint()
         result = fileops.command(argv, check=False, timeout=timeout, environment=environment)
         row.update(exit_code=result.returncode, stdout=result.stdout.decode(errors='replace'),
                    stderr=result.stderr.decode(errors='replace'))
+        if output is not None and result.returncode == 0:
+            fileops.require(stat.S_ISDIR(output.lstat().st_mode), 'Installed dependency tree missing')
+            bind(output, tree=True)
         checkpoint()
         fileops.require(result.returncode == 0, 'Locked dependency preparation failed; see command receipt')
         return row['stdout'].strip()
@@ -105,12 +126,15 @@ def installed_dependencies(root, *, node, npm, cache, receipt, checkpoint, timeo
     fileops.require(runtime.get('platform') == 'darwin' and runtime.get('arch') in ('arm64', 'x64'),
                     'Require macOS Node arm64 or x64 runtime')
     user_config, global_config = root/'empty-user.npmrc', root/'empty-global.npmrc'
-    user_config.write_text(''); global_config.write_text('')
+    for config in (user_config, global_config):
+        with config.open('x') as stream:
+            bind(config, stream=stream)
     npm_argv = [node, npm, '--prefix', root, '--userconfig', user_config, '--globalconfig', global_config, '--cache', cache]
     receipt['npm_version'] = command([*npm_argv, '--version'])
     fileops.require(receipt['npm_version'] == receipt['npm_package_version'], 'npm version differs from package manifest')
-    command([*npm_argv, 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'])
     source = root/'node_modules'
+    fileops.require(not os.path.lexists(source), 'Stale installed dependency tree')
+    command([*npm_argv, 'ci', '--offline', '--ignore-scripts', '--no-audit', '--no-fund'], output=source)
     fileops.require(source.is_dir() and not source.is_symlink(), 'Installed dependency tree missing')
     declared = json.loads((root/'package.json').read_text())['dependencies']
     installed = {name: json.loads((source/name/'package.json').read_text())['version'] for name in declared}
@@ -159,7 +183,7 @@ def precision_link_paths(name):
     return ()
 
 
-def enrich_metadata(root, *, receipt, scan_layout=None, precision_links=()):
+def enrich_metadata(root, *, receipt, scan_layout=None, precision_links=(), bind=lambda path, **kwargs: None):
     """Enrich an owned disposable fixture; return the coverage contract to verify."""
     import ctypes
     import fcntl
@@ -205,9 +229,12 @@ def enrich_metadata(root, *, receipt, scan_layout=None, precision_links=()):
         else:
             parent = root/'metadata-fixture'
             parent.mkdir(mode=0o750)
+            bind(parent)
             (parent/'subdir').mkdir(mode=0o750)
+            bind(parent/'subdir')
             data, alias = parent/'sparse', parent/'subdir'/'alias'
             with data.open('xb') as stream:
+                bind(data, stream=stream)
                 if stream.write(b'x') != 1: raise OSError('Short fixture write')
                 stream.seek(8*1024*1024-1)
                 if stream.write(b'y') != 1: raise OSError('Short fixture write')
@@ -225,6 +252,7 @@ def enrich_metadata(root, *, receipt, scan_layout=None, precision_links=()):
                 os.fsync(stream.fileno())
             data.chmod(0o640)
             os.link(data, alias)
+            bind(alias)
             receipt.update(added_directories=2, added_regular_entries=2,
                            added_logical_bytes=16*1024*1024, added_unique_data_bytes=8*1024*1024,
                            sparse={'size': 8*1024*1024, 'interior': [1024*1024, 7*1024*1024], 'endpoints': True})
@@ -333,30 +361,45 @@ def verify_metadata_coverage(observed, receipt, *, precision_links, precision_sc
             'logical_bytes': sum(row.get('size', 0) for row in entries)}
 
 
-def scan_fixture(path, files, layout):
+def scan_fixture(path, files, layout, *, bind=lambda path, **kwargs: None):
     path.mkdir()
+    bind(path)
     chain, parent = [], path
     if layout == 'deep40':
         for _ in range(40):
             parent = parent / 'd'
             parent.mkdir()
+            bind(parent)
             chain.append(parent)
     for i in range(files):
         parent = (chain[i * 40 // files] if chain else
                   path / str(i // 100) if layout == 'nested' else path)
         if layout == 'nested' and i % 100 == 0:
             parent.mkdir()
-        (parent / f'file-{i}').write_bytes(bytes([i % 256]) * (i % 1024))
+            bind(parent)
+        leaf = parent / f'file-{i}'
+        with leaf.open('xb') as stream:
+            bind(leaf, stream=stream)
+            stream.write(bytes([i % 256]) * (i % 1024))
     extras = chain[-1] if chain else path
     (extras / 'empty').mkdir()
-    (extras / 'space and \n café 🐎').write_bytes(b'hello')
+    bind(extras / 'empty')
+    with (extras / 'space and \n café 🐎').open('xb') as stream:
+        bind(extras / 'space and \n café 🐎', stream=stream)
+        stream.write(b'hello')
     (extras / 'directory-link').symlink_to('empty', target_is_directory=True)
+    bind(extras / 'directory-link')
     (extras / 'dangling-link').symlink_to('absent')
+    bind(extras / 'dangling-link')
     (extras / 'outside-link').symlink_to('/')
+    bind(extras / 'outside-link')
     os.mkfifo(extras / 'pipe')
-    with (extras / 'sparse').open('wb') as stream:
+    bind(extras / 'pipe')
+    with (extras / 'sparse').open('xb') as stream:
+        bind(extras / 'sparse', stream=stream)
         stream.truncate(1 << 20)
     os.link(extras / 'sparse', extras / 'hard-link')
+    bind(extras / 'hard-link')
     return dict(files=files + 3,
                 directories=1 + (40 if chain else (files + 99) // 100 if layout == 'nested' else 0),
                 symlinks=3, other=1, logical_bytes=sum(i % 1024 for i in range(files)) + 5 + (2 << 20),
