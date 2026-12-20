@@ -58,6 +58,8 @@ class Images(unittest.TestCase):
     def _prepare(self):
         self.observation = detach_observation_selection()
         self.base = Path(tempfile.mkdtemp(prefix='stallionfs-images-')).resolve()
+        if self._testMethodName == 'test_build_empty_tree':
+            return
         self.source = self.base / 'source'
         self.source.mkdir(mode=0o700)
         (self.source / 'file').write_bytes(b'original')
