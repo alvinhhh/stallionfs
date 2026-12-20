@@ -2,6 +2,7 @@
 import copy
 import contextlib
 import errno
+import json
 import os
 from pathlib import Path
 import subprocess
@@ -12,7 +13,17 @@ from unittest.mock import patch
 
 from stallionfs import core, _native
 from stallionfs import _native_create_request as request
-from stallionfs._native_create_recovery import Admission
+from stallionfs import _bundle, _native_create_git as git, _native_create_retry as retry
+from stallionfs._native_create_recovery import Admission, Refusal
+
+
+HISTORICAL_BUDGET = {
+    'policy': 'finite-traversal-v2-derived',
+    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+    'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+}
+EXPLICIT_BUDGET = dict(raw_cells=65536, metadata_read_bytes=1048576, metadata_hash_bytes=2097152,
+                       checks=8192, auxiliary_bytes=4194304, auxiliary_io_bytes=8388608)
 
 
 class CreationProtocol(unittest.TestCase):
@@ -33,10 +44,189 @@ class CreationProtocol(unittest.TestCase):
             'descriptor_sha256': '2' * 64, 'executable_sha256': '3' * 64,
             'source_build_id': '4' * 64, 'publisher': PUBLISHER_TEAM}
 
-    def prepare(self, workspace):
+    def prepare(self, workspace, *, budget=None):
         return request.prepare_controller(self.root, self.held, self.seed_path,
             {'id': self.seed, 'commit': '5' * 40}, workspace=workspace, transaction=workspace,
-            name='', jobs=1, capacity=1, budget=None, install_profile=None, host=None, runtime=self.contract)
+            name='', jobs=1, capacity=1, budget=budget, install_profile=None, host=None, runtime=self.contract)
+
+    @contextlib.contextmanager
+    def prepared_request(self, *, budget=None):
+        with core.lock(self.root / '.lock') as store, core.lock(self.root / 'locks' / ('seed-' + self.seed)) as seed:
+            self.held = (store, seed)
+            with self.prepare(self.workspace, budget=budget) as prepared:
+                yield prepared
+
+    def bind_spec(self, a, spec, record):
+        record.update(protocol=spec['protocol'], spec_digest=request.digest(spec))
+        stage = Path(record['stage'])
+        for path, value in ((stage / 'create-spec.json', spec),
+                            (stage / 'native-create', request.marker(record)),
+                            (self.root / 'journals' / (record['workspace'] + '.json'), record)):
+            a.publish(path, value)
+
+    def test_prepared_request_pins_installed_importer_manifest(self):
+        package = Path(request.__file__).resolve().parent
+        manifest_path = package / '_benchmark_runtime/manifest.json'
+        checkout_package = Path(__file__).resolve().parents[1] / 'stallionfs'
+        if not manifest_path.exists() and package == checkout_package:
+            self.skipTest('installed package manifest required; running directly from checkout')
+        manifest = json.loads(manifest_path.read_bytes())
+        self.assertEqual(manifest['schema'], 1)
+        self.assertEqual(manifest['kind'], 'build-source provenance')
+        sources = manifest['build_source_sha256']
+        expected = {'policy': 'finite-traversal-v2-derived',
+                    'header_sha256': sources['stallionfs/_native_import.h'],
+                    'implementation_sha256': sources['stallionfs/_native_import.c']}
+        for key in ('header_sha256', 'implementation_sha256'):
+            self.assertRegex(expected[key], r'^[0-9a-f]{64}$')
+        with self.prepared_request() as (a, spec, record):
+            emitted = json.loads((Path(record['stage']) / 'create-spec.json').read_bytes())
+            self.assertEqual(emitted, {'format': 1, **spec})
+            self.assertEqual(emitted['budget'], expected)
+
+    def test_historical_default_schema_and_bound_record_remain_readable(self):
+        with self.prepared_request() as (a, spec, record):
+            spec['budget'] = HISTORICAL_BUDGET.copy()
+            for protocol in (3, 2):
+                with self.subTest(protocol=protocol):
+                    spec['protocol'] = protocol
+                    spec['method'] = request.METHOD if protocol == 3 else request.LEGACY_METHOD
+                    contract = _bundle.GIT_CONTRACT if protocol == 3 else _bundle.LEGACY_GIT_CONTRACT
+                    spec['runtime'] = {**{key: self.contract[key] for key in (
+                        'input_inventory_sha256', 'payload_entries', 'payload_sha256', 'descriptor_sha256',
+                        'executable_sha256', 'source_build_id', 'publisher')}, **contract}
+                    request.schema(spec)
+                    self.bind_spec(a, spec, record)
+                    self.assertEqual(request.validate(a, record), spec)
+
+    def test_unknown_or_malformed_default_budget_is_request_budget(self):
+        with self.prepared_request() as (a, spec, record):
+            cases = [None, [], {}, {**HISTORICAL_BUDGET, 'policy': 'unknown'},
+                     {**HISTORICAL_BUDGET, 'implementation_sha256': '0' * 64},
+                     {**HISTORICAL_BUDGET, 'header_sha256': '0' * 64},
+                     {**HISTORICAL_BUDGET, 'implementation_sha256': True},
+                     {**HISTORICAL_BUDGET, 'header_sha256': ['malformed']},
+                     {key: value for key, value in HISTORICAL_BUDGET.items() if key != 'policy'},
+                     {**HISTORICAL_BUDGET, 'extra': 1}]
+            for budget in cases:
+                with self.subTest(budget=budget):
+                    spec['budget'] = budget
+                    self.bind_spec(a, spec, record)
+                    for check in (lambda: request.schema(spec), lambda: request.validate(a, record)):
+                        with self.assertRaises(Refusal) as caught:
+                            check()
+                        self.assertEqual(caught.exception.code, 'request-budget')
+
+    def test_explicit_budget_preserves_values_and_requires_positive_uint64(self):
+        with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
+            self.assertEqual(spec['budget'], {'explicit': EXPLICIT_BUDGET})
+            self.assertEqual(request.validate(a, record), spec)
+            for value in (1, (1 << 64) - 1):
+                spec['budget'] = {'explicit': dict(EXPLICIT_BUDGET, raw_cells=value)}
+                request.schema(spec)
+            invalid = [{'explicit': dict(EXPLICIT_BUDGET, raw_cells=value)}
+                       for value in (True, False, 0, -1, 1 << 64, 1.0, '1', None)]
+            invalid += [{'explicit': None}, {'explicit': list(EXPLICIT_BUDGET)},
+                        {'explicit': {key: value for key, value in EXPLICIT_BUDGET.items() if key != 'checks'}},
+                        {'explicit': dict(EXPLICIT_BUDGET, extra=1)},
+                        {'explicit': EXPLICIT_BUDGET, 'policy': 'finite-traversal-v2-derived'}]
+            for budget in invalid:
+                with self.subTest(budget=budget), self.assertRaises(Refusal) as caught:
+                    request.schema(dict(spec, budget=budget))
+                self.assertEqual(caught.exception.code, 'request-budget')
+
+    def test_retry_checks_import_receipts_before_reserving_a_child(self):
+        from stallionfs._native_create_recovery import continue_creation
+        journal = self.root / 'journals' / (self.workspace + '.json')
+        limits = dict.fromkeys(EXPLICIT_BUDGET, 0)
+        result = dict(ok=False, candidate_complete=False, creation_attempted=True,
+                      import_committed=False, verified=False, outcome='retained-incomplete',
+                      budget_explicit=False, resources=dict(policy='finite-traversal-v2', budget=limits))
+        with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
+            # Pre-commit failure does not select even a requested explicit budget.
+            record.update(phase='import', creation_attempted=True, outcome=result['outcome'], result=result)
+            self.bind_spec(a, spec, record)
+            self.assertEqual(request.validate(a, record), spec)
+        missing = dict(record)
+        del missing['result']
+        nonzero = copy.deepcopy(record)
+        nonzero['result']['resources']['budget']['checks'] = 1
+        for bad, code in (
+                (missing, 'invalid-result-state'),
+                (dict(record, result=None), 'invalid-result-resources'),
+                (dict(record, result=[]), 'invalid-result-resources'),
+                (dict(record, outcome='not-created'), 'invalid-result-state'),
+                (dict(record, result=dict(result, ok=0)), 'invalid-result-state'),
+                (dict(record, result=dict(result, candidate_complete=None)), 'invalid-result-state'),
+                (dict(record, result=dict(result, verified=True)), 'invalid-result-state'),
+                (dict(record, result=dict(result, budget_explicit=True)), 'result-budget-disagreement'),
+                (nonzero, 'result-budget-disagreement')):
+            with (self.subTest(receipt=bad), patch.object(git, 'qualified_runtime') as runtime,
+                    patch.object(retry.uuid, 'uuid4') as reserve,
+                    patch.object(request, 'publish') as publish,
+                    patch.object(core.Store, '_build_owned_native_candidate') as child):
+                original = request.encoded(bad)
+                journal.write_bytes(original)
+                response = continue_creation(self.root, self.workspace, self.workspace)
+                self.assertEqual(response['status'], 'blocked', response)
+                self.assertEqual(response.get('code'), code, response)
+                for effect in (runtime, reserve, publish, child):
+                    effect.assert_not_called()
+                self.assertEqual(journal.read_bytes(), original)
+
+    def test_changed_default_retry_refuses_before_reservation_or_child(self):
+        from stallionfs._native_create_recovery import continue_creation
+        with self.prepared_request() as (a, spec, record):
+            spec['budget'] = HISTORICAL_BUDGET.copy()
+            self.bind_spec(a, spec, record)
+            request.validate(a, record)
+        def snapshot():
+            return {str(path.relative_to(self.root)): (path.lstat().st_ino, path.lstat().st_mode, path.lstat().st_mtime_ns,
+                    path.read_bytes() if path.is_file() else None)
+                    for path in [self.root, *self.root.rglob('*')]}
+        before = snapshot()
+        with patch.object(git, 'qualified_runtime', side_effect=AssertionError('runtime admission')) as runtime, \
+             patch.object(retry.uuid, 'uuid4', side_effect=AssertionError('reservation')) as reserve, \
+             patch.object(request, 'publish', side_effect=AssertionError('journal write')) as publish, \
+             patch.object(core.Store, '_build_owned_native_candidate', side_effect=AssertionError('child')) as child:
+            result = continue_creation(self.root, self.workspace, self.workspace)
+        self.assertEqual(result['status'], 'blocked', result)
+        self.assertEqual(result.get('code'), 'budget-policy-changed', result)
+        runtime.assert_not_called(); reserve.assert_not_called(); publish.assert_not_called(); child.assert_not_called()
+        self.assertEqual(snapshot(), before)
+        self.assertNotIn('replacement', core.read_json(self.root / 'journals' / (self.workspace + '.json')))
+
+    def test_explicit_retry_preserves_budget_in_real_child_request(self):
+        from stallionfs._native_create_recovery import continue_creation
+        with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
+            original = copy.deepcopy(spec)
+        children = []
+        seed_meta = {'id': self.seed, 'commit': '5' * 40}
+        def child(store, seed, **kwargs):
+            # Exercise the real child request bootstrap without launching Git or an importer.
+            self.assertEqual(seed, self.seed)
+            self.assertEqual(kwargs['native_verification_budget'], EXPLICIT_BUDGET)
+            attempt = kwargs['_attempt']
+            with request.prepare_controller(self.root, kwargs['_held'], self.seed_path, seed_meta,
+                    workspace=attempt['workspace'], transaction=attempt['transaction'], name=kwargs['name'],
+                    jobs=kwargs['jobs'], capacity=kwargs['native_capacity_gib'],
+                    budget=kwargs['native_verification_budget'], install_profile=kwargs['install_profile'],
+                    host=kwargs['native_host'], runtime=self.contract, parent=attempt['parent'],
+                    resume=kwargs['_resume']) as (admission, child_spec, child_record):
+                children.append(admission.read(Path(child_record['stage']) / 'create-spec.json'))
+            return {'fixture': 'child-request-prepared'}
+        with patch.object(git, 'qualified_runtime', return_value={'contract': self.contract}), \
+             patch.object(core.Store, 'object', return_value=(self.seed_path, seed_meta)), \
+             patch.object(core.Store, '_build_owned_native_candidate', autospec=True, side_effect=child) as build:
+            result = continue_creation(self.root, self.workspace, self.workspace)
+        self.assertEqual(result['status'], 'replacement-created', result)
+        build.assert_called_once()
+        self.assertEqual(len(children), 1)
+        self.assertEqual(children[0]['budget'], {'explicit': EXPLICIT_BUDGET})
+        self.assertEqual(children[0]['parent'], {'workspace': self.workspace, 'transaction': self.workspace,
+                                               'spec_digest': request.digest(original)})
+        emitted = json.loads((Path(original['stage']) / 'create-spec.json').read_bytes())
+        self.assertEqual(emitted, {'format': 1, **original})
 
     @contextlib.contextmanager
     def controller(self, workspace):

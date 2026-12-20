@@ -43,7 +43,7 @@ class GitQualification(unittest.TestCase):
             ('tools/package_fskit.py', '_prepare_runtime', '_runtime_admit_git'): 'arm64',
             ('tools/package_fskit.py', 'finalize_git_payload', 'git_contract'): 'arm64',
             ('stallionfs/_native_create_git.py', 'qualified_runtime', 'git_contract'): 'arm64',
-            ('stallionfs/_native_create_authority.py', 'current', 'git_contract'): 'arm64',
+            ('stallionfs/_native_create_authority.py', 'qualified', 'git_contract'): 'arm64',
             ('tools/ci_build.py', 'build', '_runtime_admit_git'): 'host',
             ('tools/ci_git_input.py', 'initialize', '_runtime_admit_git'): 'host',
         }

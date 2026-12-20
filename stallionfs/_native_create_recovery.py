@@ -430,6 +430,18 @@ def preflight_archive(a, record, stage):
         require('discovery' not in record and not a.exists(archive), 'unexpected-helper-archive')
 
 
+def inspect_creation(origin, proof):
+    """Check recorded import settings without granting writer authority."""
+    origin_metadata(origin, proof)
+    if 'writer' in proof:
+        from . import _native_create_request as request
+        writer = proof['writer']
+        spec = writer.get('spec') if type(writer) is dict else None
+        require(type(spec) is dict and 'budget' in spec, 'request-budget')
+        request.validate_budget(spec['budget'], historical=True)
+        request.result_budget(spec, proof['result'])
+
+
 def load(a, workspace, transaction=None, *, profile=None, host=None):
     journal = a.root / 'journals' / (workspace + '.json')
     final = a.root / 'workspaces' / workspace
@@ -447,7 +459,7 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
         metadata = a.read(final / 'meta.json')
         origin = metadata.get('origin')
         require(type(origin) is dict, 'no-installed-lineage')
-        origin_metadata(origin, a.read(final / 'native-create.json'))
+        inspect_creation(origin, a.read(final / 'native-create.json'))
         require(metadata == dict(installed_metadata(origin, metadata['native_image']['parent'], metadata.get('controller_profile'),
                                                    metadata.get('native_host')), state='installed'), 'installed-metadata-mismatch')
         require(origin['id'] == workspace and (transaction is None or origin['transaction'] == transaction), 'transaction-mismatch')
@@ -496,7 +508,7 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
     origin = metadata if metadata.get('state') == 'candidate' else metadata.get('origin')
     require(type(origin) is dict, 'missing-origin')
     proof = a.read(path / 'native-create.json')
-    origin_metadata(origin, proof)
+    inspect_creation(origin, proof)
     require(origin['id'] == workspace and origin['transaction'] == record['transaction'] and origin['seed'] == record['seed']
             and origin['native_image']['parent'] == record['stage_identity'] and origin['native_image']['object'] == record['object']
             and proof['result'] == record.get('result')
@@ -701,7 +713,10 @@ def finalize(a, loaded):
     target = loaded['target']
     anchor = origin['native_image']['anchor']
     from ._native_create_authority import proof
-    proof(origin, a.read(loaded['path'] / 'native-create.json'))
+    writer = proof(origin, a.read(loaded['path'] / 'native-create.json'))
+    if 'protocol' in record:
+        require(record['protocol'] == writer['spec']['protocol']
+                and record['spec_digest'] == writer['spec_digest'], 'creation-proof-disagreement')
     tokens = []
 
     def relocate(token):
@@ -851,6 +866,7 @@ def continue_creation(root, workspace, transaction, *, profile=None, host=None):
                 if record.get('protocol') in (2, 3):
                     from . import _native_create_request as request, _native_create_retry as retry
                     require(record.get('transaction') == transaction, 'transaction-mismatch')
+                    require(type(record.get('result', {})) is dict, 'invalid-result-resources')
                     if record.get('phase') in request.PREINSTALL and record.get('result', {}).get('candidate_complete') is not True:
                         spec, held = retry.acquire(a, record)
                         require((profile is None or profile == spec['profile'])

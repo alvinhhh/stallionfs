@@ -16,8 +16,10 @@ LEGACY_METHOD = 'git-exact-checkout-v2'
 DEFAULT_BUDGET = {
     'policy': 'finite-traversal-v2-derived',
     'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
-    'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+    'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841',
 }
+HISTORICAL_BUDGET = dict(DEFAULT_BUDGET,
+    implementation_sha256='a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1')
 PREINSTALL = {'specified', 'preflight', 'clone', 'branch', 'import'}
 FIELDS = {'protocol', 'workspace', 'transaction', 'seed', 'seed_identity', 'commit', 'name', 'branch',
           'capacity_gib', 'jobs', 'budget', 'install', 'profile', 'host', 'stage', 'stage_identity',
@@ -95,7 +97,7 @@ def validate(a, record, *, stage_required=True):
     require(a.read(stage / 'native-create') == marker(record), 'marker-journal-disagreement')
     require(all(spec[key] == record[key] for key in ('workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'object')), 'request-owner')
     require(spec['branch'] == branch_name(spec['name'], spec['workspace']), 'request-branch')
-    require(spec['budget'] == DEFAULT_BUDGET or (type(spec['budget']) is dict and set(spec['budget']) == {'explicit'}), 'request-budget')
+    journal_result(spec, record)
     bind_lock(a, a.root / '.lock', spec['store_lock'])
     require(a.bindings[stage] == spec['stage_identity'], 'stage-substitution')
     lease = a.root / 'locks' / ('use-' + record['workspace'])
@@ -160,6 +162,11 @@ def prepare_controller(root, held, seed_path, seed_meta, *, workspace, transacti
                        budget, install_profile, host, runtime, parent=None, resume=False):
     """One bounded bootstrap, optionally completing a reserved control-only prefix."""
     from ._native_create_recovery import settings
+    from ._native_create_authority import qualified
+    policy = {'explicit': budget} if budget is not None else DEFAULT_BUDGET.copy()
+    validate_budget(policy)
+    validate_runtime(runtime, PROTOCOL)
+    qualified(runtime)
     profile, effective_host = settings(install_profile or 'production', host)
     core.identifier(workspace, 32); core.identifier(transaction, 32)
     a = Admission(root)
@@ -201,7 +208,7 @@ def prepare_controller(root, held, seed_path, seed_meta, *, workspace, transacti
             spec = {'protocol': PROTOCOL, 'workspace': workspace, 'transaction': transaction, 'seed': seed_meta['id'],
                 'seed_identity': pair(seed_path.lstat()), 'commit': seed_meta['commit'], 'name': name,
                 'branch': branch_name(name, workspace), 'capacity_gib': capacity, 'jobs': jobs,
-                'budget': {'explicit': budget} if budget is not None else DEFAULT_BUDGET.copy(),
+                'budget': policy,
                 'install': install_profile is not None, 'profile': profile, 'host': effective_host,
                 'stage': str(stage), 'stage_identity': pair(stage.lstat()), 'input_identity': pair((stage / 'input').lstat()),
                 'object': pair((stage / 'owned').lstat()), 'store_lock': pair(os.fstat(held[0])),
@@ -247,9 +254,7 @@ def prepare_controller(root, held, seed_path, seed_meta, *, workspace, transacti
 
 
 def schema(spec):
-    from ._native_create_recovery import settings, BUDGET_KEYS
-    from . import _bundle
-    from ._bundle import PUBLISHER_TEAM
+    from ._native_create_recovery import settings
     require(type(spec) is dict and set(spec) == FIELDS and type(spec['protocol']) is int
             and spec['protocol'] in (2, PROTOCOL)
             and spec['method'] == (LEGACY_METHOD if spec['protocol'] == 2 else METHOD), 'request-schema')
@@ -273,13 +278,59 @@ def schema(spec):
         require(type(parent) is dict and set(parent) == {'workspace', 'transaction', 'spec_digest'}, 'request-parent')
         core.identifier(parent['workspace'], 32); core.identifier(parent['transaction'], 32); core.identifier(parent['spec_digest'], 64)
     require(lease['generation'] == generation(parent, spec['workspace'], spec['transaction']), 'request-generation')
-    budget = spec['budget']
+    validate_budget(spec['budget'], historical=True)
+    validate_runtime(spec['runtime'], spec['protocol'])
+
+
+def validate_budget(budget, *, historical=False):
+    from ._native_create_recovery import BUDGET_KEYS
+    if historical and budget == HISTORICAL_BUDGET:
+        return
     if budget != DEFAULT_BUDGET:
         require(type(budget) is dict and set(budget) == {'explicit'} and type(budget['explicit']) is dict
                 and set(budget['explicit']) == BUDGET_KEYS
                 and all(type(n) is int and 0 < n < 1 << 64 for n in budget['explicit'].values()), 'request-budget')
-    runtime = spec['runtime']
-    contract = _bundle.LEGACY_GIT_CONTRACT if spec['protocol'] == 2 else _bundle.GIT_CONTRACT
+
+
+def journal_result(spec, record):
+    if 'result' in record:
+        result_budget(spec, record['result'])
+        require(record.get('outcome') == record['result']['outcome'], 'invalid-result-state')
+    else:
+        require(record.get('outcome') in ('preparing', 'creation-attempted'),
+                'invalid-result-state')
+
+
+def result_budget(spec, result):
+    from ._native_create_recovery import BUDGET_KEYS, uint64
+    resources = result.get('resources') if type(result) is dict else None
+    actual = resources.get('budget') if type(resources) is dict else None
+    require(type(actual) is dict and set(actual) == BUDGET_KEYS
+            and resources.get('policy') == 'finite-traversal-v2'
+            and all(uint64(n) for n in actual.values()), 'invalid-result-resources')
+    # A missing success flag must never turn a finished candidate into disposable input.
+    flags = ('ok', 'candidate_complete', 'creation_attempted', 'import_committed', 'verified')
+    require(all(type(result.get(key)) is bool for key in flags), 'invalid-result-state')
+    complete, attempted = result['candidate_complete'], result['creation_attempted']
+    outcome = 'candidate-created' if complete else 'retained-incomplete' if attempted else 'not-created'
+    require(result['ok'] is complete and result.get('outcome') == outcome
+            and (not complete or result['verified'])
+            and (not result['verified'] or result['import_committed'])
+            and (not result['import_committed'] or attempted), 'invalid-result-state')
+    # The importer selects a budget only after committing the imported tree.
+    if not result['import_committed']:
+        require(result.get('budget_explicit') is False and not any(actual.values()), 'result-budget-disagreement')
+        return
+    budget = spec['budget']
+    explicit = 'explicit' in budget
+    require(result.get('budget_explicit') is explicit and all(actual.values())
+            and (not explicit or actual == budget['explicit']), 'result-budget-disagreement')
+
+
+def validate_runtime(runtime, protocol):
+    from . import _bundle
+    from ._bundle import PUBLISHER_TEAM
+    contract = _bundle.LEGACY_GIT_CONTRACT if protocol == 2 else _bundle.GIT_CONTRACT
     require(type(runtime) is dict and set(runtime) == set(contract) | {'input_inventory_sha256', 'payload_entries', 'payload_sha256',
                 'descriptor_sha256', 'executable_sha256', 'source_build_id', 'publisher'}
             and all(runtime[key] == value for key, value in contract.items())

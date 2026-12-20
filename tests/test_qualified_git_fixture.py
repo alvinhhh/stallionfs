@@ -16,6 +16,7 @@ from native_writer_fixture import writer
 ARM = '9b9401eaea9d2f2b3e88c8c87509b52414b5522016c505718c050cd562725700'
 INTEL = '020c08613be10d2d21d46a4defd6c4c98724b0af61426a9a2096e1bee48d546a'
 PRODUCTION_CURRENT = authority.current
+PRODUCTION_QUALIFIED = authority.qualified
 PRODUCTION_RUNTIME = git.qualified_runtime
 ORIGIN = dict(id='a' * 32, transaction='b' * 32, seed='c' * 64, commit='d' * 40,
               name='typed', branch=request.branch_name('typed', 'a' * 32), capacity_gib=1,
@@ -69,6 +70,7 @@ class TypedFeasibility(unittest.TestCase):
 
     def assert_restored(self):
         self.assertIs(authority.current, PRODUCTION_CURRENT)
+        self.assertIs(authority.qualified, PRODUCTION_QUALIFIED)
         self.assertIs(git.qualified_runtime, PRODUCTION_RUNTIME)
         self.actor.assert_not_called()
         self.clone.assert_not_called()
@@ -91,6 +93,25 @@ class TypedFeasibility(unittest.TestCase):
             else: spec['runtime']['publisher'] = 'wrong'
             with self.subTest(change=change): self.refuses(lambda: authority.current(spec))
 
+    def test_fresh_and_recorded_writers_require_the_arm_git_contract(self):
+        for admit in (authority.current, authority.recorded):
+            for inventory in (ARM, INTEL):
+                with self.subTest(admission=admit.__name__, inventory=inventory):
+                    spec = spec_for(inventory)
+                    if admit is authority.recorded:
+                        # Exercise the original protocol 3 record with its prior default.
+                        spec = {key: spec[key] for key in request.FIELDS}
+                        spec['budget'] = dict(request.HISTORICAL_BUDGET)
+                    with patch.object(_bundle, 'git_contract', wraps=_bundle.git_contract) as check:
+                        if inventory == ARM:
+                            self.assertIsNone(admit(spec))
+                        else:
+                            with self.assertRaisesRegex(core.StallionError, 'unverified-writer'):
+                                admit(spec)
+                    check.assert_called_once_with(
+                        dict(_bundle.GIT_CONTRACT, input_inventory_sha256=inventory), architecture='arm64')
+        self.assertEqual(self.admission.calls, 0)
+
     def test_intel_exact_contract_inside_and_production_refusal_outside(self):
         spec = spec_for(INTEL)
         self.refuses(lambda: authority.current(spec))
@@ -100,6 +121,18 @@ class TypedFeasibility(unittest.TestCase):
             self.assertIs(git.qualified_runtime(), value)
             authority.current(spec)
             self.assertGreater(self.admission.calls, 3)
+        self.refuses(lambda: authority.current(spec))
+
+    def test_controlled_intel_keeps_explicit_limits_and_revokes_qualification(self):
+        from stallionfs._native_create_recovery import BUDGET_KEYS
+        spec = spec_for(INTEL)
+        limits = {key: i for i, key in enumerate(sorted(BUDGET_KEYS), 1)}
+        spec['budget'] = {'explicit': dict(limits)}
+        with native_creation():
+            qualified = authority.qualified
+            self.assertEqual(authority.current(spec), limits)
+            self.refuses(lambda: qualified(contract(ARM)))
+        self.refuses(lambda: qualified(contract(INTEL)))
         self.refuses(lambda: authority.current(spec))
 
     def test_request_contract_mutations_and_missing_fields_refuse(self):

@@ -87,6 +87,7 @@ class CreationIntegration(CreationGit):
         child = core.read_json(child_journal)
         child_spec = core.read_json(Path(child['stage']) / 'create-spec.json')
         self.assertEqual(child_spec['parent']['spec_digest'], reserved['parent_spec_digest'])
+        self.assertEqual(child_spec['budget'], core.read_json(stage / 'create-spec.json')['budget'])
         # Complete candidates follow phase-one continuation; don't invoke native install in this fixture.
         with patch('stallionfs._native_create_retry.finalize', return_value={'status': 'installed-unmounted',
                   'workspace': reserved['workspace'], 'transaction': reserved['transaction']}):

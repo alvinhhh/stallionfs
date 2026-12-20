@@ -149,6 +149,14 @@ derives its actual budget after population and records it in the import receipt.
 The seed must remain quiescent under its managed lock. Direct same-user changes
 to a seed, controls or payload are outside managed exclusion and may cause refusal.
 
+The default request records the policy name and the hashes of the importer
+header and implementation. Older requests may carry the previous implementation
+hash. Keep the original request with the receipt. The six limits alone cannot
+identify which revision derived them. A verified candidate can still be
+installed with its original writer proof. An unfinished request with the earlier
+default cannot start a replacement under the current policy. It remains
+available for inspection and, if eligible, explicit disposal.
+
 The old journal reserves exactly one replacement. Continuation completes an
 exact control-only bootstrap prefix, or reports an already attempted child; it
 never recursively retries that child through the old ID. A completed image uses
