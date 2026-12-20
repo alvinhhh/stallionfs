@@ -1076,6 +1076,95 @@ jobs:
       MAKEFLAGS: -j1
       MAX_JOBS: '1'
     steps:
+      - name: Measure selected Git build tools
+        timeout-minutes: 3
+        run: |
+          /usr/bin/python3 -I -S -B - <<'PYTHON'
+          import hashlib, json, os, re, stat, subprocess, tempfile
+          from pathlib import Path
+
+          def field(name, pattern, required=True):
+              value = os.environ.get(name, '')
+              if len(value) <= 128 and re.fullmatch(pattern, value):
+                  return value
+              if required:
+                  raise ValueError('Invalid provenance field')
+              return None
+
+          def public_path(value):
+              if (len(value) > 4096 or not re.fullmatch(r'/[A-Za-z0-9_./ +()-]+', value)
+                      or '..' in Path(value).parts or str(Path(value)) != value.rstrip('/')
+                      or not value.startswith(('/Applications/', '/Library/Developer/', '/usr/bin/', '/bin/'))):
+                  raise ValueError('Non-public tool path')
+              return value
+
+          def query(arguments, environment, directory):
+              with tempfile.TemporaryFile(dir=directory) as output:
+                  subprocess.run(arguments, env=environment, cwd=directory, stdin=subprocess.DEVNULL,
+                                 stdout=output, stderr=subprocess.DEVNULL, timeout=15, check=True)
+                  output.seek(0)
+                  data = output.read(4097)
+              if len(data) > 4096:
+                  raise ValueError('Tool query exceeds bound')
+              return data.decode('utf-8', errors='strict').strip()
+
+          def measure(selected):
+              resolved = public_path(str(Path(selected).resolve(strict=True)))
+              stable = lambda info: (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+              with open(selected, 'rb') as stream:
+                  before = os.fstat(stream.fileno())
+                  if not stat.S_ISREG(before.st_mode) or not 0 < before.st_size <= 1024**3:
+                      raise ValueError('Tool file exceeds bound or is not regular')
+                  digest = hashlib.sha256()
+                  remaining = before.st_size
+                  while remaining:
+                      data = stream.read(min(1048576, remaining))
+                      if not data:
+                          raise ValueError('Tool file shortened')
+                      digest.update(data); remaining -= len(data)
+                  if (stream.read(1) or stable(os.fstat(stream.fileno())) != stable(before)
+                          or stable(Path(resolved).stat()) != stable(before)
+                          or str(Path(selected).resolve(strict=True)) != resolved):
+                      raise ValueError('Tool file changed')
+              return dict(selected_path=selected, resolved_path=resolved, size=before.st_size, sha256=digest.hexdigest())
+
+          try:
+              record = dict(source_sha=field('GITHUB_SHA', r'[0-9a-f]{40}'),
+                            run_id=field('GITHUB_RUN_ID', r'[1-9][0-9]{0,19}'),
+                            attempt=field('GITHUB_RUN_ATTEMPT', r'[1-9][0-9]{0,19}'),
+                            job=field('GITHUB_JOB', r'unsigned-app-artifact'),
+                            runner={name: field(name, r'[A-Za-z0-9_.+-]{1,128}', False)
+                                    for name in ('ImageOS', 'ImageVersion', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_ENVIRONMENT')})
+              with tempfile.TemporaryDirectory(prefix='hosted-git-tools-') as directory:
+                  work = Path(directory)
+                  for name in ('home', 'xdg', 'tmp'):
+                      (work / name).mkdir(mode=0o700)
+                  # Match build_git_runtime.py selection; never inherit SDKROOT, TOOLCHAINS or PATH.
+                  environment = {'PATH': '/usr/bin:/bin:/usr/sbin:/sbin', 'HOME': str(work / 'home'),
+                      'XDG_CONFIG_HOME': str(work / 'xdg'), 'TMPDIR': str(work / 'tmp'), 'LC_ALL': 'C', 'LANG': 'C', 'TZ': 'UTC',
+                      'GIT_CONFIG_NOSYSTEM': '1', 'GIT_CONFIG_SYSTEM': '/dev/null', 'GIT_CONFIG_GLOBAL': '/dev/null',
+                      'GIT_ATTR_NOSYSTEM': '1', 'GIT_TERMINAL_PROMPT': '0', 'GIT_CEILING_DIRECTORIES': str(work),
+                      'GIT_TRACE2': '0', 'GIT_TRACE2_EVENT': '0', 'GIT_TRACE2_PERF': '0', 'MACOSX_DEPLOYMENT_TARGET': '13.0',
+                      'MAKEFLAGS': '', 'MFLAGS': ''}
+                  if 'DEVELOPER_DIR' in os.environ:
+                      environment['DEVELOPER_DIR'] = public_path(os.environ['DEVELOPER_DIR'])
+                  record['tools'] = {name: measure(public_path(query(['/usr/bin/xcrun', '--find', name], environment, work)))
+                                     for name in ('clang', 'ar', 'ranlib', 'ld', 'make')}
+                  xcode = query(['/usr/bin/xcodebuild', '-version'], environment, work)
+                  match = re.fullmatch(r'Xcode ([0-9]+(?:\.[0-9]+){0,2})\nBuild version ([A-Za-z0-9]+)', xcode)
+                  if match is None:
+                      raise ValueError('Invalid Xcode identity')
+                  record['xcode'] = dict(version=match[1], build=match[2])
+                  sdk = {key: query(['/usr/bin/xcrun', '--sdk', 'macosx', flag], environment, work)
+                         for key, flag in (('path', '--show-sdk-path'), ('version', '--show-sdk-version'), ('build', '--show-sdk-build-version'))}
+                  public_path(sdk['path'])
+                  if not re.fullmatch(r'[0-9]+(?:\.[0-9]+){0,2}', sdk['version']) or not re.fullmatch(r'[A-Za-z0-9]{1,64}', sdk['build']):
+                      raise ValueError('Invalid SDK identity')
+                  record['sdk'] = sdk
+              print('STALLIONFS_HOSTED_GIT_TOOLS_V1 ' + json.dumps(record, sort_keys=True, separators=(',', ':')))
+          except Exception:
+              raise SystemExit('Hosted tool provenance refused') from None
+          PYTHON
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
           ref: ${{ github.sha }}

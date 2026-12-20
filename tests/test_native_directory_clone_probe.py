@@ -1,6 +1,7 @@
 """Pure/mock safety checks. This module never executes a clone helper."""
 from contextlib import ExitStack
 from copy import deepcopy
+import ast
 import errno
 import hashlib
 import importlib.util
@@ -819,6 +820,73 @@ class DirectoryProbe(unittest.TestCase):
         self.assertIn('unsigned-app-components/StallionFS-unsigned-arm64.tar.gz', artifact_job)
         self.assertNotIn('PHASE_MODE', artifact_job)
         self.assertNotIn('native_suite.py', artifact_job)
+        unsigned = artifact_job.split('  native-git-qualification:\n', 1)[0]
+        steps = unsigned.split('    steps:\n', 1)[1]
+        measurement = '      - name: Measure selected Git build tools\n'
+        self.assertEqual(text.count(measurement), 1)
+        self.assertTrue(steps.startswith(measurement))
+        provenance, following = steps.split('      - uses: actions/checkout@', 1)
+        self.assertEqual(sum(line.startswith('      - ') for line in provenance.splitlines()), 1)
+        self.assertNotIn('        if:', provenance)
+        self.assertIn('        timeout-minutes: 3\n', provenance)
+        self.assertIn("/usr/bin/python3 -I -S -B - <<'PYTHON'\n", provenance)
+        self.assertLess(following.index('actions/setup-python@'), following.index('Check artifact boundaries'))
+        self.assertLess(following.index('Check artifact boundaries'), following.index('Build and verify unsigned components'))
+        body = provenance.split("<<'PYTHON'\n", 1)[1].rsplit('          PYTHON\n', 1)[0]
+        body = '\n'.join(line[10:] for line in body.splitlines())
+        tree = ast.parse(body)
+        self.assertEqual([alias.name for node in ast.walk(tree) if isinstance(node, ast.Import) for alias in node.names],
+                         ['hashlib', 'json', 'os', 're', 'stat', 'subprocess', 'tempfile'])
+        self.assertEqual([(node.module, [alias.name for alias in node.names]) for node in ast.walk(tree)
+                          if isinstance(node, ast.ImportFrom)], [('pathlib', ['Path'])])
+        assignments = {ast.unparse(node.targets[0]): node.value for node in ast.walk(tree) if isinstance(node, ast.Assign)}
+        recipe = ast.parse((Path(__file__).parents[1] / 'tools/build_git_runtime.py').read_text())
+        recipe_environment, = [node.value for node in ast.walk(recipe) if isinstance(node, ast.Assign)
+                               and any(isinstance(target, ast.Name) and target.id == 'environment' for target in node.targets)]
+        minimum, = [ast.literal_eval(node.value) for node in recipe.body if isinstance(node, ast.Assign)
+                    and any(isinstance(target, ast.Name) and target.id == 'MINIMUM' for target in node.targets)]
+        expected_environment = {ast.literal_eval(key): ast.unparse(value) if ast.unparse(value) != 'MINIMUM' else repr(minimum)
+                                for key, value in zip(recipe_environment.keys, recipe_environment.values)}
+        observed_environment = {ast.literal_eval(key): ast.unparse(value)
+                                for key, value in zip(assignments['environment'].keys, assignments['environment'].values)}
+        self.assertEqual(observed_environment, expected_environment)
+        environment_reads = [ast.unparse(node) for node in ast.walk(tree) if isinstance(node, ast.Subscript)
+                             and ast.unparse(node.value) == 'os.environ']
+        self.assertEqual(environment_reads, ["os.environ['DEVELOPER_DIR']"])
+        self.assertIn("if 'DEVELOPER_DIR' in os.environ:", body)
+        self.assertIn("environment['DEVELOPER_DIR'] = public_path(os.environ['DEVELOPER_DIR'])", body)
+        selection = assignments["record['tools']"]
+        self.assertIsInstance(selection, ast.DictComp)
+        recipe_selection, = [node.value for node in ast.walk(recipe) if isinstance(node, ast.Assign)
+                             and isinstance(node.value, ast.DictComp)
+                             and any(isinstance(target, ast.Name) and target.id == 'tools' for target in node.targets)]
+        expected_tools = ast.literal_eval(recipe_selection.generators[0].iter)
+        self.assertEqual(expected_tools, ('clang', 'ar', 'ranlib', 'ld', 'make'))
+        self.assertEqual(ast.literal_eval(selection.generators[0].iter), expected_tools)
+        self.assertEqual(ast.unparse(recipe_selection.value.args[0]), "['/usr/bin/xcrun', '--find', name]")
+        self.assertEqual(ast.unparse(selection.value),
+                         "measure(public_path(query(['/usr/bin/xcrun', '--find', name], environment, work)))")
+        functions = {node.name: ast.unparse(node) for node in tree.body if isinstance(node, ast.FunctionDef)}
+        for required in ("Path(selected).resolve(strict=True)", "open(selected, 'rb')", 'stat.S_ISREG(before.st_mode)',
+                         'before.st_size <= 1024 ** 3', 'digest = hashlib.sha256()',
+                         'selected_path=selected', 'resolved_path=resolved', 'size=before.st_size', 'sha256=digest.hexdigest()'):
+            self.assertIn(required, functions['measure'])
+        for forbidden in ('is_symlink', 'lstat', 'O_NOFOLLOW'):
+            self.assertNotIn(forbidden, functions['measure'])
+        for required in ('timeout=15', 'output.read(4097)', 'len(data) > 4096', 'stderr=subprocess.DEVNULL'):
+            self.assertIn(required, functions['query'])
+        self.assertIn('len(value) <= 128', functions['field'])
+        self.assertIn("'/Applications/', '/Library/Developer/', '/usr/bin/', '/bin/'", functions['public_path'])
+        self.assertIn("value.rstrip('/')", functions['public_path'])
+        for required in ("source_sha=field('GITHUB_SHA', r'[0-9a-f]{40}')", "job=field('GITHUB_JOB', r'unsigned-app-artifact')",
+                         "'GITHUB_RUN_ID'", "'GITHUB_RUN_ATTEMPT'", "'ImageOS', 'ImageVersion', 'RUNNER_OS', 'RUNNER_ARCH', 'RUNNER_ENVIRONMENT'",
+                         "['/usr/bin/xcodebuild', '-version']", "'--show-sdk-path'", "'--show-sdk-version'", "'--show-sdk-build-version'",
+                         "raise SystemExit('Hosted tool provenance refused') from None"):
+            self.assertIn(required, body)
+        prints = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and ast.unparse(node.func) == 'print']
+        self.assertEqual(len(prints), 1)
+        self.assertEqual(ast.literal_eval(prints[0].args[0].left), 'STALLIONFS_HOSTED_GIT_TOOLS_V1 ')
+        self.assertIn("json.dumps(record, sort_keys=True, separators=(',', ':'))", body)
         directory_step = text.split('      - name: Collect hosted directory feasibility\n')[1].split('      - name: Show correctness')[0]
         self.assertNotIn('native_suite.py', directory_step); self.assertNotIn('thread-cpu', directory_step)
         self.assertIn("'--restore-docs-only' if docs_only else '--restore-small-recipes-only']", directory_step)
