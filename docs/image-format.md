@@ -1107,6 +1107,21 @@ with a new core UUID and imports the complete supported tree at `/repo`.
 The synthetic volume root is mode 0700 with current-user ownership, zero flags
 and fresh timestamps. Source-root attributes belong to `/repo`.
 
+The private bridge keeps existing direct calls without `source.scratch` on
+exclusive stage-root scratch creation. The controller supplies optional
+`source.scratch` with `parent`, `repository` and `files` device/inode pairs.
+It precreates and durably journals `native-inventory`, `native-values`,
+`native-ranges` and `native-xattr-names` inside the recorded `input` directory,
+beside `repo`. The native importer checks those identities, owner-only modes,
+single links, empty initial files and the local writable APFS parent before
+use. The stage, input and destination directories must have mode `0700`
+and no extended ACL. The importer copies the paths, identities and limits
+before calling the supplied callbacks. It checks cancellation after the
+creation callback returns and rechecks the binding before creation and return.
+Bound scratch remains for controller cleanup or deliberate eligible purge on
+failure. The controller records each successful input-cleanup authorization
+before removal. These host controls do not change image format 0.6.
+
 The importer uses descriptor-relative nofollow traversal and retained sequential
 scratch inventory. Each directory's children occupy one sorted interval in that
 inventory. Capture and both comparisons each enumerate the host directory once.
@@ -1205,7 +1220,9 @@ zero blocks. Matching file lengths and exactly matching maps let the importer
 skip the intervening holes on both sides. A host that describes an entire
 file as data gets a full byte comparison. Missing, additional or displaced
 mappings, invalid boundaries and changes to either data or range membership
-block publication.
+block publication. The importer uses generation/root-bound mapped-block
+successor and hole seeks to check each captured data run and the gaps, including
+the final gap. These checks consume the same finite verification budget.
 
 During a fresh 0.6 import, the writer groups up to eight consecutive
 attributes of at most 256 bytes each on one object. It plans the exact
@@ -1247,9 +1264,13 @@ After a definite single-transaction import, independent committed comparison
 checks names, metadata, bytes, xattrs, hardlinks and every mapped block position.
 FULL reachable verification, successful consumed close, fresh read-only
 identity/anchor admission and successful final close are required before a
-candidate proof can be written. Receipts distinguish an attempted creation from
-known-created, known-existing and unknown creation. A missing UUID or file
-receipt never establishes that no output exists.
+candidate proof can be written. After closing the reopened image, the importer
+also checks the final directory entry against the committed device and inode.
+Receipts distinguish an attempted creation from known-created, known-existing
+and unknown creation. `observed_file` reports the final lookup independently.
+For example, an exclusive create can return `EEXIST` and the last lookup can
+find no entry. A missing UUID or file receipt never establishes that no
+output exists.
 
 A stage sentinel and typed host journal precede any image creation. Candidates,
 partial images and ambiguous records remain retained; generic staging cleanup

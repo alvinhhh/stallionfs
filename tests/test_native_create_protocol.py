@@ -22,6 +22,8 @@ HISTORICAL_BUDGET = {
     'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
     'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
 }
+PREVIOUS_BUDGET = dict(HISTORICAL_BUDGET,
+    implementation_sha256='bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841')
 EXPLICIT_BUDGET = dict(raw_cells=65536, metadata_read_bytes=1048576, metadata_hash_bytes=2097152,
                        checks=8192, auxiliary_bytes=4194304, auxiliary_io_bytes=8388608)
 
@@ -86,9 +88,12 @@ class CreationProtocol(unittest.TestCase):
 
     def test_historical_default_schema_and_bound_record_remain_readable(self):
         with self.prepared_request() as (a, spec, record):
-            spec['budget'] = HISTORICAL_BUDGET.copy()
+            spec.pop('input_contract')
             for protocol in (3, 2):
-                with self.subTest(protocol=protocol):
+                for budget in (HISTORICAL_BUDGET, PREVIOUS_BUDGET):
+                    spec['budget'] = budget.copy()
+                    with self.assertRaisesRegex(Refusal, 'request-budget'):
+                        request.validate_budget(spec['budget'])
                     spec['protocol'] = protocol
                     spec['method'] = request.METHOD if protocol == 3 else request.LEGACY_METHOD
                     contract = _bundle.GIT_CONTRACT if protocol == 3 else _bundle.LEGACY_GIT_CONTRACT
@@ -108,6 +113,9 @@ class CreationProtocol(unittest.TestCase):
                      {**HISTORICAL_BUDGET, 'header_sha256': ['malformed']},
                      {key: value for key, value in HISTORICAL_BUDGET.items() if key != 'policy'},
                      {**HISTORICAL_BUDGET, 'extra': 1}]
+            cases.append(dict(request.DEFAULT_BUDGET, header_sha256=HISTORICAL_BUDGET['header_sha256']))
+            cases.extend(dict(old, header_sha256=request.DEFAULT_BUDGET['header_sha256'])
+                         for old in (HISTORICAL_BUDGET, PREVIOUS_BUDGET))
             for budget in cases:
                 with self.subTest(budget=budget):
                     spec['budget'] = budget
@@ -135,6 +143,27 @@ class CreationProtocol(unittest.TestCase):
                     request.schema(dict(spec, budget=budget))
                 self.assertEqual(caught.exception.code, 'request-budget')
 
+    def test_scratch_contract_precedes_the_import_attempt(self):
+        with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
+            self.assertEqual(spec['input_contract'], 'scratch-v1')
+            for phase in request.PREINSTALL:
+                request.journal_result(spec, dict(record, phase=phase))
+            for value in (None, True, 1, {}, 'scratch-v2'):
+                with self.assertRaisesRegex(Refusal, 'invalid-input-contract'):
+                    request.schema(dict(spec, input_contract=value))
+            for changes in (dict(creation_attempted=True, outcome='creation-attempted'),
+                            dict(phase='complete'), dict(phase='install'), dict(scratch=None),
+                            dict(input_cleanup=None), dict(installation={})):
+                with self.subTest(changes=changes), self.assertRaises(Refusal):
+                    request.journal_result(spec, {**record, 'phase': 'import', **changes})
+            unmarked = spec.copy()
+            del unmarked['input_contract']
+            with self.assertRaisesRegex(Refusal, 'missing-input-contract'):
+                request.schema(dict(unmarked, budget=request.DEFAULT_BUDGET))
+            a.publish(Path(record['stage']) / 'create-spec.json', unmarked)
+            with self.assertRaisesRegex(Refusal, 'request-digest'):
+                request.validate(a, record)
+
     def test_retry_checks_import_receipts_before_reserving_a_child(self):
         from stallionfs._native_create_recovery import continue_creation
         journal = self.root / 'journals' / (self.workspace + '.json')
@@ -144,6 +173,11 @@ class CreationProtocol(unittest.TestCase):
                       budget_explicit=False, resources=dict(policy='finite-traversal-v2', budget=limits))
         with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
             # Pre-commit failure does not select even a requested explicit budget.
+            device, inode = spec['input_identity']
+            identities = iter([device, n] for n in range(1, 10)
+                              if n not in (inode, spec['stage_identity'][1], spec['object'][1]))
+            record['scratch'] = dict(parent=spec['input_identity'], repository=next(identities),
+                                     files={key: next(identities) for key in request.SCRATCH_NAMES})
             record.update(phase='import', creation_attempted=True, outcome=result['outcome'], result=result)
             self.bind_spec(a, spec, record)
             self.assertEqual(request.validate(a, record), spec)
@@ -175,9 +209,16 @@ class CreationProtocol(unittest.TestCase):
                 self.assertEqual(journal.read_bytes(), original)
 
     def test_changed_default_retry_refuses_before_reservation_or_child(self):
+        self.assert_changed_default_retry_refused(HISTORICAL_BUDGET)
+
+    def test_previous_default_retry_refuses_before_reservation_or_child(self):
+        self.assert_changed_default_retry_refused(PREVIOUS_BUDGET)
+
+    def assert_changed_default_retry_refused(self, budget):
         from stallionfs._native_create_recovery import continue_creation
         with self.prepared_request() as (a, spec, record):
-            spec['budget'] = HISTORICAL_BUDGET.copy()
+            spec.pop('input_contract')
+            spec['budget'] = budget.copy()
             self.bind_spec(a, spec, record)
             request.validate(a, record)
         def snapshot():
@@ -197,8 +238,23 @@ class CreationProtocol(unittest.TestCase):
         self.assertNotIn('replacement', core.read_json(self.root / 'journals' / (self.workspace + '.json')))
 
     def test_explicit_retry_preserves_budget_in_real_child_request(self):
+        self.check_explicit_retry()
+
+    def test_historical_explicit_retry_reserves_current_child(self):
+        self.check_explicit_retry(historical=True)
+
+    def test_historical_explicit_reservation_bootstraps_current_child(self):
+        self.check_explicit_retry(historical=True, reserved=True)
+
+    def check_explicit_retry(self, *, historical=False, reserved=False):
         from stallionfs._native_create_recovery import continue_creation
         with self.prepared_request(budget=EXPLICIT_BUDGET) as (a, spec, record):
+            if historical:
+                spec.pop('input_contract')
+                if reserved:
+                    record['replacement'] = dict(workspace='c'*32, transaction='d'*32,
+                                                 parent_spec_digest=request.digest(spec))
+                self.bind_spec(a, spec, record)
             original = copy.deepcopy(spec)
         children = []
         seed_meta = {'id': self.seed, 'commit': '5' * 40}
@@ -219,12 +275,35 @@ class CreationProtocol(unittest.TestCase):
              patch.object(core.Store, 'object', return_value=(self.seed_path, seed_meta)), \
              patch.object(core.Store, '_build_owned_native_candidate', autospec=True, side_effect=child) as build:
             result = continue_creation(self.root, self.workspace, self.workspace)
-        self.assertEqual(result['status'], 'replacement-created', result)
-        build.assert_called_once()
-        self.assertEqual(len(children), 1)
+            self.assertEqual(result['status'], 'replacement-created', result)
+            # Re-enter both a complete specified journal and a torn spec prefix.
+            self.assertEqual(continue_creation(self.root, self.workspace, self.workspace), result)
+            stage = Path(children[0]['stage'])
+            path = stage / 'create-spec.json'
+            data = path.read_bytes()
+            (self.root / 'journals' / (children[0]['workspace'] + '.json')).unlink()
+            (stage / 'native-create').unlink()
+            path.write_bytes(data[:data.index(b'scratch-v1') + 3])
+            self.assertEqual(continue_creation(self.root, self.workspace, self.workspace), result)
+            self.assertEqual(path.read_bytes(), data)
+        self.assertEqual(build.call_count, 3)
+        self.assertEqual(children, [children[0]] * 3)
         self.assertEqual(children[0]['budget'], {'explicit': EXPLICIT_BUDGET})
-        self.assertEqual(children[0]['parent'], {'workspace': self.workspace, 'transaction': self.workspace,
-                                               'spec_digest': request.digest(original)})
+        self.assertEqual(children[0]['input_contract'], 'scratch-v1')
+        parent = dict(workspace=self.workspace, transaction=self.workspace, spec_digest=request.digest(original))
+        if not reserved:
+            parent['input_contract'] = 'scratch-v1'
+            child = children[0].copy()
+            del child['input_contract']
+            with self.assertRaisesRegex(Refusal, 'request-parent'):
+                request.schema(child)
+        self.assertEqual(children[0]['parent'], parent)
+        reservation = core.read_json(self.root / 'journals' / (self.workspace + '.json'))['replacement']
+        self.assertEqual(retry._reservation(reservation, original), parent)
+        if not historical:
+            del reservation['input_contract']
+            with self.assertRaisesRegex(Refusal, 'invalid-reservation'):
+                retry._reservation(reservation, original)
         emitted = json.loads((Path(original['stage']) / 'create-spec.json').read_bytes())
         self.assertEqual(emitted, {'format': 1, **original})
 

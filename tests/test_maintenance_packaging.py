@@ -27,7 +27,7 @@ class Signing(unittest.TestCase):
         self.write(self.roles['observer'],self.observer)
         self.build = dict(bundle_id='com.alvinhhh.stallionfs', bundle_version='9',
                           package_version='0.7.0', source_build_id='a'*64)
-        self.write(self.roles['compatibility'],self.o['create_compatibility'](self.observer,self.build))
+        self.write(self.roles['compatibility'], p.create_compatibility(self.observer, self.build, maintenance=self.o))
         self.write('Contents/Info.plist', plistlib.dumps(dict(CFBundleIdentifier=self.build['bundle_id'],
                                                           CFBundleVersion=self.build['bundle_version'])))
         self.write('Contents/Resources/Runtime/Git/bin/git',b'fake-git',0o755)
@@ -89,7 +89,7 @@ class Signing(unittest.TestCase):
 
     def test_signed_declaration_is_bound_without_post_sign_mutation_or_test_authority(self):
         predecessor = dict(predecessor_artifact_id='1'*64, predecessor_descriptor_sha256='2'*64)
-        data = self.o['create_compatibility'](self.observer, self.build, [predecessor])
+        data = p.create_compatibility(self.observer, self.build, [predecessor], maintenance=self.o)
         self.write(self.roles['compatibility'], data)
         self.write('Contents/_CodeSignature/CodeResources',b'inert seal')
         archive, rows = self.archive()

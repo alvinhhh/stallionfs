@@ -66,4 +66,13 @@ static inline sfs_verify_budget sfs_import_default_budget(uint64_t physical_end,
     return budget;
 }
 void sfs_native_import(const sfs_import_options *, sfs_import_report *);
+
+/* Optional precreated scratch, in the source's parent. The caller journals
+ * these identities before import and retains the files on every outcome. */
+enum { SFS_IMPORT_SCRATCH_FILES = 4 };
+extern const char *const sfs_import_scratch_names[SFS_IMPORT_SCRATCH_FILES];
+typedef struct {
+    uint64_t parent[2], repository[2], files[SFS_IMPORT_SCRATCH_FILES][2];
+} sfs_import_scratch;
+void sfs_native_import_with_scratch(const sfs_import_options *, const sfs_import_scratch *, sfs_import_report *);
 #endif

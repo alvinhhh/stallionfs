@@ -21,7 +21,8 @@ MAX_TOTAL_BYTES = 32 * 1024 * 1024
 PARENTS = ('journals', 'staging', 'workspaces', 'locks', 'lifecycle')
 KEYS = {'operation', 'workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'candidate', 'object', 'final'}
 PRODUCER = KEYS | {'creation_attempted', 'outcome', 'native_image', 'result', 'helpers', 'child_pending', 'discovery'}
-PROTOCOL2 = {'protocol', 'spec_digest', 'phase', 'actors', 'replacement', 'disposal', 'completion_file'}
+PROTOCOL2 = {'protocol', 'spec_digest', 'phase', 'actors', 'replacement', 'disposal', 'completion_file',
+             'scratch', 'input_cleanup'}
 META = {'id', 'seed', 'transaction', 'name', 'branch', 'commit', 'created', 'backend', 'ownership', 'state',
         'capacity_gib', 'native_image', 'creation_proof'}
 PROOF = {'operation', 'id', 'transaction', 'seed', 'native_image', 'import_contract', 'result'}
@@ -411,13 +412,15 @@ def publish_lifecycle(a, origin, expected):
 
 
 def preflight_archive(a, record, stage):
+    from ._native_create_request import digest
     archive = stage / 'discovery'
     if 'helpers' in record or 'child_pending' in record:
         require('helpers' in record and 'child_pending' in record and a.exists(archive), 'missing-helper-archive')
         archived = a.read(archive / 'record.json')
         expected = {k: record[k] for k in KEYS | {'helpers', 'child_pending'}}
         if 'discovery' in record:
-            require(type(record['discovery']) is dict and record['discovery'].get('protocol') == 1
+            require(type(record['discovery']) is dict and type(record['discovery'].get('protocol')) is int
+                    and record['discovery']['protocol'] == 1
                     and record['discovery'].get('ok') is True and type(record['discovery'].get('modules')) is list,
                     'invalid-discovery')
             expected['discovery'] = record['discovery']
@@ -425,7 +428,7 @@ def preflight_archive(a, record, stage):
                         native_image={'component': 'image.sfs', 'file': None, 'uuid': None, 'anchor': None})
         if record.get('protocol') in (2, 3):
             expected.update(protocol=record['protocol'], spec_digest=record['spec_digest'], phase='preflight', actors=[])
-        require(archived == expected, 'archive-journal-disagreement')
+        require(digest(archived) == digest(expected), 'archive-journal-disagreement')
     else:
         require('discovery' not in record and not a.exists(archive), 'unexpected-helper-archive')
 
@@ -440,6 +443,21 @@ def inspect_creation(origin, proof):
         require(type(spec) is dict and 'budget' in spec, 'request-budget')
         request.validate_budget(spec['budget'], historical=True)
         request.result_budget(spec, proof['result'])
+
+
+def read_installed_proof(a, path, metadata):
+    """Before first use, the proof must still identify the published generation."""
+    from ._native_binding import historical_target
+    proof = a.read(path / 'native-install.json')
+    target = historical_target(path, metadata)
+    install_proof(proof, semantic(metadata), target)
+    check_install_close(proof['guard'], target, metadata['origin'])
+    if not proof['first_mount_attempted']:
+        workspace, origin = metadata['id'], metadata['origin']
+        expected = proof.get('lifecycle', proof['previous_installation'].get('lifecycle'))
+        require(valid_lifecycle(expected, workspace, origin), 'missing-lifecycle-binding')
+        require(lifecycle(a, workspace, origin, expected) is not None, 'missing-lifecycle')
+    return proof
 
 
 def load(a, workspace, transaction=None, *, profile=None, host=None):
@@ -465,19 +483,13 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
         require(origin['id'] == workspace and (transaction is None or origin['transaction'] == transaction), 'transaction-mismatch')
         require((profile is None or profile == metadata['controller_profile']) and (host is None or str(host) == metadata['native_host']),
                 'settings-frozen')
-        from ._native_binding import resolve, historical_target
+        from ._native_binding import resolve
         store = core.Store.__new__(core.Store); store.root = a.root
         current = resolve(store, final, metadata, admission=a)
         require(current is not None or metadata['native_image']['parent'] == a.bindings[final.parent],
                 'installed-collection-changed')
         target = current or backing(a, final, origin)
-        proof = a.read(final / 'native-install.json')
-        install_proof(proof, metadata, historical_target(final, metadata))
-        if not proof['first_mount_attempted']:
-            expected_state = proof.get('lifecycle', proof.get('previous_installation', {}).get('lifecycle'))
-            require(valid_lifecycle(expected_state, workspace, origin), 'missing-lifecycle-binding')
-            require(lifecycle(a, workspace, origin, expected_state) is not None,
-                    'missing-lifecycle')
+        proof = read_installed_proof(a, final, metadata)
         return {'status': 'already-installed', 'path': final, 'metadata': metadata, 'origin': origin,
                 'target': target, 'proof': proof, 'journal': journal}
     record = a.read(journal)
@@ -515,6 +527,23 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
             and record['native_image'] == {k: origin['native_image'][k] for k in ('component', 'file', 'uuid', 'anchor')},
             'creation-proof-disagreement')
     target = backing(a, path, origin)
+    if 'protocol' in record and 'input_contract' in spec and spec['install']:
+        require((profile is None or profile == spec['profile']) and (host is None or str(host) == spec['host']),
+                'settings-frozen')
+        profile, host = spec['profile'], spec['host']
+    installed, installed_proof, state = admit_installation(
+        a, path, record, metadata, origin, target, profile=profile, host=host)
+    return {'status': 'candidate' if present_source else 'installed-unconfirmed', 'record': record, 'journal': journal,
+            'path': path, 'source': source, 'final': final, 'stage': stage, 'origin': origin, 'metadata': installed,
+            'target': target, 'proof': installed_proof, 'state': state}
+
+
+def admit_installation(a, path, record, metadata, origin, target, *, profile=None, host=None):
+    """Read-only install evidence under the caller's existing locks."""
+    from ._native_create_request import digest
+    workspace = origin['id']
+    final = a.root / 'workspaces' / workspace
+    present_source = path != final
     installation = record.get('installation')
     if installation is None:
         require(present_source and metadata == origin, 'missing-installation')
@@ -528,23 +557,20 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
                 and (installation['outcome'] == 'rename-attempted') == installation['rename_attempted']
                 and (installation['guard'] is None or type(installation['guard']) is dict), 'invalid-installation')
         installed = installation.get('metadata')
-        require(type(installed) is dict and installed == installed_metadata(origin, a.bindings[final.parent],
-                installed.get('controller_profile'), installed.get('native_host')), 'installation-metadata-mismatch')
+        require(type(installed) is dict, 'installation-metadata-mismatch')
+        expected = installed_metadata(origin, a.bindings[final.parent], installed.get('controller_profile'),
+                                      installed.get('native_host'))
+        require(digest(installed) == digest(expected), 'installation-metadata-mismatch')
         require((profile is None or profile == installed['controller_profile']) and (host is None or str(host) == installed['native_host']),
                 'settings-frozen')
-        require(metadata in (origin, installed) if present_source else metadata in (installed, dict(installed, state='installed')),
+        allowed = (origin, installed) if present_source else (installed, dict(installed, state='installed'))
+        require(any(digest(metadata) == digest(value) for value in allowed),
                 'metadata-transition-mismatch')
         if not present_source:
             require(installation['rename_attempted'], 'missing-rename-authority')
-        receipts = installation.get('continuation_receipts', [])
-        require(type(receipts) is list and len(receipts) < 128, 'receipt-limit')
-        for item in receipts:
-            require(type(item) is dict and set(item) <= {'attempt', 'outcome', 'guard'}
-                    and isinstance(item.get('attempt'), str) and re.fullmatch('[0-9a-f]{32}', item['attempt'])
-                    and item.get('outcome') in ('guard-pending', 'failed', 'consumed')
-                    and (item.get('guard') is None or type(item['guard']) is dict), 'invalid-continuation-receipt')
-            if item['outcome'] == 'consumed':
-                require(_native._consumed(item.get('guard'), target, origin['native_image']['anchor']), 'invalid-continuation-receipt')
+        require(len(continuation_receipts(installation, target, origin)) < 128, 'receipt-limit')
+        if 'lifecycle' in installation:
+            require(valid_lifecycle(installation['lifecycle'], workspace, origin), 'invalid-lifecycle-intent')
     names = a.names(path)
     require(set(names) <= {'image.sfs', 'meta.json', 'native-create.json', 'native-install.json', 'volume'}
             | {n for n in names if re.fullmatch(r'\.(meta\.json|native-install\.json)\.[0-9a-f]{32}', n)}, 'unexpected-object-entry')
@@ -556,15 +582,68 @@ def load(a, workspace, transaction=None, *, profile=None, host=None):
     if installed_proof is not None:
         require(not present_source, 'premature-install-proof')
         install_proof(installed_proof, installed, target)
-        if 'lifecycle' in installed_proof:
-            require(installation is not None and installed_proof['lifecycle'] == installation.get('lifecycle'), 'lifecycle-proof-conflict')
+        check_install_close(installed_proof['guard'], target, origin)
+        previous = installed_proof['previous_installation']
+        # Only lifecycle attribution and the attempt log can grow on retry.
+        fixed = {'metadata', 'first_mount_attempted', 'rename_attempted', 'outcome', 'guard'}
+        require(digest({k: v for k, v in previous.items() if k not in ('lifecycle', 'continuation_receipts')})
+                == digest({k: installation[k] for k in fixed})
+                and digest(installed_proof['target']) == digest(installed['native_image']), 'invalid-install-proof')
+        for binding in (installed_proof, previous):
+            if 'lifecycle' in binding:
+                require('lifecycle' in installation and digest(binding['lifecycle']) == digest(installation['lifecycle']),
+                        'lifecycle-proof-conflict')
+        require(len(merged_receipts(installed_proof, installation, target, origin)) < 128, 'receipt-limit')
         require(installed_proof['first_mount_attempted'] is False and installed_proof['first_use'] == {'accepted': False},
                 'first-mount-handoff')
     state = lifecycle(a, workspace, origin, installation.get('lifecycle') if installation else None)
     require(state is None or (installation is not None and 'lifecycle' in installation), 'unattributed-lifecycle')
-    return {'status': 'candidate' if present_source else 'installed-unconfirmed', 'record': record, 'journal': journal,
-            'path': path, 'source': source, 'final': final, 'stage': stage, 'origin': origin, 'metadata': installed,
-            'target': target, 'proof': installed_proof, 'state': state}
+    check_publication_order(metadata, installed_proof, state)
+    return installed, installed_proof, state
+
+
+def check_publication_order(metadata, proof, state):
+    # A cut can leave an earlier publication on its own, never a later one.
+    if metadata['state'] == 'installed' or state is not None:
+        require(proof is not None, 'missing-install-proof')
+    if state is not None:
+        require(metadata['state'] == 'installed', 'premature-lifecycle')
+
+
+def check_install_close(receipt, target, origin):
+    from ._native_binding import _pair_guard
+    _pair_guard(receipt, target)
+    require(_native._consumed(receipt, target, origin['native_image']['anchor'])
+            and receipt.get('physical_end') == receipt['committed_end'], 'invalid-install-close')
+
+
+def continuation_receipts(record, target, origin):
+    receipts = record.get('continuation_receipts', [])
+    require(type(receipts) is list and len(receipts) <= 128, 'receipt-limit')
+    for item in receipts:
+        require(type(item) is dict and set(item) <= {'attempt', 'outcome', 'guard'}
+                and isinstance(item.get('attempt'), str) and re.fullmatch('[0-9a-f]{32}', item['attempt'])
+                and item.get('outcome') in ('guard-pending', 'failed', 'consumed')
+                and (item.get('guard') is None or type(item['guard']) is dict), 'invalid-continuation-receipt')
+        if item['outcome'] == 'consumed':
+            check_install_close(item.get('guard'), target, origin)
+    require(len({item['attempt'] for item in receipts}) == len(receipts), 'duplicate-continuation-receipt')
+    return receipts
+
+
+def merged_receipts(proof, installation, target, origin):
+    """A cut between journal and proof publication can leave attempts only in the journal."""
+    from ._native_create_request import digest
+    previous = continuation_receipts(proof['previous_installation'], target, origin)
+    receipts = list(continuation_receipts(proof, target, origin))
+    known = {item['attempt']: item for item in previous + receipts}
+    require(len(known) == len(previous) + len(receipts), 'duplicate-continuation-receipt')
+    for item in continuation_receipts(installation, target, origin):
+        if item['attempt'] in known:
+            require(digest(item) == digest(known[item['attempt']]), 'continuation-receipt-conflict')
+        else:
+            receipts.append(item)
+    return receipts
 
 
 def diagnostic(error, path=None):
@@ -706,6 +785,177 @@ def inventory(root, workspace=None):
     return result
 
 
+def check_candidate_record(record, created):
+    """Bind the journal to an already verified creation proof before installation."""
+    from . import _native_create_request as request
+    writer = created['writer']
+    spec = writer['spec']
+    target = created['native_image']
+    image = {key: target[key] for key in ('component', 'file', 'uuid', 'anchor')}
+    require(record.get('creation_attempted') is True and record.get('outcome') == 'candidate-created'
+            and not {'replacement', 'disposal', 'completion_file'}.intersection(record)
+            and request.digest(record.get('result')) == request.digest(created['result'])
+            and request.digest(record.get('native_image')) == request.digest(image)
+            and all(record.get(key) == spec[key] for key in
+                    ('workspace', 'transaction', 'seed', 'stage', 'stage_identity', 'object')),
+            'creation-proof-disagreement')
+    # A legacy marker can lack protocol fields altogether. Never infer this
+    # format from a partially stripped request or a current writer.
+    if 'input_contract' in spec or PROTOCOL2.intersection(record):
+        require(type(record.get('protocol')) is int and record['protocol'] == spec['protocol']
+                and record.get('spec_digest') == writer['spec_digest']
+                and record.get('phase') in ('import', 'complete', 'install')
+                and request.digest(record.get('actors')) == request.digest(writer['actors']),
+                'creation-proof-disagreement')
+    request.journal_result(spec, record)
+
+
+def finish_input(a, journal, record, origin, writer):
+    """Resume only the one removal authorized by the last durable journal."""
+    from . import _native_create_request as request, _native_create_authority as authority
+    from ._native_creation_purge import fence_record
+    spec = writer['spec']
+    stage = Path(spec['stage'])
+    host, owned = stage / 'input', stage / 'owned'
+    scratch = request.validate_scratch(spec, record)
+    require(scratch is not None and 'actors' in record and record.get('spec_digest') == writer['spec_digest']
+            and request.digest(authority.packet(spec, record)) == request.digest(writer)
+            and scratch['repository'] == writer['actors'][0]['input']['repository']
+            and 'replacement' not in record and 'disposal' not in record, 'creation-proof-disagreement')
+    request.bind_controller(a, spec)
+    request.bind_lock(a, a.root / '.lock', spec['store_lock'])
+    request.bind_lock(a, a.root / 'locks' / ('seed-' + spec['seed']), spec['seed_lock'])
+    if record['phase'] == 'import':
+        # No pending removal can explain an absent input at this boundary.
+        request.check_input(a, spec, scratch, ('repo', *request.SCRATCH_NAMES))
+    fence_record(a, journal, record)
+    if record.get('input_cleanup') == 'complete':
+        request.check_stage(a, spec, record, owned=a.exists(owned), host=False)
+        os.fsync(a.directory(stage))
+        return
+
+    def check_candidate():
+        a.check()
+        request.bind_controller(a, spec)
+        require(not a.exists(Path(record['final'])) and request.digest(a.read(journal)) == request.digest(record),
+                'journal-changed', journal)
+        require(set(a.names(owned)) == {'image.sfs', 'meta.json', 'native-create.json'}
+                and a.read(owned / 'meta.json') == origin, 'candidate-changed', owned)
+        created = a.read(owned / 'native-create.json')
+        require(request.digest(created.get('writer')) == request.digest(writer), 'creation-proof-disagreement')
+        origin_metadata(origin, created)
+        check_candidate_record(record, created)
+        backing(a, owned, origin)
+
+    check_candidate()
+    request.check_stage(a, spec, record, owned=True, host=a.exists(host))
+    if record['phase'] == 'import':
+        # Both metadata files survived but their directory fence may have failed.
+        os.fsync(a.directory(owned))
+        # Recheck after the directory fence, before advancing the journal.
+        request.check_input(a, spec, scratch, ('repo', *request.SCRATCH_NAMES))
+        request.phase(a, journal, record, 'complete')
+    order = request.CLEANUP_ORDER
+    start = order.index(record['input_cleanup']) if 'input_cleanup' in record else 0
+    for index in range(start, len(order) - 1):
+        name = order[index]
+        pending = record.get('input_cleanup') == name
+        remaining = order[index:-2]  # scratch followed by repo, inside input
+        if name == 'input':
+            parent = a.directory(stage)
+            present = a.exists(host)
+            if present:
+                request.check_input(a, spec, scratch, ())
+        else:
+            present = a.exists(host / name)
+            expected = remaining if present else remaining[1:]
+            parent = request.check_input(a, spec, scratch, expected)
+        require(present or pending, 'unexplained-absence', host if name == 'input' else host / name)
+        if not pending:
+            request.publish(a, journal, dict(record, input_cleanup=name))
+            record['input_cleanup'] = name
+        if present:
+            check_candidate()
+            request.check_stage(a, spec, record, owned=True, host=True)
+            if name == 'input':
+                request.check_input(a, spec, scratch, ())
+                os.rmdir(name, dir_fd=parent)
+                a.bindings.pop(host)
+                os.close(a.fds.pop(host))
+            elif name == 'repo':
+                core.remove_tree(host / name, jobs=spec['jobs'],
+                                 before_delete=lambda: request.check_input(a, spec, scratch, remaining))
+            else:
+                request.check_input(a, spec, scratch, remaining)
+                os.unlink(name, dir_fd=parent)
+        os.fsync(parent)
+        if name == 'input':
+            require(not a.exists(host), 'input-remains', host)
+        else:
+            request.check_input(a, spec, scratch, remaining[1:])
+    check_candidate()
+    request.check_stage(a, spec, record, owned=True, host=False)
+    request.publish(a, journal, dict(record, input_cleanup='complete'))
+    record['input_cleanup'] = 'complete'
+
+
+def publish_installation(a, final, metadata, installation, target, receipt, previous):
+    """Complete an admitted install without rewriting its original close or first-use history."""
+    from ._native_create_request import digest
+    origin = metadata['origin']
+    expected = installation['lifecycle']
+    path = final / 'native-install.json'
+    check_install_close(receipt, target, origin)
+    state = lifecycle(a, origin['id'], origin, expected)
+    current = a.read(path) if a.exists(path) else None
+    require(digest(current) == digest(previous), 'install-proof-changed')
+    check_publication_order(a.read(final / 'meta.json'), current, state)
+    if previous is None:
+        proof = {'operation': 'native-install', 'id': origin['id'], 'transaction': origin['transaction'],
+                 'target': metadata['native_image'], 'complete': True, 'guard': receipt,
+                 'previous_installation': copy.deepcopy(installation), 'first_mount_attempted': False,
+                 'first_use': {'accepted': False}, 'lifecycle': expected}
+    else:
+        receipts = merged_receipts(previous, installation, target, origin)
+        require(len(receipts) <= 128, 'receipt-limit')
+        proof = dict(previous, lifecycle=expected, continuation_receipts=receipts)
+    install_proof(proof, metadata, target)
+    require(proof['first_mount_attempted'] is False and proof['first_use'] == {'accepted': False}, 'first-mount-handoff')
+    a.publish(path, proof)
+    installed = dict(metadata, state='installed')
+    if a.read(final / 'meta.json') != installed:
+        a.publish(final / 'meta.json', installed)
+    publish_lifecycle(a, origin, expected)
+    return installed, proof
+
+
+def verify_installation(a, final, installed, target, proof, expected):
+    """Check the exact published receipts and generation before retiring their journal."""
+    from ._native_create_request import digest
+    a.check()
+    completed = a.read(final / 'native-install.json')
+    install_proof(completed, installed, target)
+    require(digest(completed) == digest(proof) and completed.get('lifecycle') == expected
+            and completed['first_mount_attempted'] is False and completed['first_use'] == {'accepted': False},
+            'install-proof-changed')
+    require(digest(a.read(final / 'meta.json')) == digest(installed), 'final-metadata-changed')
+    require(backing(a, final, installed['origin']) == target, 'backing-changed')
+    require(lifecycle(a, installed['id'], installed['origin'], expected) == expected, 'missing-lifecycle')
+    a.check()
+
+
+def sync_install_parents(a, token, source, final, origin, target):
+    """Confirm the completed rename under the guard, including on restart."""
+    require(not a.exists(source), 'ambiguous-location')
+    require(a.bindings[source.parent] == origin['native_image']['parent'], 'stage-substitution')
+    a.check()
+    require(backing(a, final, origin) == target, 'postmove-backing-changed')
+    token.verify(target)
+    os.fsync(a.directory(final.parent))
+    os.fsync(a.directory(source.parent))
+    a.check()
+
+
 def finalize(a, loaded):
     """Publish only missing installation stages, without recreating lifecycle generations."""
     origin, metadata, record = loaded['origin'], loaded['metadata'], loaded['record']
@@ -713,17 +963,25 @@ def finalize(a, loaded):
     target = loaded['target']
     anchor = origin['native_image']['anchor']
     from ._native_create_authority import proof
-    writer = proof(origin, a.read(loaded['path'] / 'native-create.json'))
-    if 'protocol' in record:
-        require(record['protocol'] == writer['spec']['protocol']
-                and record['spec_digest'] == writer['spec_digest'], 'creation-proof-disagreement')
+    created = a.read(loaded['path'] / 'native-create.json')
+    writer = proof(origin, created)
+    check_candidate_record(record, created)
+    from . import _native_create_request as request
+    cleanup = 'input_contract' in writer['spec']
+    if cleanup:
+        finish_input(a, journal, record, origin, writer)
+        if record['phase'] != 'install':
+            request.phase(a, journal, record, 'install')
+    require(request.digest(a.read(journal)) == request.digest(record), 'journal-changed')
+    current = dict(target, directory=str(final))
     tokens = []
 
     def relocate(token):
-        tokens.append(token)
         a.check()
         token.verify(target)
         require(backing(a, loaded['path'], origin) == target, 'backing-changed')
+        if cleanup:
+            request.check_stage(a, writer['spec'], record, owned=loaded['path'] == source, host=False)
         installation = record.get('installation')
         if installation is None:
             installation = {'metadata': metadata, 'first_mount_attempted': False, 'rename_attempted': False,
@@ -732,6 +990,7 @@ def finalize(a, loaded):
         lifecycle_intent(installation, origin)
         attempts = installation.setdefault('continuation_receipts', [])
         attempts.append({'attempt': uuid.uuid4().hex, 'outcome': 'guard-pending'})
+        tokens.append(token)  # Only this attempt can be marked failed.
         a.publish(journal, record)
         if loaded['path'] == source:
             volume = source / 'volume'
@@ -746,6 +1005,8 @@ def finalize(a, loaded):
             a.publish(journal, record)
             a.check()
             token.verify(target)
+            if cleanup:
+                request.check_stage(a, writer['spec'], record, owned=True, host=False)
             require(not a.exists(final), 'destination-appeared')
             # Existing move uses RENAME_EXCL; a newly appeared destination is never replaced.
             _native._scan.move(source, final)
@@ -758,18 +1019,16 @@ def finalize(a, loaded):
             for old in list(a.files):
                 if old.is_relative_to(source):
                     a.files[final / old.relative_to(source)] = a.files.pop(old)
-        current = dict(target, directory=str(final))
-        a.check()
-        require(backing(a, final, origin) == current, 'postmove-backing-changed')
-        token.verify(current)
-        os.fsync(a.directory(final.parent))
-        os.fsync(a.directory(source.parent))
+        sync_install_parents(a, token, source, final, origin, current)
 
+    receipt = None
     try:
         receipt = _native.guarded(target, relocate, anchor=anchor, expected_anchor=anchor)
-    except BaseException as error:
+        check_install_close(receipt, current, origin)
+    except BaseException:
         if tokens:
-            receipt = getattr(tokens[0], 'close_result', None)
+            if receipt is None:
+                receipt = getattr(tokens[0], 'close_result', None)
             attempts = record.get('installation', {}).get('continuation_receipts', [])
             if attempts:
                 attempts[-1] = {**attempts[-1], 'outcome': 'failed', 'guard': receipt}
@@ -781,43 +1040,30 @@ def finalize(a, loaded):
     installation = record['installation']
     installation['continuation_receipts'][-1].update(outcome='consumed', guard=receipt)
     a.publish(journal, record)
-    proof = loaded['proof']
-    if proof is None:
-        proof = {'operation': 'native-install', 'id': origin['id'], 'transaction': origin['transaction'],
-                 'target': metadata['native_image'], 'complete': True, 'guard': receipt,
-                 'previous_installation': copy.deepcopy(installation), 'first_mount_attempted': False,
-                 'first_use': {'accepted': False}, 'lifecycle': copy.deepcopy(installation['lifecycle'])}
-        a.publish(final / 'native-install.json', proof)
-    else:
-        # Never erase a historical failed guard or first-use record in an existing proof.
-        install_proof(proof, metadata, dict(target, directory=str(final)))
-        receipts = proof.setdefault('continuation_receipts', [])
-        require(type(receipts) is list and len(receipts) < 128, 'receipt-limit')
-        receipts.append(copy.deepcopy(installation['continuation_receipts'][-1]))
-        require('lifecycle' not in proof or proof['lifecycle'] == installation['lifecycle'], 'lifecycle-proof-conflict')
-        proof['lifecycle'] = copy.deepcopy(installation['lifecycle'])
-        a.publish(final / 'native-install.json', proof)
-    installed = dict(metadata, state='installed')
-    if a.read(final / 'meta.json') != installed:
-        a.publish(final / 'meta.json', installed)
-    state_path = a.root / 'lifecycle' / (origin['id'] + '.json')
-    publish_lifecycle(a, origin, installation['lifecycle'])
-    a.check()
-    completed_proof = a.read(final / 'native-install.json')
-    install_proof(completed_proof, installed, dict(target, directory=str(final)))
-    require(completed_proof.get('lifecycle') == installation['lifecycle'], 'lifecycle-proof-conflict')
-    require(a.read(final / 'meta.json') == installed, 'final-metadata-changed')
-    lifecycle(a, origin['id'], origin, installation['lifecycle'])
+    installed, published = publish_installation(a, final, metadata, installation, current, receipt, loaded['proof'])
     os.fsync(a.directory(final))
-    os.fsync(a.directory(state_path.parent))
-    require(a.read(journal) == record, 'journal-changed')
-    a.check()
+    os.fsync(a.directory(a.root / 'lifecycle'))
+    if cleanup:
+        request.check_stage(a, writer['spec'], record, owned=False, host=False)
+    require(request.digest(a.read(final / 'native-create.json')) == request.digest(created),
+            'creation-proof-disagreement')
+    require(request.digest(a.read(journal)) == request.digest(record), 'journal-changed')
+    verify_installation(a, final, installed, current, published, installation['lifecycle'])
     os.unlink(journal.name, dir_fd=a.directory(journal.parent))
     os.fsync(a.directory(journal.parent))
     from ._native_binding import enroll
     store = core.Store.__new__(core.Store); store.root = a.root
     enroll(store, a, final, installed)
     return {'status': 'installed-unmounted', 'workspace': origin['id'], 'transaction': origin['transaction'], 'path': str(final)}
+
+
+def sync_absent_journal(a, journal):
+    """A visible unlink may still need its directory sync before first enrollment."""
+    a.check()
+    require(not a.exists(journal), 'binding-pending-operation')
+    os.fsync(a.directory(journal.parent))
+    a.check()
+    require(not a.exists(journal), 'binding-pending-operation')
 
 
 def installed_result(a, loaded):
@@ -833,12 +1079,14 @@ def installed_result(a, loaded):
         # Installation may have finished and removed its journal before binding
         # publication. An exact retry must finish that guarded enrollment too.
         store = core.Store.__new__(core.Store); store.root = a.root
+        sync_absent_journal(a, loaded['journal'])
         enroll(store, a, loaded['path'], a.read(loaded['path'] / 'meta.json'))
+        a.check()
     else:
         anchor = loaded['origin']['native_image']['anchor']
         _native.guarded(loaded['target'], lambda token: a.check(), anchor=anchor, expected_anchor=anchor)
-    a.check()
-    os.fsync(a.directory(loaded['journal'].parent))
+        a.check()
+        os.fsync(a.directory(loaded['journal'].parent))
     return {**response, 'status': 'installed-unmounted', 'already_installed': True}
 
 
@@ -872,6 +1120,8 @@ def continue_creation(root, workspace, transaction, *, profile=None, host=None):
                         require((profile is None or profile == spec['profile'])
                                 and (host is None or str(host) == spec['host']), 'settings-frozen')
                         return retry.continue_locked(store, a, record, spec, held)
+                    if 'scratch' in record:
+                        a.lock(a.root / 'locks' / ('seed-' + core.identifier(record.get('seed'), 64)), shared=True)
             a.lock(a.root / 'locks' / ('use-' + workspace))
             a.lock(a.root / 'locks' / ('workspace-' + workspace))
             rows, owners, affected = discover(a)

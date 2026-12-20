@@ -23,16 +23,28 @@ def runtime():
             'source_build_id': '4' * 64, 'publisher': _bundle.PUBLISHER_TEAM}
 
 
-def writer(origin, stage):
+def discovery_inventory(host, profile):
+    identity = _native.PROFILES[profile]
+    module = Path(host).parents[2] / 'Contents/Extensions/StallionFS.appex'
+    row = dict(bundle_id=identity['bundle'], url=str(module), enabled=True, short_name=identity['type'],
+               version='9', minimum_os='27.0', access_policy='contextual-writes', signature_status=0,
+               signing_identifier=identity['bundle'], team_identifier=_bundle.PUBLISHER_TEAM)
+    return dict(protocol=1, ok=True, modules=[row])
+
+
+def writer(origin, stage, *, budget=None):
     stage = Path(stage)
     spec = dict(protocol=request.PROTOCOL, workspace=origin['id'], transaction=origin['transaction'],
         seed=origin['seed'], seed_identity=[1, 2], commit=origin['commit'], name=origin['name'],
         branch=origin['branch'], capacity_gib=origin['capacity_gib'], jobs=1,
-        budget=copy.deepcopy(request.DEFAULT_BUDGET), install=False, profile='production', host=str(_native.HOST),
+        budget=copy.deepcopy(request.DEFAULT_BUDGET if budget is None else budget), install=False, profile='production', host=str(_native.HOST),
         stage=str(stage), stage_identity=origin['native_image']['parent'], input_identity=[1, 3],
         object=origin['native_image']['object'], store_lock=[1, 4], seed_lock=[1, 5],
         lease={'file': [1, 6], 'generation': request.generation(None, origin['id'], origin['transaction'])},
         workspace_lock=[1, 7], method=request.METHOD, runtime=runtime(), parent=None)
+    # This builder also runs against the predecessor's installed namespace.
+    if hasattr(request, 'INPUT_CONTRACT') and (spec['budget'] == request.DEFAULT_BUDGET or 'explicit' in spec['budget']):
+        spec['input_contract'] = request.INPUT_CONTRACT
     repo = stage / 'input/repo'
     prefix = ['--git-dir=' + str(repo / '.git'), '--work-tree=' + str(repo)]
     commands = [['config', '--file', str(repo / '.git/config'), '--no-includes', '--null', '--list'],

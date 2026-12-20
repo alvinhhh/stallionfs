@@ -17,28 +17,38 @@ from stallionfs.core import Store, StallionError, git, read_json, write_json
 
 
 class RollbackEvidenceTests(unittest.TestCase):
-    def pending_exchange(self, backend):
+    def workspace_fixture(self, backend):
         base = Path(self.enterContext(tempfile.TemporaryDirectory()))
         store = Store(base / 'store')
-        workspace, recovery = 'a' * 32, 'b' * 32
+        workspace = 'a' * 32
         path = store.root / 'workspaces' / workspace
-        slot = store.root / 'recovery' / recovery
-        for directory in (path, slot):
-            directory.mkdir(mode=0o700)
+        path.mkdir(mode=0o700)
         if backend == 'image':
             (path / 'volume').mkdir(mode=0o700)
-            current, candidate = path / 'workspace.sparseimage', slot / 'workspace.sparseimage'
-            before, after = current, candidate
+            current = path / 'workspace.sparseimage'
+            before = current
         else:
-            current, candidate = path / 'repo', slot / 'repo'
+            current = path / 'repo'
             current.mkdir()
-            candidate.mkdir()
-            before, after = current / 'file', candidate / 'file'
+            before = current / 'file'
         before.write_bytes(b'old workspace')
-        after.write_bytes(b'snapshot clone')
         meta = {'id': workspace, 'commit': 'c' * 40, 'backend': backend}
         write_json(path / 'meta.json', meta)
         store._open(workspace, path, meta)
+        return store, workspace, current
+
+    def pending_exchange(self, backend, *, exchanged=True):
+        store, workspace, current = self.workspace_fixture(backend)
+        recovery = 'b' * 32
+        slot = store.root / 'recovery' / recovery
+        slot.mkdir(mode=0o700)
+        candidate = slot / current.name
+        if backend == 'image':
+            after = candidate
+        else:
+            candidate.mkdir()
+            after = candidate / 'file'
+        after.write_bytes(b'snapshot clone')
         record = dict(format=1, id=recovery, workspace=workspace, recovery=recovery,
                       snapshot='d' * 32, backend=backend, created=1,
                       old=lifecycle.identity(current), candidate=lifecycle.identity(candidate), outcome='intent')
@@ -46,10 +56,11 @@ class RollbackEvidenceTests(unittest.TestCase):
         retained = slot / 'meta.json'
         write_json(journal, record)
         write_json(retained, record)
-        temporary = slot / 'exchange-temp'
-        current.rename(temporary)
-        candidate.rename(current)
-        temporary.rename(candidate)
+        if exchanged:
+            temporary = slot / 'exchange-temp'
+            current.rename(temporary)
+            candidate.rename(current)
+            temporary.rename(candidate)
         return store, journal, retained, current, candidate, record
 
     def assert_exchanged_payloads(self, current, candidate, record):
@@ -58,6 +69,971 @@ class RollbackEvidenceTests(unittest.TestCase):
             self.assertEqual(lifecycle.identity(path), record[key])
             payload = path / 'file' if record['backend'] == 'folder' else path
             self.assertEqual(payload.read_bytes(), content)
+
+    def test_legacy_rollback_link_is_fenced_before_releasing_intent(self):
+        for backend in ('folder', 'image'):
+            with self.subTest(backend=backend):
+                store, journal, retained, current, candidate, record = self.pending_exchange(backend, exchanged=False)
+                hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+                journal.rename(hidden)
+                os.link(hidden, journal, follow_symlinks=False)
+                self.assertEqual(hidden.lstat().st_nlink, 2)
+                workspace = record['workspace']
+                state = store._state(workspace)
+                evidence = {p: (p.read_bytes(), lifecycle.identity(p)) for p in (journal, retained, state)}
+                other = store.root / 'snapshots' / ('e' * 32)
+                other.mkdir(mode=0o700)
+                repo = other / 'repo'
+                repo.mkdir()
+                write_json(other / 'meta.json', {'workspace': 'f' * 32, 'id': other.name, 'backend': 'folder',
+                                                 'payload': lifecycle.identity(repo)})
+                sync = core.sync_directory
+
+                def fail_fence(directory):
+                    if directory == journal.parent:
+                        self.assertFalse(os.path.lexists(hidden))
+                        self.assertEqual(journal.lstat().st_nlink, 1)
+                        with self.assertRaises(BlockingIOError):
+                            with core.lock(store.root / 'locks' / 'retention', blocking=False):
+                                self.fail('Legacy journal unlink raced purge')
+                        raise OSError(errno.EIO, 'legacy journal sync failed')
+                    sync(directory)
+
+                with (patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')),
+                      patch.object(_scan, 'mounts', return_value=[])):
+                    with patch.object(core, 'sync_directory', side_effect=fail_fence):
+                        for _ in range(2):
+                            with self.assertRaisesRegex(OSError, 'legacy journal sync failed'):
+                                Store(store.root).enroll(workspace)
+                            self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in evidence}, evidence)
+                            with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                                Store(store.root).purge('snapshots', other.name, yes=True)
+                    if backend == 'image':
+                        os.link(journal, hidden)  # The undurable unlink may roll back.
+                    Store(store.root).enroll(workspace)
+                    self.assertEqual(list(journal.parent.iterdir()), [])
+                    self.assertEqual(read_json(retained), {**record, 'outcome': 'not-exchanged'})
+                    self.assertEqual(Store(store.root).purge('snapshots', other.name, yes=True),
+                                     {'deleted': str(other)})
+                    self.assertFalse(other.exists())
+                    for path, key, content in ((current, 'old', b'old workspace'),
+                                               (candidate, 'candidate', b'snapshot clone')):
+                        self.assertEqual(lifecycle.identity(path), record[key])
+                        self.assertEqual((path / 'file' if backend == 'folder' else path).read_bytes(), content)
+
+    def test_current_rollback_link_in_recovery_slot_is_preserved(self):
+        for backend in ('folder', 'image'):
+            with self.subTest(backend=backend):
+                store, journal, retained, current, candidate, record = self.pending_exchange(backend, exchanged=False)
+                hidden = retained.parent / f'.{journal.name}.a9_012bc'
+                os.link(journal, hidden)
+                original = lifecycle.identity(journal)
+                with patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')):
+                    Store(store.root).enroll(record['workspace'])
+                    finalized = retained.read_bytes(), lifecycle.identity(retained)
+                    with patch.object(core, 'sync_directory', wraps=core.sync_directory) as sync:
+                        Store(store.root).enroll(record['workspace'])
+                        sync.assert_not_called()
+                self.assertEqual((retained.read_bytes(), lifecycle.identity(retained)), finalized)
+                self.assertEqual(list(journal.parent.iterdir()), [])
+                self.assertEqual(lifecycle.identity(hidden), original)
+                self.assertEqual(read_json(hidden), record)
+                self.assertEqual(read_json(retained), {**record, 'outcome': 'not-exchanged'})
+                self.assertEqual([lifecycle.identity(current), lifecycle.identity(candidate)],
+                                 [record['old'], record['candidate']])
+
+    def test_legacy_rollback_link_requires_unambiguous_evidence(self):
+        for case in ('copy', 'symlink', 'canonical-symlink', 'third-link', 'foreign-link', 'second-attempt',
+                     'wrong-suffix', 'exchanged', 'slot-exchanged', 'linked-image',
+                     'changed-payload', 'conflicting-slot', 'orphan'):
+            with self.subTest(case=case):
+                store, journal, retained, current, candidate, record = self.pending_exchange(
+                    'image' if case == 'linked-image' else 'folder',
+                    exchanged=case in ('exchanged', 'slot-exchanged'))
+                hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+                if case == 'copy':
+                    hidden.write_bytes(journal.read_bytes())
+                elif case == 'symlink':
+                    hidden.symlink_to(journal)
+                elif case == 'canonical-symlink':
+                    journal.rename(hidden)
+                    journal.symlink_to(hidden)
+                elif case == 'foreign-link':
+                    os.link(journal, retained.parent / 'other')
+                elif case == 'slot-exchanged':
+                    os.link(journal, retained.parent / hidden.name)
+                else:
+                    os.link(journal, hidden)
+                    if case == 'third-link':
+                        os.link(hidden, retained.parent / 'third')
+                    elif case == 'linked-image':
+                        current.chmod(0o600)
+                        candidate.chmod(0o600)
+                        os.link(candidate, retained.parent / 'other-image')
+                    elif case == 'second-attempt':
+                        other = journal.with_name(f'.{journal.name}.new_try2')
+                        write_json(other, {**record, 'recovery': 'e' * 32, 'id': 'e' * 32})
+                    elif case == 'wrong-suffix':
+                        hidden.rename(hidden.with_suffix('.extra'))
+                    elif case == 'changed-payload':
+                        candidate.rename(retained.parent / 'original')
+                        candidate.mkdir()
+                    elif case == 'conflicting-slot':
+                        lifecycle.replace_json(retained, {**record, 'snapshot': 'e' * 32})
+                    elif case == 'orphan':
+                        journal.unlink()
+
+                def evidence():
+                    result = {}
+                    for p in (*journal.parent.iterdir(), *retained.parent.iterdir(), current):
+                        info = p.lstat()
+                        contents = None
+                        if p.is_symlink():
+                            contents = os.readlink(p)
+                        elif p.is_file():
+                            contents = p.read_bytes()
+                        result[p] = info.st_dev, info.st_ino, info.st_nlink, contents
+                    return result
+
+                before = evidence()
+                with patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')):
+                    if case == 'orphan':
+                        Store(store.root).enroll(record['workspace'])
+                    elif case in ('slot-exchanged', 'linked-image'):
+                        expected = 'journal links' if case == 'slot-exchanged' else 'recovery image without hard links'
+                        state = store._state(record['workspace'])
+                        original = state.read_bytes(), lifecycle.identity(state)
+                        with self.assertRaisesRegex(StallionError, expected):
+                            Store(store.root).enroll(record['workspace'])
+                        self.assertEqual((state.read_bytes(), lifecycle.identity(state)), original)
+                    else:
+                        with self.assertRaises(StallionError):
+                            Store(store.root).enroll(record['workspace'])
+                    self.assertEqual(evidence(), before)
+                    with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                        Store(store.root).purge('recovery', retained.parent.name, yes=True)
+                    self.assertEqual(evidence(), before)
+
+    def test_legacy_rollback_link_rechecks_published_identity(self):
+        store, journal, retained, _, _, record = self.pending_exchange('folder', exchanged=False)
+        hidden = journal.with_name(f'.{journal.name}.a9_012bc')
+        os.link(journal, hidden)
+        replacement = store.root.parent / 'replacement'
+        replacement.write_bytes(journal.read_bytes())
+        expected = lifecycle.identity(replacement)
+        self.assertNotEqual(expected, lifecycle.identity(journal))
+
+        lstat = Path.lstat
+        observed = []
+
+        def swap_after_lookup(path):
+            info = lstat(path)
+            if path == hidden and not observed:
+                # The temporary name has already been sampled. Only a fresh
+                # check of the canonical name can see the replacement now.
+                observed.append(hidden)
+                replacement.replace(journal)
+                hidden.unlink()
+                os.link(journal, hidden)
+            elif path == journal and observed:
+                observed.append(journal)
+            return info
+
+        with patch.object(Path, 'lstat', swap_after_lookup):
+            with self.assertRaisesRegex(StallionError, 'Uncertain rollback journal links'):
+                Store(store.root).enroll(record['workspace'])
+        self.assertEqual(observed[:2], [hidden, journal])
+        self.assertEqual(lifecycle.identity(journal), expected)
+        self.assertEqual(lifecycle.identity(hidden), expected)
+        self.assertEqual(hidden.lstat().st_nlink, 2)
+        self.assertEqual(read_json(retained), record)
+
+    def test_image_rollback_sync_failure_blocks_purge_across_restarts(self):
+        from stallionfs import images
+        store, journal, retained, current, old, record = self.pending_exchange('image')
+        workspace = record['workspace']
+        original = journal.read_bytes()
+        store.cleanup_config(enabled=True)
+        real_sync = core.sync_directory
+
+        def fail_journals(directory):
+            if directory == journal.parent:
+                with self.assertRaises(BlockingIOError):
+                    with core.lock(store.root / 'locks' / 'retention', blocking=False):
+                        self.fail('Journal publication raced retained-data purge')
+                raise OSError(errno.EIO, 'journal directory sync')
+            real_sync(directory)
+
+        with (patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')),
+              patch.object(images, 'mounted', return_value=None),
+              patch.object(_scan, 'mounts', return_value=[])):
+            with patch.object(core, 'sync_directory', side_effect=fail_journals):
+                for _ in range(2):
+                    with self.assertRaisesRegex(OSError, 'journal directory sync'):
+                        Store(store.root).enroll(workspace)
+                meta_bytes = retained.read_bytes()
+                meta_identity = lifecycle.identity(retained)
+                for yes in (False, True):
+                    with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                        Store(store.root).purge('recovery', record['recovery'], yes=yes)
+                    result = Store(store.root).cleanup(apply=yes)
+                    self.assertEqual([item['id'] for item in result['skipped']], [workspace])
+                    self.assertEqual(retained.read_bytes(), meta_bytes)
+                    self.assertEqual(lifecycle.identity(retained), meta_identity)
+                    self.assert_exchanged_payloads(current, old, record)
+                self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+                completion = journal.read_bytes()
+                active = current.parent
+                trash = store.root / 'trash' / workspace
+                active.rename(trash)
+                for yes in (False, True):
+                    self.assertEqual(Store(store.root).gc(older_than=0, yes=yes), [])
+                    self.assertEqual(journal.read_bytes(), completion)
+                    self.assert_exchanged_payloads(trash / current.name, old, record)
+                trash.rename(active)
+                journal.write_bytes(original)  # Old name contents after an undurable replacement.
+                with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                    Store(store.root).purge('recovery', record['recovery'], yes=True)
+                with self.assertRaisesRegex(OSError, 'journal directory sync'):
+                    Store(store.root).enroll(workspace)
+                self.assert_exchanged_payloads(current, old, record)
+
+            self.assertTrue(Store(store.root).enroll(workspace)['enrolled'])
+            self.assertFalse(journal.exists())
+            with patch.object(core, 'sync_directory') as sync:
+                Store(store.root).enroll(workspace)
+                sync.assert_not_called()
+            self.assertEqual(Store(store.root).purge('recovery', record['recovery'], yes=True),
+                             {'deleted': str(retained.parent)})
+            self.assertFalse(retained.parent.exists())
+
+            # A crash after marker unlink may return only this completion, even
+            # after the operator has intentionally disposed of the recovery slot.
+            journal.write_bytes(completion)
+            self.assertTrue(Store(store.root).enroll(workspace)['enrolled'])
+            self.assertFalse(journal.exists())
+            self.assertFalse(retained.parent.exists())
+            self.assertEqual((current.read_bytes(), lifecycle.identity(current)),
+                             (b'snapshot clone', record['candidate']))
+
+    def test_interrupted_image_completion_keeps_journals_purgeable_after_retry(self):
+        from stallionfs import images
+        # Exit inside the real writer so its finally block cannot remove the file.
+        child = """import os, sys
+from pathlib import Path
+from unittest.mock import patch
+from stallionfs import core, _scan
+
+root, workspace, boundary = sys.argv[1:]
+journal = Path(root) / 'journals' / f'{workspace}.json'
+dump, replace = core.json.dump, os.replace
+
+def interrupt_dump(record, stream, **kwargs):
+    if boundary == 'partial' and record.get('operation') == 'rollback-finalized':
+        stream.write('{')
+        stream.flush()
+        os._exit(71)
+    return dump(record, stream, **kwargs)
+
+def interrupt_replace(source, target):
+    if boundary == 'before-replace' and target == journal:
+        os._exit(72)
+    return replace(source, target)
+
+with (patch.object(core.json, 'dump', interrupt_dump),
+      patch.object(os, 'replace', interrupt_replace),
+      patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange'))):
+    core.Store(root).enroll(workspace)
+"""
+        for boundary, exit_code in (('partial', 71), ('before-replace', 72)):
+            with self.subTest(boundary=boundary):
+                store, journal, retained, current, old, record = self.pending_exchange('image')
+                slot = retained.parent
+                workspace = record['workspace']
+                other = store.root / 'snapshots' / ('e' * 32)
+                other.mkdir(mode=0o700)
+                (other / 'repo').mkdir()
+                (other / 'repo/file').write_bytes(b'unrelated snapshot')
+                write_json(other / 'meta.json', {
+                    'id': other.name, 'workspace': 'f' * 32, 'backend': 'folder',
+                    'payload': lifecycle.identity(other / 'repo')})
+
+                result = subprocess.run([sys.executable, '-c', child, str(store.root), workspace, boundary],
+                                        capture_output=True, timeout=30)
+                self.assertEqual(result.returncode, exit_code, result.stderr)
+                self.assertEqual(list(journal.parent.iterdir()), [journal])
+                self.assertEqual(read_json(journal), record)
+                self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+                temporary, = set(slot.iterdir()) - {retained, old}
+                if boundary == 'partial':
+                    self.assertEqual(temporary.read_bytes(), b'{')
+                else:
+                    self.assertEqual(read_json(temporary), {'format': 1, 'operation': 'rollback-finalized',
+                                                           'workspace': workspace})
+                self.assert_exchanged_payloads(current, old, record)
+                restarted = Store(store.root)
+                with (patch.object(_scan, 'move', side_effect=AssertionError('unexpected exchange')),
+                      patch.object(images, 'mounted', return_value=None),
+                      patch.object(_scan, 'mounts', return_value=[])):
+                    with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                        restarted.purge('snapshots', other.name, yes=True)
+                    self.assertTrue(restarted.enroll(workspace)['enrolled'])
+                    self.assertEqual(list(journal.parent.iterdir()), [])
+                    self.assert_exchanged_payloads(current, old, record)
+                    self.assertEqual(restarted.purge('recovery', slot.name, yes=True), {'deleted': str(slot)})
+                    self.assertFalse(slot.exists())
+                    self.assertEqual((other / 'repo/file').read_bytes(), b'unrelated snapshot')
+                    self.assertEqual(restarted.purge('snapshots', other.name, yes=True), {'deleted': str(other)})
+                    self.assertFalse(other.exists())
+                    self.assertEqual((lifecycle.identity(current), current.read_bytes()),
+                                     (record['candidate'], b'snapshot clone'))
+
+    def test_purge_preserves_recovered_image_on_inconclusive_lookup(self):
+        from stallionfs import images
+        store, journal, retained, current, old, record = self.pending_exchange('image')
+        Store(store.root).enroll(record['workspace'])
+        self.assertFalse(journal.exists())
+        finalized = retained.read_bytes(), lifecycle.identity(retained)
+        self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+
+        # Only the image lookup fails. The enclosing slot remains movable.
+        probes = [(retained / old.name, errno.ENOTDIR)]
+        if os.geteuid() != 0:
+            denied = store.root.parent / 'denied-probe'
+            denied.mkdir(mode=0o700)
+            (denied / old.name).touch()
+            self.addCleanup(denied.chmod, 0o700)
+            denied.chmod(0)
+            probes.append((denied / old.name, errno.EACCES))
+        fspath = Path.__fspath__
+
+        for probe, expected in probes:
+            def lookup(path):
+                return fspath(probe if path == old else path)
+
+            with (self.subTest(error=expected), patch.object(Path, '__fspath__', lookup),
+                  patch.object(_scan, 'mounts', return_value=[]),
+                  patch.object(images, 'mounted') as mounted):
+                for yes in (False, True):
+                    with self.assertRaises(OSError) as refused:
+                        Store(store.root).purge('recovery', record['recovery'], yes=yes)
+                    self.assertEqual(refused.exception.errno, expected)
+                mounted.assert_not_called()
+            self.assertEqual((retained.read_bytes(), lifecycle.identity(retained)), finalized)
+            self.assert_exchanged_payloads(current, old, record)
+            self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
+    def test_folder_gc_refuses_reserved_image_at_trash_root(self):
+        from stallionfs import images
+        for kind in ('file', 'dangling symlink'):
+            with self.subTest(kind=kind):
+                store, workspace, repo = self.workspace_fixture('folder')
+                (repo / 'workspace.sparseimage').write_bytes(b'user payload')
+                store.move(workspace)
+                trash = store.root / 'trash' / workspace
+                repo = trash / 'repo'
+                image = trash / 'workspace.sparseimage'
+                if kind == 'file':
+                    image.write_bytes(b'stray image')
+                    image.chmod(0o644)
+                else:
+                    image.symlink_to('missing-image')
+
+                paths = (trash, repo, repo / 'file', repo / 'workspace.sparseimage', image)
+                identities = {path: path.lstat() for path in paths}
+                staging = store.root / 'staging'
+                with (patch.object(images, 'mounted', side_effect=AssertionError('unexpected image probe')),
+                      patch.object(_scan, 'mounts', return_value=[])):
+                    for yes in (False, True):
+                        with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage'):
+                            store.gc(older_than=0, yes=yes)
+                        for path, original in identities.items():
+                            self.assertTrue(os.path.samestat(path.lstat(), original), path)
+                        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+                        self.assertEqual((repo / 'workspace.sparseimage').read_bytes(), b'user payload')
+                        if kind == 'file':
+                            self.assertEqual(image.read_bytes(), b'stray image')
+                        else:
+                            self.assertEqual(os.readlink(image), 'missing-image')
+                        self.assertEqual(list(staging.iterdir()), [])
+
+                    image.unlink()
+                    self.assertEqual(store.gc(older_than=0), [workspace])
+                    self.assertEqual((repo / 'workspace.sparseimage').read_bytes(), b'user payload')
+                    self.assertEqual(store.gc(older_than=0, yes=True), [workspace])
+                    self.assertFalse(os.path.lexists(trash))
+                    self.assertEqual(list(staging.iterdir()), [])
+
+    def test_folder_gc_stops_on_inconclusive_image_lookup(self):
+        store, workspace, _ = self.workspace_fixture('folder')
+        store.move(workspace)
+        trash = store.root / 'trash' / workspace
+        image = trash / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        original = trash.stat(), image.stat()
+        fspath = Path.__fspath__
+
+        def lookup(path):
+            if path == image:
+                raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), fspath(path))
+            return fspath(path)
+
+        for yes in (False, True):
+            with (self.subTest(yes=yes), patch.object(Path, '__fspath__', lookup),
+                  patch.object(_scan, 'mounts', return_value=[])):
+                with self.assertRaises(PermissionError) as refused:
+                    store.gc(older_than=0, yes=yes)
+                self.assertEqual(refused.exception.errno, errno.EACCES)
+            self.assertTrue(os.path.samestat(trash.stat(), original[0]))
+            self.assertTrue(os.path.samestat(image.stat(), original[1]))
+            self.assertEqual(image.read_bytes(), b'stray image')
+            self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+            self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
+    @contextlib.contextmanager
+    def folder_with_unexpected_image(self, store, source, destination, *, symlink=False):
+        from stallionfs import images
+        image = source / 'workspace.sparseimage'
+        if symlink:
+            image.symlink_to('missing-image')
+        else:
+            image.write_bytes(b'stray image')
+        state = store._state(source.name)
+        protected = store.root / 'protected'
+
+        def records():
+            return {p: (lifecycle.identity(p), p.read_bytes()) for p in (state, *protected.iterdir())}
+
+        before = records()
+        original = source.stat()
+        image_stat = image.lstat()
+        with (patch.object(_scan, 'mounts', return_value=[]),
+              patch.object(images, 'mounted', side_effect=AssertionError('unexpected image probe'))):
+            yield image
+        self.assertEqual(records(), before)
+        self.assertTrue(os.path.samestat(source.stat(), original))
+        self.assertEqual(source.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertFalse(os.path.lexists(destination))
+        self.assertEqual((source / 'repo/file').read_bytes(), b'old workspace')
+        self.assertTrue(os.path.samestat(image.lstat(), image_stat))
+        if symlink:
+            self.assertEqual(os.readlink(image), 'missing-image')
+        else:
+            self.assertEqual(image.read_bytes(), b'stray image')
+        self.assertEqual([item['path'] for item in store.list(source.parent.name)], [str(source / 'repo')])
+        image.unlink()
+
+    def test_folder_remove_and_restore_refuse_unexpected_image(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        active = repo.parent
+        trash = store.root / 'trash' / workspace
+        metadata = read_json(active / 'meta.json')
+        del metadata['backend']  # Older folder workspaces omit the backend.
+        lifecycle.replace_json(active / 'meta.json', metadata)
+
+        for source, destination, restore in ((active, trash, False), (trash, active, True)):
+            with self.subTest(restore=restore):
+                with self.folder_with_unexpected_image(store, source, destination, symlink=restore) as image:
+                    with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+                        store.move(workspace, restore=restore)
+                    self.assertIn(str(image), str(refused.exception))
+                self.assertEqual(store.move(workspace, restore=restore)['path'], str(destination / 'repo'))
+                self.assertEqual((destination / 'repo/file').read_bytes(), b'old workspace')
+
+    def test_folder_move_preserves_pending_rollback_and_protection_with_unexpected_image(self):
+        store, journal, retained, current, old, record = self.pending_exchange('folder')
+        workspace = record['workspace']
+        active = current.parent
+        trash = store.root / 'trash' / workspace
+        state = store._state(workspace)
+        metadata = read_json(active / 'meta.json')
+        del metadata['backend']
+        lifecycle.replace_json(active / 'meta.json', metadata)
+        marker = store.root / 'protected' / f'{workspace}.json'
+        object_id = lifecycle.identity(active)
+        write_json(marker, {'id': workspace, 'object': object_id, 'generation': read_json(state)['generation']})
+        image = active / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        files = (journal, retained, state, marker, image, current / 'file', old / 'file')
+
+        def evidence():
+            return {p: (lifecycle.identity(p), p.read_bytes()) for p in files}
+
+        before = evidence()
+        with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+            store.move(workspace)
+        self.assertIn(str(image), str(refused.exception))
+        self.assertEqual(evidence(), before)
+        self.assertEqual(lifecycle.identity(active), object_id)
+        self.assert_exchanged_payloads(current, old, record)
+        self.assertFalse(os.path.lexists(marker.with_suffix('.restored')))
+        self.assertFalse(os.path.lexists(trash))
+
+        image.unlink()
+        self.assertEqual(store.move(workspace)['path'], str(trash / 'repo'))
+        self.assertEqual(lifecycle.identity(trash), object_id)
+        self.assertFalse(os.path.lexists(active))
+        self.assert_exchanged_payloads(trash / 'repo', old, record)
+        self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+        self.assertFalse(os.path.lexists(journal))
+        self.assertEqual(list(marker.parent.iterdir()), [])
+        self.assertEqual(read_json(state)['payload'], record['candidate'])
+
+    def test_folder_cleanup_and_protected_restore_refuse_unexpected_image(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        active = repo.parent
+        trash = store.root / 'trash' / workspace
+        state = store._state(workspace)
+        lifecycle.replace_json(state, {**read_json(state), 'status': 'closed', 'enrolled': True,
+                                       'closed_at': time.time() - lifecycle.STALE_SECONDS - 10})
+        store.cleanup_config(enabled=True)
+
+        with self.folder_with_unexpected_image(store, active, trash, symlink=True) as image:
+            for apply, key in ((False, 'would_retire'), (True, 'retired')):
+                result = store.cleanup(apply=apply)
+                self.assertEqual(result[key], [])
+                self.assertEqual([item['id'] for item in result['skipped']], [workspace])
+                self.assertIn(str(image), result['skipped'][0]['reason'])
+        with patch.object(_scan, 'mounts', return_value=[]):
+            self.assertEqual(store.cleanup()['would_retire'], [workspace])
+            self.assertEqual(store.cleanup(apply=True)['retired'], [workspace])
+
+        marker = store.root / 'protected' / f'{workspace}.json'
+        self.assertTrue(marker.is_file())
+        with self.folder_with_unexpected_image(store, trash, active) as image:
+            with self.assertRaisesRegex(StallionError, 'Unexpected workspace[.]sparseimage') as refused:
+                store.move(workspace, restore=True)
+            self.assertIn(str(image), str(refused.exception))
+        self.assertEqual(store.move(workspace, restore=True)['path'], str(repo))
+        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+        self.assertEqual(list(marker.parent.iterdir()), [])
+
+    def test_folder_trash_purge_refuses_attached_unmounted_image(self):
+        from stallionfs import images
+        store, workspace, _ = self.workspace_fixture('folder')
+        store.move(workspace)
+        trash = store.root / 'trash' / workspace
+        image = trash / 'workspace.sparseimage'
+        image.write_bytes(b'stray image')
+        image.chmod(0o600)
+        attached = {'image-path': str(image), 'owner-uid': os.getuid(),
+                    'system-entities': [{'dev-entry': '/dev/disk999'}]}
+        with (patch.object(_scan, 'mounts', return_value=[]),
+              patch.object(images, '_plist', return_value={'images': [attached]}) as inventory):
+            for yes in (False, True):
+                with self.assertRaisesRegex(StallionError, 'Retained image is still attached'):
+                    store.purge('trash', workspace, yes=yes)
+                inventory.assert_called_once_with('/usr/bin/hdiutil', 'info', '-plist')
+                inventory.reset_mock()
+                self.assertEqual(image.read_bytes(), b'stray image')
+                self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+                self.assertEqual(list((store.root / 'staging').iterdir()), [])
+
+    def test_restored_protection_blocks_cleanup_gc_and_purge_until_synced(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        active = repo.parent
+        trash = store.root / 'trash' / workspace
+        protection = store.root / 'protected' / f'{workspace}.json'
+        active.rename(trash)
+        original = lifecycle.identity(trash)
+        write_json(protection, {'id': workspace, 'object': original, 'generation': 'd' * 32})
+        metadata = protection.read_bytes()
+        store.cleanup_config(enabled=True)
+        sync = core.sync_directory
+
+        def fail_protected(directory):
+            if directory == protection.parent:
+                raise OSError(errno.EIO, 'protection directory sync')
+            sync(directory)
+
+        with patch.object(core, 'sync_directory', side_effect=fail_protected):
+            with self.assertRaisesRegex(StallionError, 'protection directory sync'):
+                Store(store.root).move(workspace, restore=True)
+            for operation in ('mount', 'enroll'):
+                with self.assertRaisesRegex(StallionError, 'protection directory sync'):
+                    getattr(Store(store.root), operation)(workspace)
+            for apply in (False, True):
+                result = Store(store.root).cleanup(apply=apply)
+                self.assertEqual([item['id'] for item in result['skipped']], [workspace])
+            with self.assertRaisesRegex(StallionError, 'Pending restore'):
+                Store(store.root).run(workspace, ['unused'], auto_retire=True)
+            pending = protection.with_suffix('.restored')
+            self.assertEqual(pending.read_bytes(), metadata)
+            active.rename(trash)  # Exercise every trash consumer with only the retry name visible.
+            for yes in (False, True):
+                self.assertEqual(Store(store.root).gc(older_than=0, yes=yes), [])
+                with self.assertRaisesRegex(StallionError, 'Pending restore'):
+                    Store(store.root).purge('trash', workspace, yes=yes)
+                self.assertEqual(lifecycle.identity(trash), original)
+                self.assertEqual((trash / 'repo' / 'file').read_bytes(), b'old workspace')
+                self.assertEqual(pending.read_bytes(), metadata)
+            pending.rename(protection)  # The original name can return before the sync succeeds.
+
+        Store(store.root).move(workspace, restore=True)
+        self.assertFalse(protection.exists())
+        self.assertFalse(pending.exists())
+        self.assertEqual(lifecycle.identity(active), original)
+        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+        with patch.object(core, 'sync_directory') as no_sync:
+            Store(store.root).enroll(workspace)
+            no_sync.assert_not_called()
+
+    def test_unknown_or_foreign_completion_records_are_retained(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        journal = store.root / 'journals' / f'{workspace}.json'
+        pending = store.root / 'protected' / f'{workspace}.restored'
+        state = store._state(workspace)
+        payload = repo / 'file'
+        untouched = {p: (p.read_bytes(), lifecycle.identity(p)) for p in (state, payload)}
+        for path, records in (
+            (journal, [{'operation': 'rollback-finalized', 'workspace': 'b' * 32},
+                       {'operation': 'rollback-finalized', 'workspace': workspace, 'unknown': 1}]),
+            (pending, [{'id': workspace, 'object': [0, 0], 'generation': 'd' * 32},
+                       {'id': workspace, 'object': lifecycle.identity(repo.parent), 'generation': 'invalid'}]),
+        ):
+            for record in records:
+                with self.subTest(record=record):
+                    write_json(path, record)
+                    original = path.read_bytes()
+                    with self.assertRaises(StallionError):
+                        Store(store.root).enroll(workspace)
+                    self.assertEqual(path.read_bytes(), original)
+                    self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in untouched}, untouched)
+                    path.unlink()
+            path.write_bytes(b'{incomplete')
+            with self.assertRaises(StallionError):
+                Store(store.root).enroll(workspace)
+            self.assertEqual(path.read_bytes(), b'{incomplete')
+            self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in untouched}, untouched)
+            path.unlink()
+
+    def test_foreign_restore_evidence_preserves_unenrolled_or_absent_state(self):
+        from stallionfs import images
+        for existing_state in (False, True):
+            with self.subTest(existing_state=existing_state):
+                store, workspace, image = self.workspace_fixture('image')
+                root, active = store.root, image.parent
+                state = store._state(workspace)
+                if existing_state:
+                    self.assertIs(read_json(state)['enrolled'], False)
+                else:
+                    state.unlink()
+                state_before = (state.read_bytes(), lifecycle.identity(state)) if existing_state else None
+                protected = root / 'protected'
+                foreign = protected / ('b' * 32 + '.restored')
+                wrong = {'id': workspace, 'object': lifecycle.identity(root), 'generation': 'd' * 32}
+                write_json(foreign, {**wrong, 'id': foreign.stem})
+                pending = protected / f'{workspace}.restored'
+                original = pending.with_suffix('.json')
+                write_json(pending, wrong)
+                trash = root / 'trash' / workspace
+                object_id, payload_id = lifecycle.identity(active), lifecycle.identity(image)
+
+                def evidence():
+                    return {p.name: (p.read_bytes(), lifecycle.identity(p)) for p in protected.iterdir()}
+
+                def assert_refused(operation, location, error):
+                    before = evidence()
+                    with self.assertRaisesRegex(StallionError, error):
+                        operation(Store(root))
+                    self.assertEqual(evidence(), before)
+                    self.assertEqual((state.read_bytes(), lifecycle.identity(state)) if state.exists() else None,
+                                     state_before)
+                    self.assertEqual(lifecycle.identity(location), object_id)
+                    payload = location / image.name
+                    self.assertEqual((lifecycle.identity(payload), payload.read_bytes()), (payload_id, b'old workspace'))
+
+                with patch.object(images, 'detach', side_effect=AssertionError('detach before validation')):
+                    for operation in (lambda st: st.enroll(workspace), lambda st: st.mount(workspace),
+                                      lambda st: st.move(workspace), lambda st: st.close(workspace, quiescent=True)):
+                        assert_refused(operation, active, 'protection identity')
+                    write_json(original, {**wrong, 'object': object_id})
+                    assert_refused(lambda st: st.enroll(workspace), active, 'Conflicting trash protection')
+                    original.unlink()
+                    active.rename(trash)
+                    assert_refused(lambda st: st.move(workspace, restore=True), trash, 'protection identity')
+                    assert_refused(lambda st: st.purge('trash', workspace, yes=True), trash, 'Pending restore')
+                    pending.rename(original)
+                    assert_refused(lambda st: st.purge('trash', workspace, yes=True), trash, 'protection identity')
+                    self.assertEqual(Store(root).gc(older_than=0, yes=True), [])
+
+    def test_matching_symlink_evidence_preserves_unenrolled_or_absent_state(self):
+        for existing_state in (False, True):
+            for kind in ('restored', 'protection', 'rollback-finalized'):
+                with self.subTest(existing_state=existing_state, kind=kind):
+                    store, workspace, repo = self.workspace_fixture('folder')
+                    root, active = store.root, repo.parent
+                    state = store._state(workspace)
+                    if existing_state:
+                        self.assertIs(read_json(state)['enrolled'], False)
+                    else:
+                        state.unlink()
+                    journal = root / 'journals' / f'{workspace}.json'
+                    completion = {'operation': 'rollback-finalized', 'workspace': workspace}
+                    marker = root / 'protected' / f'{workspace}.json'
+                    object_id = lifecycle.identity(active)
+                    record = {'id': workspace, 'generation': 'd' * 32, 'object': object_id}
+                    if kind == 'restored':
+                        marker = marker.with_suffix('.restored')
+                    elif kind == 'protection':
+                        write_json(journal, completion)
+                    else:
+                        marker, record = journal, completion
+                    target = root.parent / 'valid-record.json'
+                    write_json(target, record)
+                    marker.symlink_to(target)
+                    link_id = marker.lstat()
+                    files = [target, repo / 'file']
+                    if existing_state:
+                        files.append(state)
+                    if kind == 'protection':
+                        files.append(journal)
+                    before = {p: (p.read_bytes(), lifecycle.identity(p)) for p in files}
+                    real_is_symlink = Path.is_symlink
+
+                    def suppressed_check(path):
+                        return False if path == marker else real_is_symlink(path)
+
+                    # Python 3.14 path predicates can report False on a metadata error.
+                    with patch.object(Path, 'is_symlink', suppressed_check):
+                        with self.assertRaisesRegex(StallionError, 'unsafe metadata'):
+                            Store(root).enroll(workspace)
+                    self.assertEqual(marker.readlink(), target)
+                    self.assertTrue(os.path.samestat(marker.lstat(), link_id))
+                    self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in files}, before)
+                    self.assertEqual(os.path.lexists(state), existing_state)
+                    self.assertEqual(lifecycle.identity(active), object_id)
+                    self.assertFalse(os.path.lexists(root / 'trash' / workspace))
+
+    def test_failed_restore_metadata_checks_preserve_rollback_intent(self):
+        for boundary in ('lstat', 'open', 'fstat', 'wrong-type', 'different-file'):
+            with self.subTest(boundary=boundary):
+                store, journal, retained, current, candidate, record = self.pending_exchange('folder')
+                workspace = record['workspace']
+                marker = store.root / 'protected' / f'{workspace}.restored'
+                write_json(marker, {'id': workspace, 'generation': 'c' * 32,
+                                    'object': lifecycle.identity(current.parent)})
+                files = (marker, journal, retained, store._state(workspace))
+                before = {p: (p.read_bytes(), lifecycle.identity(p)) for p in files}
+                real_lstat, real_open, real_fstat = Path.lstat, os.open, os.fstat
+                failure = (KeyboardInterrupt('interrupted fstat') if boundary == 'fstat'
+                           else OSError(errno.EIO, 'failed metadata check'))
+                descriptor = None
+
+                def check_entry(path):
+                    if path == marker and boundary == 'lstat':
+                        raise failure
+                    return real_lstat(path)
+
+                def open_entry(path, flags, *args, **kwargs):
+                    nonlocal descriptor
+                    if path != marker:
+                        return real_open(path, flags, *args, **kwargs)
+                    required = os.O_NOFOLLOW | os.O_NONBLOCK
+                    self.assertEqual(flags & required, required)
+                    if boundary == 'open':
+                        raise failure
+                    descriptor = real_open(path, flags, *args, **kwargs)
+                    return descriptor
+
+                def check_descriptor(fd):
+                    if fd == descriptor:
+                        if boundary == 'fstat':
+                            raise failure
+                        if boundary == 'wrong-type':
+                            return real_lstat(current.parent)
+                        if boundary == 'different-file':
+                            return real_lstat(retained)
+                    return real_fstat(fd)
+
+                with (patch.object(Path, 'lstat', check_entry), patch.object(os, 'open', open_entry),
+                      patch.object(os, 'fstat', check_descriptor)):
+                    if boundary in ('wrong-type', 'different-file'):
+                        with self.assertRaisesRegex(StallionError, 'Unsafe metadata'):
+                            Store(store.root).enroll(workspace)
+                    else:
+                        with self.assertRaises(type(failure)) as caught:
+                            Store(store.root).enroll(workspace)
+                        self.assertIs(caught.exception, failure)
+                if descriptor is not None:
+                    with self.assertRaises(OSError) as closed:
+                        real_fstat(descriptor)
+                    self.assertEqual(closed.exception.errno, errno.EBADF)
+                self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in files}, before)
+                self.assert_exchanged_payloads(current, candidate, record)
+                self.assertTrue(Store(store.root).enroll(workspace)['enrolled'])
+                self.assertFalse(os.path.lexists(marker))
+                self.assertFalse(os.path.lexists(journal))
+                self.assertEqual(read_json(retained), {**record, 'outcome': 'exchanged'})
+
+    def test_uncertain_lifecycle_lookup_keeps_valid_restore_marker(self):
+        for existing_state in (False, True):
+            with self.subTest(existing_state=existing_state):
+                store, workspace, repo = self.workspace_fixture('folder')
+                state = store._state(workspace)
+                if not existing_state:
+                    state.unlink()
+                marker = store.root / 'protected' / f'{workspace}.restored'
+                write_json(marker, {'id': workspace, 'generation': 'd' * 32,
+                                    'object': lifecycle.identity(repo.parent)})
+                files = (marker, state) if existing_state else (marker,)
+                before = {p: (p.read_bytes(), lifecycle.identity(p)) for p in files}
+                real_lstat = Path.lstat
+
+                def unavailable(path):
+                    if path == state:
+                        raise OSError(errno.EIO, 'lifecycle lookup')
+                    return real_lstat(path)
+
+                with patch.object(Path, 'lstat', unavailable):
+                    with self.assertRaisesRegex(OSError, 'lifecycle lookup'):
+                        Store(store.root).enroll(workspace)
+                self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in files}, before)
+                self.assertEqual(os.path.lexists(state), existing_state)
+                self.assertTrue(Store(store.root).enroll(workspace)['enrolled'])
+                self.assertFalse(os.path.lexists(marker))
+
+    def test_fifo_protection_is_refused_before_open_on_restore_and_purge(self):
+        store, workspace, repo = self.workspace_fixture('folder')
+        trash = store.root / 'trash' / workspace
+        repo.parent.rename(trash)
+        marker = store.root / 'protected' / f'{workspace}.json'
+        os.mkfifo(marker, 0o600)
+        original = marker.lstat()
+        state = store._state(workspace)
+        before = state.read_bytes(), lifecycle.identity(state)
+        real_open = os.open
+
+        def open_entry(path, *args, **kwargs):
+            self.assertNotEqual(path, marker, 'opening a known FIFO')
+            return real_open(path, *args, **kwargs)
+
+        with patch.object(os, 'open', open_entry):
+            for operation in (lambda st: st.move(workspace, restore=True),
+                              lambda st: st.purge('trash', workspace, yes=True)):
+                with self.assertRaisesRegex(StallionError, 'unsafe metadata'):
+                    operation(Store(store.root))
+                self.assertTrue(os.path.samestat(original, marker.lstat()))
+                self.assertEqual((state.read_bytes(), lifecycle.identity(state)), before)
+                self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+                self.assertFalse(os.path.lexists(repo.parent))
+
+    def test_invalid_restore_evidence_precedes_rollback_reconciliation(self):
+        for completed in (False, True):
+            with self.subTest(completed=completed):
+                store, journal, retained, current, candidate, record = self.pending_exchange('image')
+                workspace = record['workspace']
+                if completed:
+                    lifecycle.replace_json(journal, {'operation': 'rollback-finalized', 'workspace': workspace})
+                marker = store.root / 'protected' / f'{workspace}.restored'
+                write_json(marker, {'id': workspace, 'generation': 'c' * 32, 'object': [0, 0]})
+                evidence = {p: (p.read_bytes(), lifecycle.identity(p))
+                            for p in (marker, journal, retained, store._state(workspace))}
+                with self.assertRaisesRegex(StallionError, 'protection identity'):
+                    Store(store.root).enroll(workspace)
+                self.assertEqual({p: (p.read_bytes(), lifecycle.identity(p)) for p in evidence}, evidence)
+                self.assert_exchanged_payloads(current, candidate, record)
+
+    def test_restore_unlink_is_fenced_before_retirement_slot_reuse_and_trash_deletion(self):
+        for retirement, disposal in (('manual', 'purge'), ('manual', 'gc'), ('cleanup', 'purge')):
+            with self.subTest(retirement=retirement, disposal=disposal):
+                store, workspace, repo = self.workspace_fixture('folder')
+                root, active = store.root, repo.parent
+                trash = root / 'trash' / workspace
+                protection = root / 'protected' / f'{workspace}.json'
+                pending = protection.with_suffix('.restored')
+                foreign = protection.with_name('f' * 32 + '.restored')
+                write_json(foreign, {'unknown': 'unrelated evidence'})
+                untouched = (foreign.read_bytes(), lifecycle.identity(foreign))
+                active.rename(trash)
+                original = lifecycle.identity(trash)
+                # Older stores could return the retry name after manual retirement.
+                marker = pending if disposal == 'gc' else protection
+                write_json(marker, {'id': workspace, 'object': original, 'generation': 'd' * 32})
+                store.cleanup_config(enabled=True)
+                sync = core.sync_directory
+                durable = {}
+                failing = False
+
+                def sync_collection(directory):
+                    if directory == protection.parent:
+                        with self.assertRaises(BlockingIOError):
+                            with core.lock(root / 'locks' / 'retention', blocking=False):
+                                self.fail('Protection sync outside retention lock')
+                        if failing:
+                            raise OSError(errno.EIO, 'protected directory unavailable')
+                        sync(directory)
+                        durable.clear()
+                        durable.update((p.name, p.read_bytes()) for p in directory.iterdir())
+                    else:
+                        sync(directory)
+
+                def dispose():
+                    fresh = Store(root)
+                    if disposal == 'purge':
+                        return fresh.purge('trash', workspace, yes=True)
+                    return fresh.gc(older_than=0, yes=True)
+
+                with (patch.object(core, 'sync_directory', side_effect=sync_collection),
+                      patch.object(_scan, 'mounts', return_value=[]),
+                      patch.object(lifecycle, 'RETENTION_COUNT', 2)):
+                    journal = root / 'journals' / f'{workspace}.json'
+                    write_json(journal, {'operation': 'rollback-finalized', 'workspace': workspace})
+                    Store(root).move(workspace, restore=True)
+                    self.assertFalse(journal.exists())
+                    self.assertFalse(pending.exists())
+                    self.assertEqual(lifecycle.identity(active), original)
+                    # Model a crash after the acknowledged restore, before a
+                    # later protected-directory sync makes its unlink durable.
+                    pending.write_bytes(durable[pending.name])
+                    before = store._state(workspace).read_bytes()
+                    failing = True
+                    for _ in range(2):
+                        with self.assertRaisesRegex(StallionError, 'protected directory unavailable'):
+                            Store(root).enroll(workspace)
+                        self.assertEqual(store._state(workspace).read_bytes(), before)
+                        self.assertEqual(pending.read_bytes(), durable[pending.name])
+                    failing = False
+                    with self.assertRaisesRegex(StallionError, 'retention limit'):
+                        with Store(root)._retention():
+                            self.fail('Returning completion lost its charge')
+                    Store(root).enroll(workspace)
+                    state = read_json(store._state(workspace))
+                    lifecycle.replace_json(store._state(workspace), {**state, 'status': 'closed', 'closed_at': 1})
+                    closed = store._state(workspace).read_bytes()
+                    failing = True
+                    for _ in range(2):
+                        result = Store(root).cleanup(apply=True)
+                        self.assertEqual(result['retired'], [])
+                        self.assertIn('protected directory unavailable', result['skipped'][0]['reason'])
+                        self.assertFalse(protection.exists())
+                        with self.assertRaisesRegex(OSError, 'protected directory unavailable'):
+                            Store(root).move(workspace)
+                        self.assertFalse(trash.exists())
+                        self.assertEqual((repo / 'file').read_bytes(), b'old workspace')
+                        self.assertEqual(store._state(workspace).read_bytes(), closed)
+
+                    failing = False
+                    if retirement == 'manual':
+                        Store(root).move(workspace)
+                        self.assertEqual(set(durable), {foreign.name})
+                    else:
+                        self.assertEqual(Store(root).cleanup(apply=True)['retired'], [workspace])
+                        self.assertEqual(set(durable), {foreign.name, protection.name})
+                    failing = True
+                    for _ in range(2):
+                        with self.assertRaisesRegex(OSError, 'protected directory unavailable'):
+                            dispose()
+                        self.assertEqual(lifecycle.identity(trash), original)
+                        self.assertEqual((trash / 'repo/file').read_bytes(), b'old workspace')
+                        self.assertEqual(list((root / 'staging').iterdir()), [])
+                    failing = False
+                    self.assertEqual(dispose(), {'deleted': str(trash)} if disposal == 'purge' else [workspace])
+                    self.assertFalse(trash.exists())
+                    self.assertEqual(set(durable), {foreign.name})
+                    self.assertEqual(Store(root).retained()['protected'], [foreign.name])
+                    with Store(root)._retention():
+                        self.assertEqual((foreign.read_bytes(), lifecycle.identity(foreign)), untouched)
 
     def test_restart_refuses_corrupt_or_conflicting_rollback_evidence(self):
         for backend in ('folder', 'image'):
@@ -90,6 +1066,101 @@ class RollbackEvidenceTests(unittest.TestCase):
                 self.assertFalse(journal.exists())
                 self.assertEqual(read_json(retained), finalized)
                 self.assert_exchanged_payloads(current, candidate, record)
+
+    def test_image_rollback_does_not_exchange_before_intent_sync(self):
+        from stallionfs import images
+        store, workspace, current = self.workspace_fixture('image')
+        snapshot = 'd' * 32
+        source = store.root / 'snapshots' / snapshot
+        source.mkdir(mode=0o700)
+        saved = source / current.name
+        saved.write_bytes(b'snapshot clone')
+        write_json(source / 'meta.json', {'id': snapshot, 'workspace': workspace,
+                                         'backend': 'image', 'payload': lifecycle.identity(saved)})
+        journal = store.root / 'journals' / f'{workspace}.json'
+        events = []
+
+        def clone(source_image, candidate):
+            self.assertEqual(source_image, saved)
+            candidate.write_bytes(saved.read_bytes())
+
+        def sync(directory):
+            events.append(('sync', directory))
+            if directory == journal.parent and journal.exists():
+                raise OSError(errno.EIO, 'journal sync refused')
+
+        link = os.link
+
+        def publish(source, destination, **kwargs):
+            if destination == journal:
+                slot, = (store.root / 'recovery').iterdir()
+                self.assertEqual(Path(source).parent, slot)
+                self.assertEqual(read_json(Path(source)), read_json(slot / 'meta.json'))
+                self.assertNotEqual(lifecycle.identity(Path(source)), lifecycle.identity(slot / 'meta.json'))
+                events.append(('publish', journal))
+            return link(source, destination, **kwargs)
+
+        with (patch.object(os, 'link', side_effect=publish),
+              patch.object(store, '_closed_payload', return_value=(current, False)),
+              patch.object(images, 'clone', side_effect=clone),
+              patch.object(images, 'flush', side_effect=lambda candidate: events.append(('flush', candidate))),
+              patch.object(core, 'sync_directory', side_effect=sync),
+              patch.object(_scan, 'move', side_effect=AssertionError('exchange reached before intent was synced')) as move):
+            with self.assertRaisesRegex(OSError, 'journal sync refused'):
+                store.rollback(workspace, snapshot)
+            move.assert_not_called()
+        slot, = (store.root / 'recovery').iterdir()
+        candidate = slot / current.name
+        self.assertEqual(events[:6], [('sync', store.root / 'protected'), ('flush', candidate),
+                                      ('sync', slot), ('sync', slot.parent),
+                                      ('publish', journal), ('sync', journal.parent)])
+        self.assertEqual(current.read_bytes(), b'old workspace')
+        self.assertEqual(candidate.read_bytes(), b'snapshot clone')
+        self.assertEqual(saved.read_bytes(), b'snapshot clone')
+
+    def test_image_rollback_keeps_intent_until_recovery_is_synced(self):
+        for exchanged in (False, True):
+            with self.subTest(exchanged=exchanged):
+                store, journal, retained, current, candidate, record = self.pending_exchange('image', exchanged=exchanged)
+                workspace = record['workspace']
+                state = store._state(workspace)
+                outcome = 'exchanged' if exchanged else 'not-exchanged'
+                expected = {**record, 'outcome': outcome}
+                events = []
+                refuse = True
+
+                def sync(directory):
+                    events.append((directory, read_json(retained)['outcome'], journal.exists()))
+                    if directory == state.parent and refuse:
+                        raise OSError(errno.EIO, 'lifecycle sync refused')
+
+                with (patch.object(_scan, 'move') as move,
+                      patch.object(core, 'sync_directory', side_effect=sync)):
+                    with self.assertRaisesRegex(OSError, 'lifecycle sync refused'):
+                        Store(store.root).enroll(workspace)
+                    self.assertEqual(read_json(journal), record)
+                    self.assertEqual(read_json(retained), expected)
+                    final_syncs = [(directory, outcome, True)
+                                   for directory in (retained.parent, retained.parent.parent, state.parent)]
+                    exchange_syncs = ([(directory, 'intent', True)
+                                       for directory in (current.parent, candidate.parent)] if exchanged else [])
+                    intent_syncs = [] if exchanged else [(journal.parent, 'intent', True)]
+                    self.assertEqual(events, intent_syncs + exchange_syncs + final_syncs)
+                    refuse = False
+                    events.clear()
+                    Store(store.root).enroll(workspace)
+                    self.assertEqual(events[-1], (journal.parent, outcome, True))
+                    move.assert_not_called()
+                self.assertFalse(journal.exists())
+                self.assertEqual(read_json(retained), expected)
+                self.assertTrue(read_json(state)['enrolled'])
+                if exchanged:
+                    self.assert_exchanged_payloads(current, candidate, record)
+                else:
+                    self.assertEqual(lifecycle.identity(current), record['old'])
+                    self.assertEqual(lifecycle.identity(candidate), record['candidate'])
+                    self.assertEqual(current.read_bytes(), b'old workspace')
+                    self.assertEqual(candidate.read_bytes(), b'snapshot clone')
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'requires native private-directory admission')
@@ -297,6 +1368,48 @@ class NativeReferenceTests(unittest.TestCase):
             self.assertEqual(observed['native_image_result']['recovery'], 'prior-current')
             self.assertEqual(observed['native_image_result']['receipt']['physical_end'], 69632)
             self.assertIn('committed', observed['error'])
+
+    def test_native_recovery_error_reports_safe_backup_option(self):
+        from contextlib import redirect_stderr, redirect_stdout
+        from io import StringIO
+        from types import SimpleNamespace
+        import stallionfs
+        from stallionfs.__main__ import main
+
+        args = ['--root', str(self.store.root), '--json']
+        catalog = [{'id': 'before', 'name': 'before', 'view': 1, 'backend': 'native-image'}]
+        module = SimpleNamespace(snapshots=lambda *_args: {'ok': True, 'snapshots': catalog})
+        with patch.object(core, 'native_operation', self.real_native_operation):
+            with patch.object(stallionfs, '_image', module, create=True), \
+                    redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                self.assertEqual(main(args + ['snapshots', self.workspace]), 0)
+            self.assertEqual(json.loads(out.getvalue()), catalog)
+            self.assertEqual(err.getvalue(), '')
+
+            for branch, operation, status, error_code in (
+                    (['snapshots', self.workspace], 'snapshots', 7, errno.EIO),
+                    (['snapshots', self.workspace], 'snapshots', 2, errno.EIO),
+                    (['rollback', self.workspace, 'missing'], 'restore', 10, errno.ENOENT),
+                    (['snapshots', self.workspace], 'snapshots', None, errno.EIO)):
+                with self.subTest(operation=operation, status=status, error_code=error_code):
+                    receipt = None if status is None else {'status': status, 'system_errno': 0}
+                    result = dict(ok=False, operation=operation, error_code=error_code, receipt=receipt,
+                                  committed=False, commit_attempted=False, outcome='not_committed')
+                    module = SimpleNamespace(**{operation: lambda *_args: result})
+                    with patch.object(stallionfs, '_image', module, create=True), \
+                            redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as err:
+                        self.assertEqual(main(args + branch), 1)
+                    self.assertEqual(out.getvalue(), '')
+                    report = json.loads(err.getvalue())
+                    self.assertEqual(report['native_image_result'], result)
+                    if status == 7:
+                        self.assertIn('Image recovery is required. Keep this backing file unchanged.', report['error'])
+                        self.assertIn('verified intact backup, register a separate closed copy in a fresh store.',
+                                      report['error'])
+                    else:
+                        self.assertEqual(report['error'], f'Native image {operation} failed: {os.strerror(error_code)}')
+        self.assertEqual(self.image.read_bytes(), b'owned external fixture')
+        self.assertFalse(list((self.store.root / 'journals').iterdir()))
 
     def test_response_exists_before_mutation_and_error_format_oom_retains_returned_receipts(self):
         import inspect
@@ -584,8 +1697,8 @@ class LifecycleTests(unittest.TestCase):
         snapshot = self.snapshot()
         (self.repo / 'file').write_text('current\n')
         writer = core.write_json
-        def interrupted(path, record):
-            writer(path, record)
+        def interrupted(path, record, **kwargs):
+            writer(path, record, **kwargs)
             if path.parent.name == 'journals':
                 raise KeyboardInterrupt()
         with patch.object(core, 'write_json', side_effect=interrupted), patch.object(_scan, 'move') as exchange:
@@ -752,6 +1865,57 @@ class LifecycleTests(unittest.TestCase):
         self.assertEqual(read_json(self.store._state(self.workspace))['status'], 'open')
         self.assertEqual(self.store.cleanup(apply=True)['retired'], [])
 
+    def test_protected_restore_keeps_marker_until_active_location_is_synced(self):
+        self.stale()
+        self.assertEqual(self.store.cleanup(apply=True)['retired'], [self.workspace])
+        root = self.store.root
+        trash = root / 'trash' / self.workspace
+        protection = root / 'protected' / f'{self.workspace}.json'
+        marker = protection.read_bytes()
+        original = lifecycle.identity(trash)
+        contents = (trash / 'repo/file').read_bytes()
+        failed = OSError(errno.EIO, 'restore collection failed to sync')
+        sync = core.sync_directory
+
+        def fail_sync(directory):
+            if directory == self.path.parent:
+                raise failed
+            sync(directory)
+
+        with patch.object(core, 'sync_directory', side_effect=fail_sync):
+            error = None
+            try:
+                self.store.move(self.workspace, restore=True)
+            except StallionError as reported:
+                error = reported
+            self.assertTrue(protection.exists(), 'restore cleared protection before syncing the active location')
+            self.assertEqual(protection.read_bytes(), marker)
+            self.assertIn(str(self.path), str(error))
+            self.assertFalse(trash.exists())
+            self.assertEqual(lifecycle.identity(self.path), original)
+            self.assertEqual((self.repo / 'file').read_bytes(), contents)
+            with self.assertRaisesRegex(StallionError, 'restore collection failed to sync'):
+                Store(root).enroll(self.workspace)
+            self.assertEqual(protection.read_bytes(), marker)
+
+        self.path.rename(trash)  # Model the old namespace after interrupted synchronization.
+        self.assertEqual(Store(root).gc(older_than=0), [])
+        self.assertEqual(lifecycle.identity(trash), original)
+        events = []
+
+        def record_sync(directory):
+            events.append((directory, protection.exists()))
+            sync(directory)
+
+        with patch.object(core, 'sync_directory', side_effect=record_sync):
+            Store(root).move(self.workspace, restore=True)
+        self.assertEqual(events, [(root / 'workspaces', True), (root / 'trash', True),
+                                  (root / 'lifecycle', True), (root / 'protected', False)])
+        self.assertFalse(protection.exists())
+        self.assertEqual(lifecycle.identity(self.path), original)
+        self.assertEqual((self.repo / 'file').read_bytes(), contents)
+        self.assertEqual(read_json(self.store._state(self.workspace))['status'], 'open')
+
     def test_cleanup_skips_open_unknown_clock_corrupt_identity_and_mounts(self):
         state = self.stale()
         cases = ({'status': 'open'}, {'status': 'unknown'}, {'generation': 'old'}, {'enrolled': False},
@@ -787,12 +1951,19 @@ class LifecycleTests(unittest.TestCase):
     def test_retirement_protection_sync_failure_stops_before_move(self):
         self.stale()
         protection = self.store.root / 'protected' / f'{self.workspace}.json'
-        with patch.object(core, 'sync_directory', side_effect=OSError('protection sync failed')) as sync:
+        sync_directory = core.sync_directory
+
+        def fail_publication(directory):
+            if protection.exists():
+                raise OSError('protection sync failed')
+            sync_directory(directory)
+
+        with patch.object(core, 'sync_directory', side_effect=fail_publication) as sync:
             with patch.object(_scan, 'move') as move:
                 result = self.store.cleanup(apply=True)
         self.assertEqual(result['retired'], [])
         self.assertEqual(result['skipped'], [{'id': self.workspace, 'reason': 'protection sync failed'}])
-        sync.assert_called_once_with(protection.parent)
+        self.assertEqual([call.args for call in sync.call_args_list], [(protection.parent,)] * 2)
         move.assert_not_called()
         self.assertEqual((self.repo / 'file').read_text(), 'original\n')
         self.assertTrue(protection.exists())
@@ -809,7 +1980,7 @@ class LifecycleTests(unittest.TestCase):
             events.append(('sync', path))
 
         def record_move(source, destination):
-            self.assertEqual(events, [('sync', self.store.root / 'protected')])
+            self.assertEqual(events, [('sync', self.store.root / 'protected')] * 2)
             move(source, destination)
             events.append(('move', source, destination))
 
@@ -819,6 +1990,7 @@ class LifecycleTests(unittest.TestCase):
         trash = self.store.root / 'trash' / self.workspace
         self.assertEqual(result['retired'], [self.workspace])
         self.assertEqual(events, [('sync', self.store.root / 'protected'),
+                                  ('sync', self.store.root / 'protected'),
                                   ('move', self.path, trash),
                                   ('sync', self.store.root / 'workspaces'),
                                   ('sync', self.store.root / 'trash')])
@@ -1077,10 +2249,14 @@ with store._lease(sys.argv[2]):
         protection = self.store.root / 'protected' / f'{self.workspace}.json'
         protection.write_text('{incomplete')
         self.assertEqual(self.store.gc(older_than=0, yes=True), [])
-        self.store.move(self.workspace, restore=True)
-        self.assertEqual(protection.read_text(), '{incomplete')
-        self.assertEqual(read_json(self.store._state(self.workspace))['status'], 'open')
-        self.assertTrue((self.repo / 'file').exists())
+        state = self.store._state(self.workspace).read_bytes()
+        for operation in (lambda: self.store.move(self.workspace, restore=True),
+                          lambda: self.store.purge('trash', self.workspace, yes=True)):
+            with self.assertRaisesRegex(StallionError, 'Invalid metadata'):
+                operation()
+            self.assertEqual(protection.read_text(), '{incomplete')
+            self.assertEqual(self.store._state(self.workspace).read_bytes(), state)
+            self.assertEqual((self.store.root / 'trash' / self.workspace / 'repo/file').read_text(), 'original\n')
 
     def test_purge_honors_use_lease_and_unknown_rollback_journal(self):
         self.store.move(self.workspace)
@@ -1088,10 +2264,14 @@ with store._lease(sys.argv[2]):
             with self.assertRaisesRegex(StallionError, 'managed use'):
                 self.store.purge('trash', self.workspace, yes=True)
         journal = self.store.root / 'journals' / ('b' * 32 + '.json')
-        journal.write_text('{incomplete')
-        with self.assertRaisesRegex(StallionError, 'pending rollback'):
-            self.store.purge('trash', self.workspace, yes=True)
-        self.assertTrue((self.store.root / 'trash' / self.workspace / 'repo/file').exists())
+        for entry in (journal, journal.with_name(f'.{journal.name}.unknown')):
+            with self.subTest(entry=entry.name):
+                entry.write_text('{incomplete')
+                with self.assertRaisesRegex(StallionError, 'pending rollback'):
+                    self.store.purge('trash', self.workspace, yes=True)
+                self.assertEqual(entry.read_text(), '{incomplete')
+                self.assertTrue((self.store.root / 'trash' / self.workspace / 'repo/file').exists())
+                entry.unlink()
 
     def test_interrupted_purge_keeps_partial_deletion_out_of_snapshots(self):
         first, second = self.snapshot(), self.snapshot()
@@ -1105,6 +2285,50 @@ with store._lease(sys.argv[2]):
         stage = next((self.store.root / 'staging').iterdir())
         self.assertEqual((stage / 'expired/repo/file').read_text(), 'original\n')
         self.assertTrue(any(str(stage) in note for note in raised.exception.__notes__))
+
+    def test_protected_purge_retains_marker_until_relocation_is_durable(self):
+        self.stale()
+        self.assertEqual(self.store.cleanup(apply=True)['retired'], [self.workspace])
+        trash = self.store.root / 'trash' / self.workspace
+        protection = self.store.root / 'protected' / f'{self.workspace}.json'
+        marker = protection.read_bytes()
+        original = lifecycle.identity(trash)
+        rename = Path.rename
+
+        def refuse_rename(source, destination):
+            if source == trash:
+                raise OSError(errno.EIO, 'fixture purge rename failed')
+            return rename(source, destination)
+
+        with patch.object(Path, 'rename', refuse_rename), \
+                patch.object(core, 'remove_tree', side_effect=AssertionError('delete before relocation')):
+            with self.assertRaisesRegex(OSError, 'fixture purge rename failed'):
+                self.store.purge('trash', self.workspace, yes=True)
+        self.assertEqual(lifecycle.identity(trash), original)
+        self.assertEqual((trash / 'repo/file').read_text(), 'original\n')
+        self.assertTrue(protection.is_file(), 'failed relocation discarded trash protection')
+        self.assertEqual(protection.read_bytes(), marker)
+        self.assertEqual(self.store.gc(older_than=0), [])
+
+        sync = core.sync_directory
+        staging = self.store.root / 'staging'
+
+        def refuse_stage_sync(directory):
+            if directory.parent == staging:
+                self.assertEqual(protection.read_bytes(), marker)
+                raise OSError(errno.EIO, 'fixture purge staging sync failed')
+            return sync(directory)
+
+        with patch.object(core, 'sync_directory', side_effect=refuse_stage_sync), \
+                patch.object(core, 'remove_tree', side_effect=AssertionError('delete before durable relocation')):
+            with self.assertRaisesRegex(OSError, 'fixture purge staging sync failed'):
+                self.store.purge('trash', self.workspace, yes=True)
+        self.assertFalse(trash.exists())
+        retained, = staging.glob('*/expired')
+        self.assertEqual(lifecycle.identity(retained), original)
+        self.assertEqual((retained / 'repo/file').read_text(), 'original\n')
+        self.assertEqual(protection.read_bytes(), marker)
+        self.assertEqual(self.store.gc(older_than=0), [])
 
     def test_interrupted_protected_purge_does_not_orphan_protection(self):
         self.stale()
@@ -1209,6 +2433,124 @@ os.close(fd)
 done.write_text('done')
 """)
         return script
+
+    def test_run_passes_the_managed_lease_without_enabling_retirement(self):
+        self.store.enroll(self.workspace)
+        self.store.cleanup_config(enabled=True)
+        command = ['fixture-command']
+        lease = self.store.root / 'locks' / f'use-{self.workspace}'
+        for auto_retire in (False, True):
+            with self.subTest(auto_retire=auto_retire):
+                inherited = []
+
+                def child(argv, *, cwd, stdout, **options):
+                    self.assertEqual((argv, cwd, stdout), (command, str(self.repo), None))
+                    self.assertIn('pass_fds', options)
+                    descriptor, = options['pass_fds']
+                    self.assertTrue(os.path.samestat(os.fstat(descriptor), lease.stat()))
+                    if auto_retire:
+                        environment = options['env']
+                        self.assertEqual(environment['STALLIONFS_LEASE_FD'], str(descriptor))
+                        self.assertEqual(environment['STALLIONFS_LEASE_GENERATION'],
+                                         read_json(self.store._state(self.workspace))['generation'])
+                    else:
+                        self.assertNotIn('env', options)
+                    inherited.append(os.dup(descriptor))
+                    return subprocess.CompletedProcess(argv, 7)
+
+                try:
+                    with patch.object(lifecycle.subprocess, 'run', side_effect=child) as launch:
+                        self.assertEqual(self.store.run(self.workspace, command, auto_retire=auto_retire),
+                                         {'workspace': self.workspace, 'returncode': 7})
+                    launch.assert_called_once()
+                    self.assertFalse(self.lease_is_free())
+                    state = read_json(self.store._state(self.workspace))
+                    self.assertEqual(state['status'], 'open')
+                    if auto_retire:
+                        self.assertEqual(state['auto_retire'], {'generation': state['generation']})
+                    else:
+                        self.assertNotIn('auto_retire', state)
+                finally:
+                    for descriptor in inherited:
+                        os.close(descriptor)
+                self.assertTrue(self.lease_is_free())
+
+    def test_killed_ordinary_run_wrapper_leaves_writer_lease_held(self):
+        snapshot = self.snapshot()
+        payload = self.repo / 'file'
+        payload.write_text('live edit\n')
+        closed = self.stale()
+        cli = [sys.executable, '-m', 'stallionfs', '--root', str(self.store.root)]
+        cleanup_commands = ((('cleanup',), 'would_retire'), (('cleanup', '--apply'), 'retired'))
+
+        def command(*args, status=0):
+            result = subprocess.run([*cli, '--json', *args], capture_output=True, text=True, timeout=8)
+            self.assertEqual(result.returncode, status, result.stderr or result.stdout)
+            return json.loads(result.stderr if status else result.stdout)
+
+        self.assertEqual(command('cleanup')['would_retire'], [self.workspace])
+        state_path = self.store._state(self.workspace)
+        identities = (lifecycle.identity(self.path), lifecycle.identity(self.repo))
+        ready = self.base / 'writer-ready'
+        writer = """import pathlib, sys
+pathlib.Path(sys.argv[1]).touch()
+if sys.stdin.buffer.read(1) == b'W':
+    pathlib.Path('file').write_text('writer finished\\n')
+"""
+        release = None
+        wrapper = subprocess.Popen([*cli, 'run', self.workspace, '--', sys.executable, '-c', writer, str(ready)],
+                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            self.wait_for(ready.exists, 'ordinary run writer readiness')
+            opened = state_path.read_bytes()
+            state = json.loads(opened)
+            self.assertEqual(state['status'], 'open')
+            self.assertIs(state['enrolled'], True)
+            self.assertNotEqual(state['generation'], closed['generation'])
+            self.assertNotIn('closed_at', state)
+            self.assertNotIn('auto_retire', state)
+            wrapper.kill()
+            self.assertEqual(wrapper.wait(timeout=5), -signal.SIGKILL)
+            self.assertFalse(self.lease_is_free())
+
+            managed_use = f'Workspace is in managed use: {self.workspace}'
+            for args, key in cleanup_commands:
+                result = command(*args)
+                self.assertEqual(result[key], [])
+                self.assertEqual(result['skipped'], [{'id': self.workspace, 'reason': managed_use}])
+
+            for args in (('close', self.workspace, '--quiescent'), ('remove', self.workspace),
+                         ('rollback', self.workspace, snapshot, '--quiescent')):
+                self.assertEqual(command(*args, status=1)['error'], managed_use, args[0])
+            self.assertEqual(state_path.read_bytes(), opened)
+            self.assertEqual((lifecycle.identity(self.path), lifecycle.identity(self.repo)), identities)
+            self.assertEqual(payload.read_text(), 'live edit\n')
+            for name in ('journals', 'recovery', 'trash', 'protected'):
+                self.assertEqual(list((self.store.root / name).iterdir()), [])
+            release = b'W'
+        finally:
+            # The surviving writer inherits stdin. EOF on failure cancels its write.
+            with wrapper.stdin, wrapper.stdout, wrapper.stderr:
+                try:
+                    _, errors = wrapper.communicate(input=release, timeout=8)
+                except subprocess.TimeoutExpired:
+                    if wrapper.poll() is None:
+                        wrapper.kill()
+                    wrapper.communicate(timeout=8)
+                    raise
+            self.wait_for(self.lease_is_free, 'ordinary run writer lease release')
+
+        self.assertEqual(payload.read_text(), 'writer finished\n', errors)
+        for args, key in cleanup_commands:
+            result = command(*args)
+            self.assertEqual(result[key], [])
+            self.assertEqual(result['skipped'], [])
+        self.assertEqual(state_path.read_bytes(), opened)
+        rolled_back = command('rollback', self.workspace, snapshot, '--quiescent')
+        previous = self.store.root / 'recovery' / rolled_back['recovery'] / 'repo'
+        self.assertEqual(lifecycle.identity(previous), identities[1])
+        self.assertEqual((previous / 'file').read_text(), 'writer finished\n')
+        self.assertEqual(payload.read_text(), 'original\n')
 
     def test_auto_retire_normal_and_nonzero_exit_observe_exact_session(self):
         self.store.enroll(self.workspace)

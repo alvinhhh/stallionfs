@@ -2,24 +2,33 @@
 from __future__ import annotations
 
 import contextlib
+import copy
 import hashlib
 import json
 import os
 import re
+import stat
+from pathlib import Path
 
 from . import core
 from ._native_create_recovery import Admission, KEYS, pair, require, safe
 
 PROTOCOL = 3
+INPUT_CONTRACT = 'scratch-v1'
 METHOD = 'git-exact-checkout-v3'
 LEGACY_METHOD = 'git-exact-checkout-v2'
 DEFAULT_BUDGET = {
     'policy': 'finite-traversal-v2-derived',
-    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
-    'implementation_sha256': 'bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841',
+    'header_sha256': 'fdc0e99ed384381bd60ef0058e1bcab2b7c33e7a50a2cc18aaede9cf01f8c30b',
+    'implementation_sha256': 'eda139bb114542b03d9736a182b4144368ebe649988e3b9836f0a5a1f792df05',
 }
-HISTORICAL_BUDGET = dict(DEFAULT_BUDGET,
-    implementation_sha256='a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1')
+HISTORICAL_BUDGET = {
+    'policy': 'finite-traversal-v2-derived',
+    'header_sha256': '9e4d18292efc23bda796609d9c4a0e695fca921d859562096eac6440fcad868c',
+    'implementation_sha256': 'a9d2934ba3b2b21f184dc67148892d9fbc9e52f62a670d624218dec2b46460a1',
+}
+PREVIOUS_BUDGET = dict(HISTORICAL_BUDGET,
+    implementation_sha256='bad196d30359ca5410cf3474771ccb3ebad9b874507a6cbb63ab59d700af9841')
 PREINSTALL = {'specified', 'preflight', 'clone', 'branch', 'import'}
 FIELDS = {'protocol', 'workspace', 'transaction', 'seed', 'seed_identity', 'commit', 'name', 'branch',
           'capacity_gib', 'jobs', 'budget', 'install', 'profile', 'host', 'stage', 'stage_identity',
@@ -64,6 +73,183 @@ def marker(record):
     return {**{key: record[key] for key in KEYS}, 'protocol': record['protocol'], 'spec_digest': record['spec_digest']}
 
 
+SCRATCH_NAMES = ('native-inventory', 'native-values', 'native-ranges', 'native-xattr-names')
+CLEANUP_ORDER = (*reversed(SCRATCH_NAMES), 'repo', 'input', 'complete')
+
+
+def validate_scratch(spec, record):
+    """Validate retained identities without opening a possibly retired stage."""
+    from ._native_create_recovery import uint64
+    require(type(spec) is dict and type(record) is dict, 'invalid-scratch')
+    if 'input_contract' not in spec:
+        require('scratch' not in record and 'input_cleanup' not in record, 'unexpected-scratch')
+        return None
+    require(spec['input_contract'] == INPUT_CONTRACT and type(spec.get('protocol')) is int
+            and spec['protocol'] == PROTOCOL, 'invalid-input-contract')
+    phase = record.get('phase')
+    if 'scratch' not in record:
+        require('input_cleanup' not in record and 'installation' not in record, 'unexpected-input-cleanup')
+        # A compact purge receipt omits the pre-import journal. Its disposal
+        # manifest independently binds any scratch prefix, including an empty one.
+        if record.get('operation') != 'native-create-purge' or 'phase' in record:
+            require(phase in PREINSTALL and record.get('creation_attempted') is False
+                    and record.get('outcome') == 'preparing' and 'result' not in record, 'missing-scratch')
+        return None
+    scratch = record['scratch']
+    require(type(record.get('protocol')) is int and record['protocol'] == PROTOCOL
+            and phase in ('import', 'complete', 'install')
+            and type(record.get('creation_attempted')) is bool
+            and type(scratch) is dict and set(scratch) == {'parent', 'repository', 'files'}
+            and type(scratch['files']) is dict, 'invalid-scratch')
+    files = scratch['files']
+    # JSON publication sorts keys. Only the set of names encodes the prefix.
+    require(set(files) == set(SCRATCH_NAMES[:len(files)])
+            and (len(files) == len(SCRATCH_NAMES)
+                 or phase == 'import' and not record['creation_attempted'] and 'result' not in record
+                 and record.get('outcome', 'preparing') == 'preparing'), 'invalid-scratch-prefix')
+    complete = type(record.get('result')) is dict and record['result'].get('candidate_complete') is True
+    if 'result' not in record and record.get('operation') != 'native-create-purge':
+        require(record.get('outcome') == ('creation-attempted' if record['creation_attempted'] else 'preparing'),
+                'invalid-scratch-phase')
+    if phase != 'import' or complete:
+        require(complete and record['creation_attempted'] and record.get('actors')
+                and 'replacement' not in record and 'disposal' not in record, 'invalid-scratch-phase')
+    require(('input_cleanup' not in record or phase != 'import' and record['input_cleanup'] in CLEANUP_ORDER)
+            and ('installation' not in record or phase == 'install' and type(record['installation']) is dict)
+            and (phase != 'install' or record.get('input_cleanup') == 'complete'), 'invalid-input-cleanup')
+    parent = scratch['parent']
+    seen = set()
+    for identity in (parent, scratch['repository'], *files.values()):
+        require(type(identity) is list and len(identity) == 2 and all(uint64(n) for n in identity)
+                and identity[0] == parent[0] and identity[1] not in seen, 'invalid-scratch-identity')
+        seen.add(identity[1])
+    require(parent == spec.get('input_identity') and all(type(n) is int for n in spec['input_identity']),
+            'scratch-parent')
+    for key in ('stage_identity', 'object'):
+        if key in spec:
+            require(type(spec[key]) is list and len(spec[key]) == 2 and all(uint64(n) for n in spec[key])
+                    and spec[key][0] == parent[0] and spec[key][1] not in seen, 'invalid-scratch-identity')
+            seen.add(spec[key][1])
+    actors = record.get('actors')
+    if actors:
+        require(type(actors) is list and len(actors) == 5
+                and all(type(row) is dict and type(row.get('input')) is dict
+                        and digest(row['input'].get('repository')) == digest(scratch['repository'])
+                        for row in actors), 'actor-input-disagreement')
+    return scratch
+
+
+def check_input(a, spec, scratch, names, *, empty=False):
+    """Check the entire remaining namespace before using any one entry."""
+    host = Path(spec['stage']) / 'input'
+    parent = a.directory(host)
+    require(a.bindings[host] == spec['input_identity'] == scratch['parent'], 'scratch-parent', host)
+    require(set(a.names(host)) == set(names), 'unexpected-input-entry', host)
+    for name in names:
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if name == 'repo':
+            require(stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid()
+                    and pair(info) == scratch['repository'], 'repository-substitution', host / name)
+        else:
+            require(safe(info) and stat.S_IMODE(info.st_mode) == 0o600
+                    and pair(info) == scratch['files'][name] and (not empty or not info.st_size),
+                    'scratch-substitution', host / name)
+    a.check()
+    return parent
+
+
+def check_import(a, journal, spec, record, *, empty=False):
+    scratch = validate_scratch(spec, record)
+    require(scratch is not None and len(scratch['files']) == len(SCRATCH_NAMES), 'incomplete-scratch')
+    require(validate(a, record) == spec and digest(a.read(journal)) == digest(record), 'journal-changed')
+    bind_controller(a, spec)
+    bind_lock(a, a.root / 'locks' / ('seed-' + spec['seed']), spec['seed_lock'])
+    stage = Path(spec['stage'])
+    require(not a.exists(Path(record['final'])) and not a.names(stage / 'owned'), 'candidate-collision')
+    check_stage(a, spec, record, owned=True, host=True)
+    check_input(a, spec, scratch, ('repo', *SCRATCH_NAMES), empty=empty)
+
+
+def prepare_scratch(a, journal, spec, record):
+    """Never infer ownership of an entry left between creation and publication."""
+    actors = record['actors']
+    require(len(actors) == 5, 'unverified-writer')
+    scratch = {'parent': spec['input_identity'], 'repository': actors[0]['input']['repository'], 'files': {}}
+    initial = dict(record, scratch=scratch)
+    validate_scratch(spec, initial)
+    parent = check_input(a, spec, scratch, ('repo',))
+    os.fsync(parent)
+    publish(a, journal, initial)
+    record['scratch'] = scratch
+    for name in SCRATCH_NAMES:
+        bind_controller(a, spec)
+        check_input(a, spec, scratch, ('repo', *scratch['files']), empty=True)
+        fd = os.open(name, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC,
+                     0o600, dir_fd=parent)
+        try:
+            info = os.fstat(fd)
+            require(safe(info) and stat.S_IMODE(info.st_mode) == 0o600 and not info.st_size, 'unsafe-scratch')
+            os.fsync(fd)
+            os.fsync(parent)
+            next_scratch = dict(scratch, files={**scratch['files'], name: pair(info)})
+            next_record = dict(record, scratch=next_scratch)
+            validate_scratch(spec, next_record)
+            check_input(a, spec, next_scratch, ('repo', *next_scratch['files']), empty=True)
+            publish(a, journal, next_record)
+            record['scratch'] = scratch = next_scratch
+        finally:
+            os.close(fd)
+    # The bridge must not share mutable identity lists with the journal or spec.
+    return copy.deepcopy(scratch)
+
+
+def check_stage(a, spec, record, *, owned, host):
+    """Preserve the controls and log layout needed for offline maintenance."""
+    from ._native_create_recovery import preflight_archive
+    stage = Path(spec['stage'])
+
+    def layout(path, names):
+        require(set(a.names(path)) == set(names), 'unexpected-stage-entry', path)
+
+    def control(path):
+        info = os.stat(path.name, dir_fd=a.directory(path.parent), follow_symlinks=False)
+        require(safe(info) and stat.S_IMODE(info.st_mode) == 0o600, 'unsafe-stage-control', path)
+        return info.st_size
+
+    expected = {'create-spec.json', 'native-create', 'actors', 'discovery'}
+    if owned:
+        expected.add('owned')
+    if host:
+        expected.add('input')
+    layout(stage, expected)
+    if owned:
+        info = os.stat('owned', dir_fd=a.directory(stage), follow_symlinks=False)
+        require(safe(info, True) and pair(info) == spec['object'], 'object-substitution')
+    require(a.bindings[stage] == spec['stage_identity'] and record['stage'] == str(stage)
+            and digest(a.read(stage / 'create-spec.json')) == digest(spec)
+            and digest(a.read(stage / 'native-create')) == digest(marker(record)), 'stage-substitution')
+    for name in ('create-spec.json', 'native-create', 'discovery/record.json'):
+        control(stage / name)
+    preflight_archive(a, record, stage)
+    actors, discovery = stage / 'actors', stage / 'discovery'
+    helpers = ('00-verify-package', '01-discover') if spec['install'] else ('00-verify-package',)
+    roles = ('00-config', '01-refs', '02-head', '03-head-state', '04-checkout')
+    layout(actors, ('environment', *roles))
+    layout(discovery, ('record.json', *helpers))
+    env = actors / 'environment'
+    dirs = ('home', 'xdg', 'tmp', 'inspect')
+    layout(env, ('empty-config', *dirs))
+    require(control(env / 'empty-config') == 0, 'changed-empty-config')
+    for name in dirs:
+        layout(env / name, ())
+    for directory, names, rows in ((actors, roles, record['actors']), (discovery, helpers, record['helpers'])):
+        require(len(names) == len(rows), 'missing-stage-logs')
+        for name, row in zip(names, rows):
+            log = directory / name
+            layout(log, ('stdout', 'stderr'))
+            require(control(log / 'stdout') + control(log / 'stderr') == row.get('output_bytes'),
+                    'changed-stage-log', log)
+    a.check()
 
 
 def bind_lock(a, path, expected):
@@ -208,7 +394,7 @@ def prepare_controller(root, held, seed_path, seed_meta, *, workspace, transacti
             spec = {'protocol': PROTOCOL, 'workspace': workspace, 'transaction': transaction, 'seed': seed_meta['id'],
                 'seed_identity': pair(seed_path.lstat()), 'commit': seed_meta['commit'], 'name': name,
                 'branch': branch_name(name, workspace), 'capacity_gib': capacity, 'jobs': jobs,
-                'budget': policy,
+                'budget': policy, 'input_contract': INPUT_CONTRACT,
                 'install': install_profile is not None, 'profile': profile, 'host': effective_host,
                 'stage': str(stage), 'stage_identity': pair(stage.lstat()), 'input_identity': pair((stage / 'input').lstat()),
                 'object': pair((stage / 'owned').lstat()), 'store_lock': pair(os.fstat(held[0])),
@@ -255,9 +441,13 @@ def prepare_controller(root, held, seed_path, seed_meta, *, workspace, transacti
 
 def schema(spec):
     from ._native_create_recovery import settings
-    require(type(spec) is dict and set(spec) == FIELDS and type(spec['protocol']) is int
+    require(type(spec) is dict and set(spec) in (FIELDS, FIELDS | {'input_contract'})
+            and type(spec['protocol']) is int
             and spec['protocol'] in (2, PROTOCOL)
             and spec['method'] == (LEGACY_METHOD if spec['protocol'] == 2 else METHOD), 'request-schema')
+    current = 'input_contract' in spec
+    require(not current or spec['protocol'] == PROTOCOL and spec['input_contract'] == INPUT_CONTRACT,
+            'invalid-input-contract')
     for key, length in (('workspace', 32), ('transaction', 32), ('seed', 64)):
         core.identifier(spec[key], length)
     require(type(spec['commit']) is str and re.fullmatch('[0-9a-f]{40}|[0-9a-f]{64}', spec['commit'])
@@ -275,16 +465,20 @@ def schema(spec):
             and type(lease['generation']) is str and re.fullmatch('[0-9a-f]{64}', lease['generation']), 'request-lease')
     parent = spec['parent']
     if parent is not None:
-        require(type(parent) is dict and set(parent) == {'workspace', 'transaction', 'spec_digest'}, 'request-parent')
+        keys = {'workspace', 'transaction', 'spec_digest'}
+        require(type(parent) is dict and (set(parent) == keys or current
+                and set(parent) == keys | {'input_contract'} and parent['input_contract'] == INPUT_CONTRACT),
+                'request-parent')
         core.identifier(parent['workspace'], 32); core.identifier(parent['transaction'], 32); core.identifier(parent['spec_digest'], 64)
     require(lease['generation'] == generation(parent, spec['workspace'], spec['transaction']), 'request-generation')
-    validate_budget(spec['budget'], historical=True)
+    validate_budget(spec['budget'], historical=not current)
+    require(current or spec['budget'] != DEFAULT_BUDGET, 'missing-input-contract')
     validate_runtime(spec['runtime'], spec['protocol'])
 
 
 def validate_budget(budget, *, historical=False):
     from ._native_create_recovery import BUDGET_KEYS
-    if historical and budget == HISTORICAL_BUDGET:
+    if historical and budget in (HISTORICAL_BUDGET, PREVIOUS_BUDGET):
         return
     if budget != DEFAULT_BUDGET:
         require(type(budget) is dict and set(budget) == {'explicit'} and type(budget['explicit']) is dict
@@ -299,6 +493,10 @@ def journal_result(spec, record):
     else:
         require(record.get('outcome') in ('preparing', 'creation-attempted'),
                 'invalid-result-state')
+    validate_scratch(spec, record)
+    if 'replacement' in record:
+        from ._native_create_retry import _reservation
+        _reservation(record['replacement'], spec)
 
 
 def result_budget(spec, result):

@@ -17,7 +17,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from stallionfs import core, _native, _native_create_recovery as recovery
+from stallionfs import core, _native, _native_create_recovery as recovery, _native_create_request as request
 
 
 class CreateRecovery(unittest.TestCase):
@@ -74,7 +74,7 @@ class CreateRecovery(unittest.TestCase):
                       'seed': self.seed, 'native_image': self.target, 'import_contract': 'prepared-tree-v1', 'result': result}
         from native_writer_fixture import qualify, writer
         qualify(self)
-        self.proof['writer'] = writer(self.meta, self.stage)
+        self.proof['writer'] = writer(self.meta, self.stage, budget=request.PREVIOUS_BUDGET)
         self.record = {'operation': 'native-create', 'workspace': self.workspace, 'transaction': self.transaction,
                        'seed': self.seed, 'stage': str(self.stage), 'stage_identity': self.ident(self.stage),
                        'candidate': str(self.owned), 'object': self.ident(self.owned), 'final': str(self.final),
@@ -268,6 +268,19 @@ class CreateRecovery(unittest.TestCase):
                        native_image={'component': 'image.sfs', 'file': None, 'uuid': None, 'anchor': None})
         self.save(archive / 'record.json', initial)
         self.save(self.journal, self.record); self.save(self.stage / 'native-create', self.record)
+        for protocol in (True, 1.0):
+            with self.subTest(protocol=protocol):
+                altered = dict(initial, discovery=dict(initial['discovery'], protocol=protocol))
+                self.save(archive / 'record.json', altered)
+                before = self.snapshot()
+                admission = recovery.Admission(self.root)
+                try:
+                    with self.assertRaisesRegex(recovery.Refusal, 'archive-journal-disagreement'):
+                        recovery.preflight_archive(admission, self.record, self.stage)
+                finally:
+                    admission.close()
+                self.assertEqual(self.continuation()['status'], 'blocked')
+                self.assertEqual(before, self.snapshot())
         wrong = {**initial, 'transaction': 'f' * 32}
         self.save(archive / 'record.json', wrong); before = self.snapshot()
         self.assertEqual(self.continuation()['status'], 'blocked'); self.assertEqual(before, self.snapshot())
@@ -566,7 +579,7 @@ class CreateRecovery(unittest.TestCase):
         meta = dict(self.meta, id=workspace, transaction=transaction, branch='stallionfs/fixture-' + workspace, native_image=target)
         proof = dict(self.proof, id=workspace, transaction=transaction, native_image=target, result=result)
         from native_writer_fixture import writer
-        proof['writer'] = writer(meta, stage)
+        proof['writer'] = writer(meta, stage, budget=request.PREVIOUS_BUDGET)
         record = dict(self.record, workspace=workspace, transaction=transaction, stage=str(stage), stage_identity=self.ident(stage),
                       candidate=str(owned), object=self.ident(owned), final=str(self.final.parent / workspace), result=result,
                       native_image={key: target[key] for key in ('component', 'file', 'uuid', 'anchor')})

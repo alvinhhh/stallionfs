@@ -5,7 +5,8 @@ import uuid
 
 from . import core, _native
 from . import _native_create_request as request, _native_create_git as git
-from ._native_create_recovery import require, pair, load, finalize, preflight_archive, installed_result
+from ._native_create_recovery import (require, pair, load, finalize, preflight_archive, installed_result,
+                                      discover, conflicts)
 
 INHERITED = {'seed', 'seed_identity', 'commit', 'name', 'capacity_gib', 'jobs', 'budget',
              'install', 'profile', 'host', 'method', 'runtime', 'store_lock', 'seed_lock'}
@@ -78,18 +79,26 @@ def acquire(a, record):
 
 
 def _reservation(value, spec):
-    require(type(value) is dict and set(value) == {'workspace', 'transaction', 'parent_spec_digest'}, 'invalid-reservation')
+    keys = {'workspace', 'transaction', 'parent_spec_digest'}
+    require(type(value) is dict and (set(value) == keys and 'input_contract' not in spec
+            or set(value) == keys | {'input_contract'} and spec['protocol'] == request.PROTOCOL
+            and value['input_contract'] == request.INPUT_CONTRACT), 'invalid-reservation')
     core.identifier(value['workspace'], 32); core.identifier(value['transaction'], 32)
     require(value['workspace'] != spec['workspace'] and value['transaction'] != spec['transaction']
             and value['parent_spec_digest'] == request.digest(spec), 'reservation-disagreement')
-    return {'workspace': spec['workspace'], 'transaction': spec['transaction'], 'spec_digest': request.digest(spec)}
+    parent = {'workspace': spec['workspace'], 'transaction': spec['transaction'], 'spec_digest': request.digest(spec)}
+    if 'input_contract' in value:
+        parent['input_contract'] = value['input_contract']
+    return parent
 
 
 def _child(a, record, spec, reservation, parent):
     require(record.get('workspace') == reservation['workspace'] and record.get('transaction') == reservation['transaction'], 'child-owner')
-    candidate = a.read(Path(record['stage']) / 'create-spec.json')
+    stage = a.root / 'staging' / ('native-create-' + reservation['transaction'])
+    require(record.get('stage') == str(stage), 'child-owner')
+    candidate = a.read(stage / 'create-spec.json')
     require(candidate.get('parent') == parent and all(candidate.get(key) == spec[key] for key in INHERITED)
-            and candidate.get('stage') == str(a.root / 'staging' / ('native-create-' + reservation['transaction']))
+            and candidate.get('stage') == str(stage)
             and candidate.get('branch') == request.branch_name(spec['name'], reservation['workspace']), 'child-request-disagreement')
     return candidate
 
@@ -113,7 +122,7 @@ def continue_locked(store, a, record, spec, held):
     value = record.get('replacement')
     if value is None:
         value = {'workspace': uuid.uuid4().hex, 'transaction': uuid.uuid4().hex,
-                 'parent_spec_digest': request.digest(spec)}
+                 'parent_spec_digest': request.digest(spec), 'input_contract': request.INPUT_CONTRACT}
         record['replacement'] = value
         request.publish(a, journal, record)
     parent = _reservation(value, spec)
@@ -135,15 +144,28 @@ def continue_locked(store, a, record, spec, held):
         except (ValueError, core.StallionError):
             # Exact-prefix validation belongs only to bounded bootstrap below.
             child_record = None
-        if child_record is not None and child_record.get('phase') != 'specified':
-            _child(a, child_record, spec, value, parent)
+        # Only a current specified child may re-enter bootstrap. Never upgrade
+        # the immutable request of a historically reserved child in place.
+        if child_record is not None:
+            candidate = _child(a, child_record, spec, value, parent)
+            if (child_record.get('phase') == 'specified' and 'input_contract' in candidate
+                    and child_record.get('creation_attempted') is False and 'result' not in child_record):
+                child_record = None
+        if child_record is not None:
             lease = a.root / 'locks' / ('use-' + value['workspace'])
             work = a.root / 'locks' / ('workspace-' + value['workspace'])
             a.lock(lease); a.lock(work)
             request.validate(a, child_record, stage_required=False)
-            if child_record.get('phase') in request.PREINSTALL:
+            if (child_record.get('phase') in request.PREINSTALL
+                    and child_record.get('result', {}).get('candidate_complete') is not True):
                 return {'status': 'retained-child', 'workspace': value['workspace'], 'transaction': value['transaction'], 'original': original}
+            # A successful import can outlive its last phase publication.
+            # Reuse the direct continuation checks without acquiring locks twice.
+            _, owners, affected = discover(a)
+            require(not affected, 'inventory-incomplete')
             loaded = load(a, value['workspace'], value['transaction'])
+            require(loaded['status'] in ('candidate', 'installed-unconfirmed'), 'child-not-finished')
+            conflicts(a, loaded, owners)
             return {**finalize(a, loaded), 'original': original}
     final = a.root / 'workspaces' / value['workspace']
     if not a.exists(child_journal) and a.exists(final):
@@ -158,6 +180,11 @@ def continue_locked(store, a, record, spec, held):
         loaded = load(a, value['workspace'], value['transaction'])
         require(loaded['status'] == 'already-installed', 'child-not-finished')
         return {**installed_result(a, loaded), 'original': original}
+    # A missing or unreadable journal is not a bootstrap prefix once the
+    # child has published preflight or actor evidence.
+    stage = a.root / 'staging' / ('native-create-' + value['transaction'])
+    if a.exists(stage):
+        require(set(a.names(stage)) <= {'input', 'owned', 'create-spec.json', 'native-create'}, 'bootstrap-extra')
     # No actor has ever started in a valid bootstrap prefix. Producer receives
     # held store/seed descriptors and does not open/flock the store a second time.
     response = store._build_owned_native_candidate(spec['seed'], name=spec['name'], jobs=spec['jobs'],

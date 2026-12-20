@@ -24,7 +24,7 @@ The Python package's regular-file runtime is separate from a signed native compa
 
 ### CI component publication
 
-CI consumes an exact qualified component for its architecture before building the current wheel. Publish source and component updates in this order:
+The installed CI matrix consumes an exact qualified component for its architecture before building the current wheel. Publish source and component updates in this order:
 
 1. Prepare the source commit with a new immutable component URL and its final archive, manifest and qualification digests. Use a new component tag; preserve existing tags and assets.
 2. Push only that tag, pointing to the prepared commit. The Checks workflow runs ordinary tests on pull requests and pushes to `main` or `stable`; a component tag push does not start that matrix.
@@ -40,6 +40,17 @@ STALLIONFS_TEST_IMAGES=1 python3 -m unittest discover -s tests -v
 ```
 
 They create disposable APFS images, exercise mount recovery and fill a 1 GiB test volume. Allow at least 3 GiB of free space.
+
+### Hosted source install
+
+On the upstream repository, dispatch Checks from a branch containing the reviewed workflow and pass the full SHA of the selected commit.
+
+```sh
+gh workflow run checks.yml --repo alvinhhh/stallionfs --ref BRANCH \
+  -f mode=source-install -f expected-source-sha=FULL_COMMIT_SHA
+```
+
+On macOS 15 ARM64 with Python 3.12, this mode runs the README's venv and `pip install .` commands against a fresh archive of the selected commit. The build downloads the pinned upstream sources and compiles the private Git dependency. From outside the source directory, the job checks the new venv's `sfs`, version, help, and the complete missing-app report from `sfs doctor --installation`. The report must exit 1 and leave the new store path absent. This covers the source CLI install on that runner. App installation, FSKit enablement, and release qualification have separate checks.
 
 ### Hosted ImageSpace diagnostic
 
