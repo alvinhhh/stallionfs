@@ -57,7 +57,7 @@ class NativeImageCLI(unittest.TestCase):
         importer = cls.artifacts / 'diagnostic-importer.o'
         cls.owned('diagnostic-importer', [*flags, '-Dsfs_image_verify=sfs_bridge_test_import_verify',
                     '-Dsfs_image_open_readonly=sfs_bridge_test_import_open', '-Dsfs_image_close=sfs_bridge_test_import_close',
-                    '-Dsfs_image_write=sfs_bridge_test_import_write', '-Dmalloc=sfs_bridge_test_import_malloc',
+                    '-Dsfs_image_load_sorted=sfs_bridge_test_import_load', '-Dmalloc=sfs_bridge_test_import_malloc',
                     '-Dpwrite=sfs_bridge_test_import_pwrite',
                     '-include', tests / 'native_image_bridge_hooks.h',
                     '-c', source / 'stallionfs/_native_import.c', '-o', importer])
@@ -649,7 +649,7 @@ for line in sys.stdin:
             source = base / 'input' / 'repo'; source.parent.mkdir(mode=0o700); source.mkdir(mode=0o700)
             destination = base / 'owned'; destination.mkdir(mode=0o700)
             path = source / 'file'; path.write_bytes(b'file')
-            value = b'v' * (16 * 1024 * 1024) + b'!'
+            value = b''.join(hashlib.sha256(str(i).encode()).digest() * 128 for i in range(4096)) + b'!'
             libc = ctypes.CDLL(None, use_errno=True)
             libc.setxattr.argtypes = [ctypes.c_char_p, ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t, ctypes.c_uint32, ctypes.c_int]
             status = libc.setxattr(os.fsencode(path), b'com.apple.ResourceFork', value, len(value), 0, 1)
@@ -660,7 +660,7 @@ for line in sys.stdin:
                 {'directory': str(destination), 'parent': pair(destination), 'component': 'image.sfs',
                  'before_create': lambda: None}, 1 << 28)
             assert result['candidate_complete'], result
-            assert result['resources']['xattr_memory_high_water'] == len(value), result
+            assert result['resources']['xattr_memory_high_water'] == 65536, result
             assert result['resources']['scratch_bytes'] > len(value), result
             print(json.dumps({'directory': str(destination), 'size': len(value), 'sha256': hashlib.sha256(value).hexdigest(), 'result': result}))
         ''')
@@ -686,7 +686,9 @@ for line in sys.stdin:
             (source / 'file').write_bytes(b'imported bytes')
             (source / 'second').write_bytes(b'second file')
             if case in ('identity-resize', 'identity-resize-signal', 'identity-resize-success'):
-                for index in range(7):
+                # Root, two original files and nine new inodes exceed the
+                # initial table's ten occupied slots even without aliases.
+                for index in range(9):
                     (source / f'extra-{index}').write_bytes(b'extra')
                 if case == 'identity-resize-success':
                     os.link(source / 'file', source / 'a-link')
@@ -731,6 +733,7 @@ for line in sys.stdin:
                 exception = type(error).__name__
                 result = json.loads(bytes(error.native_image_carrier['data']).split(b'\\0', 1)[0])
             print(json.dumps({'result': result, 'exception': exception,
+                              'hits': ctypes.CDLL(module_path).sfs_bridge_test_import_hit(),
                               'exists': (destination / 'image.sfs').exists()}))
         ''')
         cases = [('precreate-signal', 0, 0, 0), ('create-allocation', 7, 1, 0),
@@ -757,7 +760,7 @@ for line in sys.stdin:
                 elif case in ('identity-collision', 'identity-resize-success'):
                     self.assertTrue(result['candidate_complete'], observed)
                     self.assertTrue(result['verified'], result)
-                    self.assertEqual(result['resources']['entries'], 5 if case == 'identity-collision' else 12)
+                    self.assertEqual(result['resources']['entries'], 5 if case == 'identity-collision' else 14)
                 else:
                     self.assertFalse(result['candidate_complete'], observed)
                 if case in ('precreate-signal', 'source-allocation', 'scratch-full',
@@ -788,6 +791,8 @@ for line in sys.stdin:
                         self.assertFalse(result['commit']['transaction_active'])
                         self.assertIsNone(result['abort'])
                 if case in ('verify-budget', 'close', 'reopen-read', 'reopen-close'):
+                    self.assertEqual(result['failed_record'], (1 << 64) - 1)
+                    self.assertIsNone(result['failure_path'])
                     self.assertTrue(result['import_committed'])
                     self.assertIsNotNone(result['anchor'])
                 if case == 'verify-budget':
@@ -800,9 +805,17 @@ for line in sys.stdin:
                 if case == 'reopen-close': self.assertNotEqual(result['reopen_close']['status'], 0)
                 if case in ('creation-signal', 'import-signal'): self.assertEqual(observed['exception'], 'KeyboardInterrupt')
                 if case in ('import-signal', 'read-change'):
+                    self.assertEqual(observed['hits'], 1)
+                    self.assertEqual(result['reason'], 'verification-incomplete' if case == 'import-signal' else 'source-changed')
                     self.assertFalse(result['import_committed'])
-                    self.assertEqual(result['abort']['status'], 0)
-                    self.assertFalse(result['abort']['transaction_active'])
+                    self.assertIsNone(result['commit'])
+                    self.assertIsNone(result['anchor'])
+                    self.assertIsNone(result['abort'])  # The stream writer already discarded staging.
+                    self.assertEqual(result['original']['status'], 14)  # SFS_INCOMPLETE
+                    self.assertFalse(result['original']['transaction_active'])
+                    self.assertFalse(result['original']['poisoned'])
+                    self.assertEqual(result['close']['status'], 0)
+                    self.owned('import-reopen-' + case, [self.fixture, 'empty-created', self.base / case / 'owned'], 30)
                 if case in ('read-change', 'directory-change'):
                     self.assertEqual(result['reason'], 'source-changed')
                 if case == 'directory-change': self.assertTrue(result['import_committed'])

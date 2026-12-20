@@ -49,7 +49,7 @@ promise, secure erasure, RSS reduction or OS cache eviction guarantee.
 | Name | 1–255 bytes |
 | Symlink target, formats 0.4/0.5/0.6 | 1–4096 non-NUL bytes; independent of the regular-file cap |
 | One write call | At most 65536 bytes; at most 17 affected raw cells |
-| One active write batch | One inode, inclusive touched-block span at most 256 |
+| One active write batch | One inode, inclusive changed-block span at most 256 |
 
 Integers are unsigned little-endian unless described as keys or signed times. Reserved
 bytes are zero, structures and pointers are never serialized, and hashing uses
@@ -134,7 +134,11 @@ prefix first. Rows are strictly ordered. Each internal row names its child's
 actual minimum; the next minimum is an exclusive upper fence, and the final
 child's actual maximum equals its parent's maximum. Expected map, level, fences,
 root/nonroot occupancy, birth generation, counter and EOF context are checked on
-cache hits as well as misses. All leaves have equal depth.
+cache hits as well as misses. An ordinary lookup can reuse a resident
+page's row and padding checks for the exact same reference, image end,
+inode bound and logical limit. Verification and budgeted walks retain
+every check and charge. Raw data still requires authentication on each
+read. All leaves have equal depth.
 
 | Map | Leaf stride | Nonroot leaf rows | Internal stride | Nonroot children |
 | --- | --- | --- | --- | --- |
@@ -233,7 +237,8 @@ restorations. Legacy add also works on 0.3/0.4/0.5/0.6: fresh files use type+060
 type+0700, actual effective process UID/GID and flags 0. These defaults are not
 preserved source attributes or native permission-inheritance policy.
 
-One validated `CLOCK_REALTIME` sample supplies each effectful 0.3/0.4/0.5/0.6 operation before
+One validated `CLOCK_REALTIME` sample supplies each effectful single edit in
+0.3/0.4/0.5/0.6 before
 any required pending-batch seal or image append. Explicit create samples before
 exclusive image creation. All four fresh times default to that sample; selected
 restorations replace only birth/access/modification. Source ctime is not
@@ -468,8 +473,9 @@ unchanged at end. Failure preserves both outputs. No allocated list or new cooki
 exists. Every new commit invalidates prior generation binding; xattr-only changes
 also change the namespace digest used by ordinary directory cookies.
 
-Whole-value construction uses one zeroed raw cell and the existing heap extent
-prefix builder with 16 cell buffers. Page counts Pe(N) use safe quotient/remainder
+Whole-value construction stages up to eight raw cells at a time, zeros the
+last partial cell's suffix and uses the heap extent prefix builder with 16
+cell buffers. Page counts Pe(N) use safe quotient/remainder
 ceilings by 48 through one root, with the existing balanced occupancy. Every raw
 precedes its extent leaf, every child precedes its parent, and the completed value
 root precedes its attribute row. Producer counters and empty buffers are checked
@@ -481,13 +487,34 @@ root. Set reserves once, before any old seal or append:
 `Lold + N + Pe(N) + Ba + I + 2`, where Ba=Ha for replacement or
 `3*min(Ha+1,16)+3` for insertion. A private structural probe rejects real height
 failure before sealing. Remove reserves `Lold + (3*Ha+3) + I + 2`.
-The final two cells are one namespace and one eventual commit root. These are
-conservative admission bounds, not minimum space requirements. All arithmetic is
+The final two cells cover one namespace and one eventual commit root.
+For an unlinked inode held by a live pin, replace I+2 with 1. The attribute
+tree still needs space, but only the commit root publishes on disk.
+These are conservative admission bounds, not minimum space requirements. All arithmetic is
 checked, and actual dirty pages/appended totals must fit. Probe arenas are freed
 before old batch flush; reconciliation retains primary data and mtime before
 changing ctime. Attribute and owner roots remain private until one final namespace
 contains both. At most one pending-primary arena and one work arena coexist;
 the prefix builder is separately bounded. Existing arena caps are unchanged.
+
+For an in-memory replacement of the same length at or above 64 KiB, a
+bounded comparison can reuse the old extent tree. It checks complete dense
+coverage, RAW digests, visible tails and every retained byte. An unchanged
+value still rewrites the attribute path and updates the owner's change time.
+For K changed cells and checked extent height H, a replacement can copy only
+the affected paths when K is at most 8, K×H is at most 16 and K×(H+1) is
+less than N. In that case K×(H+1) replaces N+Pe(N) in the reservation.
+An unchanged value uses zero for this term. The comparison verifies the
+extent root's first and last keys and authenticates up to eight cells before
+examining each window for changes. An excess change switches to the dense
+index builder without comparing the remaining windows. If the first P
+cells before that change include K edits, the builder reuses the P−K
+already authenticated, unchanged data cells. It reserves N−P+K new data
+cells plus Pe(N) index cells and rewrites the entire remaining suffix.
+That can add comparison reads for the edited cells and another traversal
+of the prefix index. Different lengths and streaming inputs always use
+the dense builder without reusing a prefix. No attributes or old
+values are cached across operations.
 
 Removing an inode first counts K owned attributes without a list, probes the
 ordinary metadata removal, and reserves `Lold + K*(3*Ha+3) + R`, where R is the
@@ -759,10 +786,38 @@ sharing an immutable extent tree receive separate overlays. Splits and merges
 create fresh tokens. Appended cells, even uncommitted ones, are never modified.
 
 One file-write batch retains its inode row and extent overlay across caller
-chunks while its touched numeric block span remains at most 256. Changing inode,
+chunks while its edited numeric block span remains at most 256. Changing inode,
 exceeding that span, another mutating operation, or commit seals the batch.
-Sealing writes only reachable changed extent pages in child-before-parent order,
-the one existing inode path, and one namespace. It does not publish a slot.
+Sealing writes reachable changed extent pages in child-before-parent order.
+A linked file also needs its inode path and a namespace. A detached pin
+keeps the updated descriptor in memory. Sealing does not publish a slot.
+
+Each existing cell covered by a write is read and authenticated, including a
+full-cell overwrite. Outside the pending batch's edited span, a multi-cell
+merge uses one checked cursor and retains the visible length of each mapping
+separately from the bytes. A matching write within the existing file size
+can leave the pending pages in place without copying them. Intersecting writes
+check the overlay first. Growth always checks the latest extent boundary.
+If the entire overwritten interval is already visible and
+byte-identical, its mapping stays in place. Only changed mappings need
+extent edits. Their first and last block numbers widen the pending batch,
+even for partially matching requests. A write of zeros into a hole still
+creates allocated data. Within one 0.6 write, successive changed cells with
+identical padded bytes can share one immutable RAW append and readback.
+The comparison includes the entire cell after merging partial writes.
+A sequential append starting with a repeated cell can continue the last
+run of its pending batch. It first reads and authenticates the preceding
+complete cell and compares all 4096 bytes. Each mapping retains its own
+visible length and counts toward allocated data. A later edit to one
+mapping leaves the others and snapshots intact. A write that extends a
+cell's visible interval also goes through the ordinary edit path. A nonempty, entirely matching write updates the inode's
+modification and change times on metadata formats without widening the pending
+extent span. It follows the same commit, abort and snapshot rules. An
+unlinked file held by a live pin has no namespace or inode path to publish.
+With no other pending writes, a timestamp-only update to that file requires
+just one append cell for the commit root. The same holds for sparse growth by
+resize. Shrinking still reserves the retained extent index and any rewritten
+boundary cell.
 
 Two arenas are allocated lazily, each bounded by 5 MiB including at most 1024
 page bodies and bounded merge/path bookkeeping. A same-batch call clones only
@@ -770,24 +825,85 @@ allocated live pages, prepares at most 17 zero-initialized raw merges, applies
 changes tentatively, and counts exact dirty pages. Clean pages are detached before
 retaining the next batch. The 10 MiB ceiling is not a default resident footprint.
 Metadata and auxiliary read caches are separately bounded by 4 MiB each.
+The metadata cache adds its entry records in groups of 40 as the working
+set grows. The first page and the group's records share an allocation.
+A failed allocation leaves the previous pages searchable and can be retried.
+Each cache uses a fixed bucket table and an exact least-recently-used list. An offset
+selects a bucket. A metadata hit still requires the complete typed reference
+and matching format. Eviction unlinks a slot before any replacement read, so a
+failed fill cannot expose partial bytes. For ordinary reads the immutable page
+may reuse its validated rows under the same next-inode counter, map-specific
+size or owner, and image end. Incoming edge bounds, fences, map, height,
+occupancy and generation are checked on every visit. Budgeted traversal
+retains per-row checks and charges.
 
-Let E be actual EOF including tails, K the tentative batch's exact changed extent
-pages and Hi the checked inode height. A same-batch write of c raw cells reserves
-`c + K + Hi + 1 namespace + 1 final root` cells beyond aligned E. Existing pending
-liability is replaced, not added twice. On a batch transition, add the old batch's
-exact seal cost and reserve the new call using `c*(3Hplus+3)` extent pages, where
-`Hplus=min(16,max(1,checked extent height+1))`. The actual new shape/count must fit
-that allowance. Metadata edits use their checked heights and known key edits;
-input and height checks occur before a required old-batch seal. Publication space
-is reserved once and cannot be consumed by earlier appends.
+For ordinary live 0.6 reads, the metadata cache also holds up to four
+canonical inode records. A verified single-name lookup can supply the
+following stat or read. A hard link lookup still checks the queried name
+and reverse membership and never caches that alias as the representative.
+Reuse requires the same live namespace reference and generation, no
+transaction, no verification budget and a cache that has never filled
+since its last reset. Commit, cache clearing and fresh verification drop
+the records. They fit inside the existing 4 MiB metadata cap. Each call
+still checks the backing descriptor and authenticates any data it reads.
 
-Admission/cap `SFS_LIMIT` returns admission phase with errno 0, discards the whole
-staged transaction, and appends nothing for the rejected call, including no old
-batch seal. Earlier tails remain charged. Invalid arguments and early allocation
+Range reads seek the first applicable extent once and follow the checked
+cursor. Each gap up to the next mapping or requested end produces zero bytes.
+Within one checked leaf, up to eight logically and physically consecutive
+cells share one positional read into a 32 KiB buffer. The last cell must
+intersect the request. Identical physical references for adjacent mappings
+in that leaf can share a read and a hash. Each mapping still requires its
+own visibility and hidden-tail checks. A corrupt cell or short read followed
+by an error leaves only the already verified prefix in the caller's buffer.
+
+The writer can append a contiguous run of up to eight raw cells from
+a private buffer. It checks descriptor identity and EOF before each run,
+reads the entire run back, and verifies every cell's individual digest
+before accepting its references. A partial append can consume space in the
+uncommitted tail. It cannot publish any prefix of a failed write.
+
+Admission counts cells beyond the aligned physical EOF, including any
+uncommitted tail. The following terms distinguish mappings from storage.
+
+* C counts changed logical cells. D counts the new RAW cells required
+  after grouping equal payloads and reusing a verified preceding cell.
+  Sixteen identical changed blocks in one 0.6 call can have C = 16 and
+  D = 1, or D = 0 when continuing a matching run.
+* K is the exact number of dirty extent pages in the tentative batch.
+* P is the publication cost. A linked file requires `Hi + 2` cells for its
+  checked inode path, namespace and final commit root. A detached pin
+  requires only the final root, so P = 1.
+* L is the exact cost to seal an older batch, excluding the final root.
+  It includes dirty extent pages and, for a linked file, its inode path
+  and namespace. L = 0 when no older batch is pending.
+
+A new or continuing batch reserves `D + K + P`. This replaces the previous
+reservation for the same batch. On a transition, reserve
+`L + D + C × (3 × Hplus + 3) + P` before sealing the older batch, where
+`Hplus = min(16, max(1, checked extent height + 1))`. The actual new extent
+shape must fit this bound. The final check uses the exact page count.
+Metadata edits use checked heights and known key edits. Input and height
+checks precede any required old-batch seal. Earlier appends cannot use the
+space reserved for publication.
+
+For single edits, admission/cap `SFS_LIMIT` returns admission phase with errno
+0, discards the whole staged transaction, and appends nothing for the rejected
+call, including no old batch seal. Earlier tails remain charged. Invalid arguments and early allocation
 failure can retain unchanged prior staging; late failure after append/sealing
 starts discards the whole transaction. After non-I/O discard, commit returns
 `SFS_STATE`. I/O or integrity failure poisons the handle, and readiness returns
 `SFS_POISONED` before transaction-state errors. Close/reopen is required.
+
+The private fresh-image loader `sfs_image_load_sorted` accepts a stream of
+edits. It reserves the namespace, root and two namespace indexes up front,
+then the extent index and newly required RAW cells as each data run arrives.
+An admission failure can leave an uncommitted tail from earlier runs in
+that call. The loader also validates caller metadata and samples the clock
+before each entry. An unsupported flag or failed clock sample is nonpoisoning
+and reports phase NONE, even after earlier entries have appended cells.
+All three refusals discard staging, report both ends, and leave generation
+one selected on reopen. Restart the import on a new image. Individual file
+writes and their dirty batches keep the single-edit admission rule.
 
 Growth allocates no holes. Before extending a file, a lower-bound check against
 its old EOF rejects an extent at or beyond the first invalid block, including an
@@ -800,10 +916,11 @@ that prefix in a second pass, without retaining a row list. An existing partial
 boundary gets a newly verified raw copy with a zero tail. For R retained rows,
 page counts are `n0=ceil(R/48)`, then `ni=ceil(n(i-1)/48)` through 1. Each level's
 known input is divided into nearly equal groups, first remainder groups larger.
-One page buffer per level streams finalized child references upward. Reservation
-is exactly the sum of those pages, Hi, namespace, final root and the optional
-boundary raw cell, plus an old batch's seal liability. Zero truncate and growth
-need only Hi, namespace and final root, plus that old liability. No shrink returns
+One page buffer per level streams finalized child references upward.
+Shrink reserves `L + P` plus the sum of those pages and one RAW cell if
+the partial boundary is mapped. A truncate to zero or growth needs only
+`L + P`. A request for the current size seals any pending batch and
+reserves `L + 1`. P retains the detached-pin rule above. No shrink returns
 physical capacity. A tiny shrink of a large file still scans and copies its
 retained metadata; this is an explicit cost of the bounded rebuild algorithm.
 
@@ -991,7 +1108,75 @@ The synthetic volume root is mode 0700 with current-user ownership, zero flags
 and fresh timestamps. Source-root attributes belong to `/repo`.
 
 The importer uses descriptor-relative nofollow traversal and retained sequential
-scratch inventory. It preserves regular files, directories, exact symlink text,
+scratch inventory. Each directory's children occupy one sorted interval in that
+inventory. Capture and both comparisons each enumerate the host directory once.
+The importer sorts up to 256 names in a 64 KiB page. Wider directories
+share a reusable text buffer sized by actual name bytes including terminators.
+It starts at 4 KiB, doubles up to 64 KiB and then grows to 160 KiB.
+Growth keeps the previous allocation until the copy succeeds, so up to
+224 KiB of name text can be allocated temporarily. When all names fit,
+the page becomes a sorting index for up to 4,096 names. If either bound is
+exceeded or an allocation fails, the same enumeration continues with
+external merges in the private name scratch file, with two 256-byte slots
+per name at peak. Both comparisons match each ordered name, identity and
+image inode, including aliases. A link component is looked up within its
+recorded parent's interval.
+
+The source is confined to one device. The importer checks that device on
+every identity lookup and stores the complete inode number in a 16-byte
+slot. The table grows at two-thirds occupancy and temporarily holds the
+old and new tables during growth. After capture, a backwards pass through
+the inventory counts every name for each inode before checking its first
+record. This reuses the record-index field for link counts and keeps the
+earliest failing path for external hardlinks. The table is freed before
+the image is created.
+
+For a source reopen at depth D, the importer walks the inventory up once,
+then opens and checks each component going down. It checks the held root
+against its initial stat on each reopen and duplicates its descriptor only
+when returning the root. The eight records nearest the target stay on the
+stack for this walk. The walk reads D + max(0, D−9) inventory records,
+saving one more if the caller has the nonroot target record. Each path
+component still gets a no-follow name check and an open-descriptor stat.
+A 128-index stack spills
+full segments to the private name scratch file as needed, one KiB per
+additional group of up to 128 levels. Path reopening, directory sorting
+and xattr enumeration use this file at separate times. The scratch
+estimate includes the largest of these three uses.
+
+The first occurrence of each file, directory and symlink in the inventory
+is already ordered by assigned inode and (parent inode, name). The fresh
+0.6 transaction streams both indexes and each file's mapped blocks into
+balanced pages. Each builder holds one open cell per level. Pages use the
+ordinary format, append readback and generation. Parent IDs must precede the
+child and resolve to directories in the finished indexes. The namespace
+becomes staged only after all three streams close consistently. Failed input,
+capacity, cancellation or readback leaves the previous generation selected.
+An additional hardlink consumes one name and no inode. Once the external
+link check and depth accounting finish, the importer reuses each linked
+record's depth slot to chain names in sorted order. The file-data builder
+is free to build that inode's reverse index before emitting the inode row.
+The main name stream remains ordered across all parents. The loader checks
+the total number of extra names, strict ordering in both streams and every
+forward alias against its owner's reverse index before staging. This avoids
+a separate metadata rewrite per alias and preserves captured directory
+modification times. Each attribute is installed once per inode. Every tree
+requires the same commit barriers, two source comparisons, FULL verification,
+close and checked read-only reopen.
+
+During this fresh import only, an optional 128 KiB byte pool with 256
+slots remembers complete dense regular files delivered in one run (up
+to 64 KiB). A sample chooses a slot. Equal length and equality of every
+byte are required to reuse an immutable extent tree. Eviction or failure
+to allocate the pool just loses reuse. Separate files retain distinct
+inodes, metadata, attributes and link counts. Later edits copy the affected
+paths independently. Identical allocated zero cells can also share one
+RAW cell within this import. Every logical mapping remains present,
+including a short final block. Reads can authenticate the shared bytes
+once within a leaf and still check every mapping's digest and visible tail.
+A hole remains distinct from an allocated zero block.
+
+The importer preserves regular files, directories, exact symlink text,
 complete internal hardlink groups, logical EOF and mapped logical 4096-byte
 positions, including allocated zero blocks. It preserves mode, UID/GID,
 `UF_NODUMP|UF_HIDDEN`, birth/access/modification times and opaque xattr bytes,
@@ -1012,9 +1197,43 @@ attributes, sparse ranges and contents are checked again during comparison.
 These checks detect observable change and require a quiescent private input;
 they do not make an atomic host snapshot.
 
-Xattr values use their actual reported/core/platform lengths and one complete
-value allocation at a time. Darwin's complete xattr-name list uses a retained
-scratch mapping. There is no fixed tree-entry or xattr-value refusal threshold.
+Both comparisons independently enumerate the host's data ranges using
+[Darwin's data and hole seeks](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/lseek.2#L122-L153).
+They check the ranges against the captured inventory, compare every data byte
+and exhaust the committed image's ordered block map, including allocated
+zero blocks. Matching file lengths and exactly matching maps let the importer
+skip the intervening holes on both sides. A host that describes an entire
+file as data gets a full byte comparison. Missing, additional or displaced
+mappings, invalid boundaries and changes to either data or range membership
+block publication.
+
+During a fresh 0.6 import, the writer groups up to eight consecutive
+attributes of at most 256 bytes each on one object. It plans the exact
+index edits and reserves the whole group, including the namespace and
+space for the final root, before appending. Every nonempty value retains
+a separate data cell and extent leaf. Empty values retain their names
+without acquiring a data cell. The importer stages one change time and
+one namespace per group, flushes the group before a larger value and
+checks each attribute separately against the source on both sides of
+FULL verification. Reopen separately checks the committed identity. The public single-value operations keep their ordinary
+timestamp and admission behavior.
+
+The native importer reads large `com.apple.ResourceFork` values in 64 KiB
+windows when the last byte is addressable and the host supports Darwin's
+[positioned xattr reads](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/getxattr.2).
+It compares each window with the retained bytes before staging its image cells
+and checks the length again after each pass. During both comparisons
+the importer checks the live bytes against the saved value, then reuses
+the comparison buffer to read the same range from the image. A short
+read or changed byte stops the import. It separately enumerates image
+attribute names and lengths, including empty values. Up to 256 names
+per object are sorted as references into the current host list. Larger
+lists use the bounded on-disk lookup without a new attribute count limit. Other attributes and hosts without positioned reads use
+one complete value allocation at a time. `xattr_memory_high_water` counts
+the largest logical source buffer capacity. An empty value counts as zero
+and uses a one-byte allocation. The counter excludes the eight-tag staging array, comparison buffers,
+the image cache and the scratch mapping for Darwin's complete xattr-name
+list. There is no fixed tree-entry or xattr-value refusal threshold.
 Allocation, address-space, disk-capacity and core transaction failures retain
 staging. FULL verification budgets are positive finite allowances based on physical
 image cells, captured entries, measured parent-chain steps and the core
